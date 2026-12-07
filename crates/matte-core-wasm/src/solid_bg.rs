@@ -685,11 +685,11 @@ pub fn run_solid_graphic_matte(
                 let up_y = (y - 1) as u32;
                 let mut in_run = false;
                 let mut saw_non_bg = false;
-                let mut x_cur = xl as u32;
-                for (&st, &px) in state[up_start..=up_end]
-                    .iter()
-                    .zip(&pixels[up_start..=up_end])
-                {
+                for (x_cur, (&st, &px)) in (xl as u32..).zip(
+                    state[up_start..=up_end]
+                        .iter()
+                        .zip(&pixels[up_start..=up_end]),
+                ) {
                     if st == STATE_BG {
                         in_run = false;
                     } else if st == STATE_FG
@@ -703,7 +703,6 @@ pub fn run_solid_graphic_matte(
                         in_run = false;
                         saw_non_bg = true;
                     }
-                    x_cur += 1;
                 }
                 if saw_non_bg {
                     flags |= 4;
@@ -715,11 +714,11 @@ pub fn run_solid_graphic_matte(
                 let dn_y = (y + 1) as u32;
                 let mut in_run = false;
                 let mut saw_non_bg = false;
-                let mut x_cur = xl as u32;
-                for (&st, &px) in state[dn_start..=dn_end]
-                    .iter()
-                    .zip(&pixels[dn_start..=dn_end])
-                {
+                for (x_cur, (&st, &px)) in (xl as u32..).zip(
+                    state[dn_start..=dn_end]
+                        .iter()
+                        .zip(&pixels[dn_start..=dn_end]),
+                ) {
                     if st == STATE_BG {
                         in_run = false;
                     } else if st == STATE_FG
@@ -733,7 +732,6 @@ pub fn run_solid_graphic_matte(
                         in_run = false;
                         saw_non_bg = true;
                     }
-                    x_cur += 1;
                 }
                 if saw_non_bg {
                     flags |= 8;
