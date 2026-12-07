@@ -99,7 +99,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     INCOGNITO_DESC:
       'Temporary storage is limited (< 300 MB or OPFS blocked). Batch downloads auto-chunk every 10 images in RAM.',
     CPU_MODE_FAST: 'Fast (u2netp · 4.4 MB)',
-    CPU_MODE_SHARP: 'Sharp (BiRefNet-lite · 109 MB)',
+    CPU_MODE_SHARP: 'Sharp (BiRefNet-lite · 97 MB)',
     MODEL_SECTION_TITLE: 'AI Model Cache (R2 -> OPFS)',
     MODEL_LOAD_BTN: 'Load & Cache Model',
     MODEL_RELOAD_BTN: 'Reload Model',
@@ -192,7 +192,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     INCOGNITO_DESC:
       'Dung lượng lưu trữ tạm thấp (< 300 MB hoặc OPFS bị chặn). Tự động chia gói tải mỗi 10 ảnh trong RAM.',
     CPU_MODE_FAST: 'Nhanh (u2netp · 4.4 MB)',
-    CPU_MODE_SHARP: 'Sắc nét (BiRefNet-lite · 109 MB)',
+    CPU_MODE_SHARP: 'Sắc nét (BiRefNet-lite · 97 MB)',
     MODEL_SECTION_TITLE: 'Bộ nhớ đệm Model AI (R2 -> OPFS)',
     MODEL_LOAD_BTN: 'Tải & Lưu Cache Model',
     MODEL_RELOAD_BTN: 'Nạp lại Model',

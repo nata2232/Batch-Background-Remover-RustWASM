@@ -147,7 +147,7 @@ async function createSessionWithProvider(
     inputSize: getModelInputSize(modelId),
     activeProvider: provider,
     firstInferenceVerified: provider === 'wasm',
-    fallbackModelBytes: provider === 'webgpu' ? new Uint8Array(modelBytes) : null,
+    fallbackModelBytes: provider === 'webgpu' && modelBytes.byteLength > 0 ? modelBytes : null,
   };
 }
 
@@ -217,19 +217,46 @@ async function runSinglePass(
   }
 }
 
+async function fallbackToWasmSession(savedBytes: Uint8Array, modelId: ModelId): Promise<void> {
+  await disposeCurrentSession();
+  state = await createSessionWithProvider(savedBytes, modelId, 'wasm');
+}
+
 async function runWithNanGuard(chwTensor: Float32Array): Promise<{
   mask: Float32Array;
   minAlpha: number;
   maxAlpha: number;
   fallbackTriggered: boolean;
+  nanDetected: boolean;
 }> {
   if (!state) {
     throw new Error('Inference session is not initialized');
   }
 
   let fallbackTriggered = false;
-  let raw = await runSinglePass(state, chwTensor);
-  let normalized = normalizeModelOutput(raw);
+  let nanDetected = false;
+  let raw: Float32Array;
+  let normalized: ReturnType<typeof normalizeModelOutput>;
+
+  try {
+    raw = await runSinglePass(state, chwTensor);
+    normalized = normalizeModelOutput(raw);
+  } catch (gpuRunErr) {
+    if (state.activeProvider === 'webgpu' && state.fallbackModelBytes) {
+      console.warn(
+        '[inference.worker][webgpu-run-fallback] WebGPU OrtRun failed, falling back to WASM SIMD',
+        gpuRunErr,
+      );
+      const savedBytes = state.fallbackModelBytes;
+      const modelId = state.modelId;
+      await fallbackToWasmSession(savedBytes, modelId);
+      fallbackTriggered = true;
+      raw = await runSinglePass(state, chwTensor);
+      normalized = normalizeModelOutput(raw);
+    } else {
+      throw gpuRunErr;
+    }
+  }
 
   // First-image WebGPU NaN/Infinity fuse -> dispose broken GPU session and recreate WASM SIMD
   if (normalized.hasNonFinite && state.activeProvider === 'webgpu' && state.fallbackModelBytes) {
@@ -238,9 +265,9 @@ async function runWithNanGuard(chwTensor: Float32Array): Promise<{
     );
     const savedBytes = state.fallbackModelBytes;
     const modelId = state.modelId;
-    await disposeCurrentSession();
-    state = await createSessionWithProvider(savedBytes, modelId, 'wasm');
+    await fallbackToWasmSession(savedBytes, modelId);
     fallbackTriggered = true;
+    nanDetected = true;
     raw = await runSinglePass(state, chwTensor);
     normalized = normalizeModelOutput(raw);
   }
@@ -260,6 +287,7 @@ async function runWithNanGuard(chwTensor: Float32Array): Promise<{
     minAlpha: normalized.minAlpha,
     maxAlpha: normalized.maxAlpha,
     fallbackTriggered,
+    nanDetected,
   };
 }
 
@@ -292,7 +320,7 @@ async function handleSegmentImage(
     const prePass1 = rgbaToImageNetChw(decoded.rgba, decoded.targetSize, decoded.targetSize);
     const pass1 = await runWithNanGuard(prePass1.tensor);
 
-    if (pass1.fallbackTriggered) {
+    if (pass1.nanDetected) {
       warnings.push('MODEL_NAN_DETECTED');
     }
 
