@@ -1,0 +1,431 @@
+import * as ort from 'onnxruntime-web/webgpu';
+import type {
+  BatchErrorCode,
+  ExecutionProvider,
+  InferenceWorkerRequest,
+  InferenceWorkerResponse,
+  ModelId,
+  WorkerStatusCode,
+} from '../core/types';
+import { decodeCropForPass2, decodeForInference, ImageDecodeError } from './imageDecoder';
+import {
+  blendPass2WithCosineFeather,
+  computeCropIoU,
+  EMPTY_MASK_MAX_THRESHOLD,
+  evaluatePass2Candidate,
+  FULL_MASK_MIN_THRESHOLD,
+  intersectWithInputAlpha,
+  normalizeModelOutput,
+  PASS2_FEATHER_PX,
+  PASS2_MIN_IOU,
+  rgbaToImageNetChw,
+} from './inferenceMath';
+
+interface WorkerSessionState {
+  session: ort.InferenceSession;
+  modelId: ModelId;
+  inputName: string;
+  outputName: string;
+  inputSize: number;
+  activeProvider: ExecutionProvider;
+  firstInferenceVerified: boolean;
+  /** Held ONLY until first WebGPU inference passes NaN check, then released immediately for O(1) RAM. */
+  fallbackModelBytes: Uint8Array | null;
+}
+
+let state: WorkerSessionState | null = null;
+
+function post(msg: InferenceWorkerResponse, transferables?: Transferable[]): void {
+  if (transferables && transferables.length > 0) {
+    self.postMessage(msg, { transfer: transferables });
+  } else {
+    self.postMessage(msg);
+  }
+}
+
+function postStatus(requestId: string, code: WorkerStatusCode, itemId?: string): void {
+  post({ type: 'STATUS', requestId, itemId, code });
+}
+
+function getModelInputSize(modelId: ModelId): number {
+  return modelId === 'birefnet-lite' ? 1024 : 320;
+}
+
+function selectPrimaryOutputName(modelId: ModelId, outputNames: readonly string[]): string {
+  if (modelId === 'cpu-fallback') {
+    // u2netp primary fused map d0 is output index 0 (1959)
+    return outputNames[0] ?? '';
+  }
+  // BiRefNet-lite primary segmentation output is the final output tensor (output_image)
+  return outputNames[outputNames.length - 1] ?? outputNames[0] ?? '';
+}
+
+function configureOrtEnv(
+  ortWasmBaseUrl: string,
+  preferredProvider: ExecutionProvider,
+  crossOriginIsolated: boolean,
+  threads: number,
+): void {
+  const normalizedBase = ortWasmBaseUrl.endsWith('/') ? ortWasmBaseUrl : `${ortWasmBaseUrl}/`;
+  const origin =
+    self.location?.origin && self.location.origin !== 'null' ? self.location.origin : '';
+  const sameOriginOrtBase = origin ? `${origin}/ort/` : '/ort/';
+
+  if (normalizedBase === '/ort/') {
+    ort.env.wasm.wasmPaths = sameOriginOrtBase;
+  } else {
+    // R2 escape hatch: keep .mjs same-origin and point only .wasm binary to versioned R2 URL
+    ort.env.wasm.wasmPaths = {
+      mjs: `${sameOriginOrtBase}ort-wasm-simd-threaded.asyncify.mjs`,
+      wasm: `${normalizedBase}ort-wasm-simd-threaded.asyncify.wasm`,
+    };
+  }
+  ort.env.wasm.simd = true;
+  ort.env.wasm.proxy = false;
+  ort.env.wasm.initTimeout = 30000;
+  // WebGPU runs compute on GPU; avoid redundant Emscripten pthread workers unless running CPU WASM
+  ort.env.wasm.numThreads =
+    preferredProvider === 'wasm' && crossOriginIsolated ? Math.min(4, Math.max(1, threads)) : 1;
+}
+
+function attachWebGpuDeviceLostListener(): void {
+  try {
+    const webgpuEnv = (ort.env as { webgpu?: { device?: { lost?: Promise<unknown> } } }).webgpu;
+    const lostPromise = webgpuEnv?.device?.lost;
+    if (lostPromise && typeof lostPromise.then === 'function') {
+      lostPromise
+        .then(() => {
+          post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
+        })
+        .catch(() => {
+          // Ignore promise rejection if device already closed during cleanup
+        });
+    }
+  } catch {
+    // Non-fatal if browser hides internal WebGPU device handle
+  }
+}
+
+async function disposeCurrentSession(): Promise<void> {
+  if (!state) return;
+  const old = state;
+  state = null;
+  old.fallbackModelBytes = null;
+  try {
+    await old.session.release();
+  } catch (err) {
+    console.warn('[inference.worker][dispose]', err);
+  }
+}
+
+async function createSessionWithProvider(
+  modelBytes: Uint8Array,
+  modelId: ModelId,
+  provider: ExecutionProvider,
+): Promise<WorkerSessionState> {
+  const session = await ort.InferenceSession.create(modelBytes, {
+    executionProviders: [provider],
+    graphOptimizationLevel: 'all',
+  });
+
+  const inputName = session.inputNames[0];
+  const outputName = selectPrimaryOutputName(modelId, session.outputNames);
+  if (!inputName || !outputName) {
+    await session.release();
+    throw new Error('Model missing input/output tensor metadata');
+  }
+
+  if (provider === 'webgpu') {
+    attachWebGpuDeviceLostListener();
+  }
+
+  return {
+    session,
+    modelId,
+    inputName,
+    outputName,
+    inputSize: getModelInputSize(modelId),
+    activeProvider: provider,
+    firstInferenceVerified: provider === 'wasm',
+    fallbackModelBytes: provider === 'webgpu' ? new Uint8Array(modelBytes) : null,
+  };
+}
+
+async function handleInitModel(
+  req: Extract<InferenceWorkerRequest, { type: 'INIT_MODEL' }>,
+): Promise<void> {
+  postStatus(req.requestId, 'MODEL_LOADING');
+  await disposeCurrentSession();
+  configureOrtEnv(req.ortWasmBaseUrl, req.preferredProvider, req.crossOriginIsolated, req.threads);
+
+  const modelBytes = new Uint8Array(req.modelBytes);
+
+  try {
+    if (req.preferredProvider === 'webgpu') {
+      try {
+        state = await createSessionWithProvider(modelBytes, req.modelId, 'webgpu');
+      } catch (gpuErr) {
+        console.warn('[inference.worker][webgpu-init-fallback]', gpuErr);
+        state = await createSessionWithProvider(modelBytes, req.modelId, 'wasm');
+      }
+    } else {
+      state = await createSessionWithProvider(modelBytes, req.modelId, 'wasm');
+    }
+
+    postStatus(req.requestId, 'MODEL_READY');
+    post({
+      type: 'MODEL_READY',
+      requestId: req.requestId,
+      modelId: state.modelId,
+      activeProvider: state.activeProvider,
+    });
+  } catch (err) {
+    console.error('[inference.worker][init]', err);
+    post({
+      type: 'WORKER_ERROR',
+      requestId: req.requestId,
+      code: 'INFERENCE_FAILED',
+    });
+  }
+}
+
+async function runSinglePass(
+  active: WorkerSessionState,
+  chwTensor: Float32Array,
+): Promise<Float32Array> {
+  const size = active.inputSize;
+  const inputTensor = new ort.Tensor('float32', chwTensor, [1, 3, size, size]);
+  let outputs: Record<string, ort.Tensor> | null = null;
+  try {
+    outputs = await active.session.run({ [active.inputName]: inputTensor }, [active.outputName]);
+    const outTensor = outputs[active.outputName];
+    if (!outTensor) {
+      throw new Error(`Missing output tensor ${active.outputName}`);
+    }
+    const data = await outTensor.getData();
+    if (!(data instanceof Float32Array)) {
+      return Float32Array.from(data as ArrayLike<number>);
+    }
+    return new Float32Array(data);
+  } finally {
+    inputTensor.dispose();
+    if (outputs) {
+      for (const tensor of Object.values(outputs)) {
+        tensor.dispose();
+      }
+    }
+  }
+}
+
+async function runWithNanGuard(chwTensor: Float32Array): Promise<{
+  mask: Float32Array;
+  minAlpha: number;
+  maxAlpha: number;
+  fallbackTriggered: boolean;
+}> {
+  if (!state) {
+    throw new Error('Inference session is not initialized');
+  }
+
+  let fallbackTriggered = false;
+  let raw = await runSinglePass(state, chwTensor);
+  let normalized = normalizeModelOutput(raw);
+
+  // First-image WebGPU NaN/Infinity fuse -> dispose broken GPU session and recreate WASM SIMD
+  if (normalized.hasNonFinite && state.activeProvider === 'webgpu' && state.fallbackModelBytes) {
+    console.warn(
+      '[inference.worker][nan-fuse] Non-finite WebGPU output detected, falling back to WASM SIMD',
+    );
+    const savedBytes = state.fallbackModelBytes;
+    const modelId = state.modelId;
+    await disposeCurrentSession();
+    state = await createSessionWithProvider(savedBytes, modelId, 'wasm');
+    fallbackTriggered = true;
+    raw = await runSinglePass(state, chwTensor);
+    normalized = normalizeModelOutput(raw);
+  }
+
+  if (normalized.hasNonFinite) {
+    throw new Error('Model produced non-finite (NaN/Infinity) mask values');
+  }
+
+  // Once WebGPU produces valid finite output on the first image, release fallback model bytes for O(1) RAM
+  if (state && !state.firstInferenceVerified) {
+    state.firstInferenceVerified = true;
+    state.fallbackModelBytes = null;
+  }
+
+  return {
+    mask: normalized.mask,
+    minAlpha: normalized.minAlpha,
+    maxAlpha: normalized.maxAlpha,
+    fallbackTriggered,
+  };
+}
+
+async function handleSegmentImage(
+  req: Extract<InferenceWorkerRequest, { type: 'SEGMENT_IMAGE' }>,
+): Promise<void> {
+  if (!state) {
+    post({
+      type: 'WORKER_ERROR',
+      requestId: req.requestId,
+      itemId: req.itemId,
+      code: 'INFERENCE_FAILED',
+    });
+    return;
+  }
+
+  const startedAt = performance.now();
+
+  try {
+    const decoded = await decodeForInference(
+      req.file,
+      state.inputSize,
+      req.maxLongEdgePx,
+      (statusCode) => postStatus(req.requestId, statusCode, req.itemId),
+    );
+    const warnings: BatchErrorCode[] = [...decoded.warnings];
+
+    // Pass 1: Global Direct Bilinear Warp
+    postStatus(req.requestId, 'PASS1_INFERENCE', req.itemId);
+    const prePass1 = rgbaToImageNetChw(decoded.rgba, decoded.targetSize, decoded.targetSize);
+    const pass1 = await runWithNanGuard(prePass1.tensor);
+
+    if (pass1.fallbackTriggered) {
+      warnings.push('MODEL_NAN_DETECTED');
+    }
+
+    let finalMask = pass1.mask;
+    let pass2Applied = false;
+    let pass2IoU: number | null = null;
+
+    // Pass 2: Conditional Safe Crop-to-Subject (BiRefNet-lite only)
+    if (req.enablePass2 && state.modelId === 'birefnet-lite') {
+      const cropPlan = evaluatePass2Candidate(
+        pass1.mask,
+        state.inputSize,
+        state.inputSize,
+        decoded.workingWidth,
+        decoded.workingHeight,
+      );
+
+      if (cropPlan) {
+        postStatus(req.requestId, 'PASS2_REFINING', req.itemId);
+        const cropRgba = await decodeCropForPass2(
+          req.file,
+          cropPlan,
+          state.inputSize,
+          decoded.heicRgbaBuffer
+            ? {
+                buffer: decoded.heicRgbaBuffer,
+                width: decoded.workingWidth,
+                height: decoded.workingHeight,
+              }
+            : undefined,
+        );
+        const prePass2 = rgbaToImageNetChw(cropRgba, state.inputSize, state.inputSize);
+        const pass2 = await runWithNanGuard(prePass2.tensor);
+        const iou = computeCropIoU(
+          pass1.mask,
+          state.inputSize,
+          state.inputSize,
+          pass2.mask,
+          state.inputSize,
+          state.inputSize,
+          cropPlan,
+        );
+        pass2IoU = iou;
+
+        if (iou >= PASS2_MIN_IOU) {
+          finalMask = blendPass2WithCosineFeather(
+            pass1.mask,
+            state.inputSize,
+            state.inputSize,
+            pass2.mask,
+            state.inputSize,
+            state.inputSize,
+            cropPlan,
+            PASS2_FEATHER_PX,
+          );
+          pass2Applied = true;
+        }
+      }
+    }
+
+    // Intersect with existing input alpha if present and enabled
+    if (req.preserveExistingAlpha && prePass1.hadExistingAlpha && prePass1.inputAlpha) {
+      intersectWithInputAlpha(finalMask, prePass1.inputAlpha);
+    }
+
+    // Recompute final min/max for quality warning flags
+    let minA = 1;
+    let maxA = 0;
+    for (let i = 0; i < finalMask.length; i++) {
+      const v = finalMask[i] ?? 0;
+      if (v < minA) minA = v;
+      if (v > maxA) maxA = v;
+    }
+    if (maxA < EMPTY_MASK_MAX_THRESHOLD) {
+      warnings.push('EMPTY_MASK_WARNING');
+    } else if (minA > FULL_MASK_MIN_THRESHOLD) {
+      warnings.push('FULL_MASK_WARNING');
+    }
+
+    const outMask = new Float32Array(new ArrayBuffer(finalMask.byteLength));
+    outMask.set(finalMask);
+    const transferables: Transferable[] = [outMask.buffer];
+    if (decoded.heicRgbaBuffer) {
+      transferables.push(decoded.heicRgbaBuffer);
+    }
+
+    postStatus(req.requestId, 'DONE', req.itemId);
+    post(
+      {
+        type: 'SEGMENT_RESULT',
+        requestId: req.requestId,
+        result: {
+          itemId: req.itemId,
+          originalWidth: decoded.originalWidth,
+          originalHeight: decoded.originalHeight,
+          width: decoded.workingWidth,
+          height: decoded.workingHeight,
+          maskWidth: state.inputSize,
+          maskHeight: state.inputSize,
+          maskBuffer: outMask.buffer,
+          warnings,
+          pass2Applied,
+          pass2IoU,
+          hadExistingAlpha: prePass1.hadExistingAlpha,
+          heicRgbaBuffer: decoded.heicRgbaBuffer,
+          elapsedMs: performance.now() - startedAt,
+          activeProvider: state.activeProvider,
+          fallbackTriggered: pass1.fallbackTriggered,
+        },
+      },
+      transferables,
+    );
+  } catch (err) {
+    const code: BatchErrorCode = err instanceof ImageDecodeError ? err.code : 'INFERENCE_FAILED';
+    console.error(`[inference.worker][${req.itemId}]`, err);
+    post({
+      type: 'WORKER_ERROR',
+      requestId: req.requestId,
+      itemId: req.itemId,
+      code,
+    });
+  }
+}
+
+self.onmessage = (event: MessageEvent<InferenceWorkerRequest>) => {
+  const msg = event.data;
+  if (msg.type === 'INIT_MODEL') {
+    void handleInitModel(msg);
+  } else if (msg.type === 'SEGMENT_IMAGE') {
+    void handleSegmentImage(msg);
+  } else if (msg.type === 'DISPOSE') {
+    void disposeCurrentSession().finally(() => {
+      postStatus(msg.requestId, 'IDLE');
+    });
+  }
+};

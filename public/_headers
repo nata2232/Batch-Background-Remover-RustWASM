@@ -9,3 +9,4 @@
 
 /ort/*
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin

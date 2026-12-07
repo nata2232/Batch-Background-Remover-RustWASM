@@ -44,7 +44,7 @@ function main() {
     if (
       rel.includes('ort-wasm-') &&
       rel.endsWith('.wasm') &&
-      !rel.endsWith('ort-wasm-simd-threaded.jsep.wasm')
+      rel !== 'ort/ort-wasm-simd-threaded.asyncify.wasm'
     ) {
       unusedOrtWasms.push(rel);
     }

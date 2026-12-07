@@ -6,9 +6,12 @@ const ROOT_DIR = process.cwd();
 const ORT_DIST_DIR = path.join(ROOT_DIR, 'node_modules', 'onnxruntime-web', 'dist');
 const TARGET_DIR = path.join(ROOT_DIR, 'public', 'ort');
 
-// Only copy the exact runtime files needed for WebGPU (JSEP) + WASM SIMD fallback.
-// Strips unused asyncify/jspi/non-jsep binaries from node_modules.
-const REQUIRED_ORT_FILES = ['ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-threaded.jsep.wasm'];
+// Only copy the exact runtime files needed by onnxruntime-web/webgpu (WebGPU + WASM SIMD fallback).
+// Strips unused jsep/jspi/non-webgpu binaries from node_modules.
+const REQUIRED_ORT_FILES = [
+  'ort-wasm-simd-threaded.asyncify.mjs',
+  'ort-wasm-simd-threaded.asyncify.wasm',
+];
 
 function main() {
   if (!fs.existsSync(ORT_DIST_DIR)) {

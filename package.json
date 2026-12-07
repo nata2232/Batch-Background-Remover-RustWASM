@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "client-zip": "^2.6.0",
+    "libheif-js": "^1.23.7",
     "onnxruntime-web": "1.25.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
