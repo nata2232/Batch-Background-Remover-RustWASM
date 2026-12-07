@@ -2,7 +2,7 @@ import { t } from '../core/i18n';
 import type {
   BatchItemMeta,
   BatchSnapshot,
-  ExportFormat,
+  ExportPreset,
   InspectBackdrop,
   Locale,
 } from '../core/types';
@@ -11,7 +11,7 @@ interface BatchQueueGridProps {
   locale: Locale;
   snapshot: BatchSnapshot;
   inspectBackdrop: InspectBackdrop;
-  exportMode: 'png' | 'jpg-white';
+  exportPreset: ExportPreset;
   isExporting: boolean;
   exportingItemId: string | null;
   lastExportSummary: {
@@ -21,12 +21,13 @@ interface BatchQueueGridProps {
     mode: 'single' | 'zip-opfs' | 'zip-bounded-chunk';
   } | null;
   onChangeBackdrop: (backdrop: InspectBackdrop) => void;
-  onChangeExportMode: (mode: 'png' | 'jpg-white') => void;
   onPause: () => void;
   onResume: () => void;
   onClear: () => void;
   onDownloadAll: () => void;
   onDownloadSingle: (itemId: string) => void;
+  onInspectItem: (itemId: string) => void;
+  onRefineItem: (itemId: string) => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -77,17 +78,18 @@ export function BatchQueueGrid({
   locale,
   snapshot,
   inspectBackdrop,
-  exportMode,
+  exportPreset,
   isExporting,
   exportingItemId,
   lastExportSummary,
   onChangeBackdrop,
-  onChangeExportMode,
   onPause,
   onResume,
   onClear,
   onDownloadAll,
   onDownloadSingle,
+  onInspectItem,
+  onRefineItem,
 }: BatchQueueGridProps) {
   if (snapshot.totalCount === 0) {
     return null;
@@ -97,12 +99,11 @@ export function BatchQueueGrid({
   const progressPct =
     snapshot.totalCount > 0 ? Math.round((processedCount / snapshot.totalCount) * 100) : 0;
 
-  // Count how many completed items are currently exportable in the primary batch action
   const exportableNowCount = snapshot.isBoundedMemoryMode
     ? snapshot.pendingIncognitoChunkCount
     : snapshot.completedCount;
 
-  const targetFormat: ExportFormat = exportMode === 'jpg-white' ? 'jpg' : 'png';
+  const targetFormat = exportPreset.format;
   const isSingleDirectBypass = exportableNowCount === 1;
 
   const backdropStyle =
@@ -240,7 +241,7 @@ export function BatchQueueGrid({
         />
       </div>
 
-      {/* Secondary Toolbar: Inspect Backdrop + Output Format */}
+      {/* Inspect Backdrop Switcher */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
         <fieldset
           className="flex flex-wrap items-center gap-1.5 border-0 p-0"
@@ -274,33 +275,13 @@ export function BatchQueueGrid({
           ))}
         </fieldset>
 
-        <fieldset
-          className="flex flex-wrap items-center gap-1.5 border-0 p-0"
-          aria-label={t('BATCH_OUTPUT_FORMAT_LABEL', locale)}
-        >
-          {(
-            [
-              ['png', 'BATCH_FORMAT_PNG'],
-              ['jpg-white', 'BATCH_FORMAT_JPG_WHITE'],
-            ] as const
-          ).map(([id, labelKey]) => (
-            <button
-              key={id}
-              type="button"
-              data-testid={`export-mode-${id}`}
-              onClick={() => onChangeExportMode(id)}
-              aria-label={t(labelKey, locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border px-3 text-[11px] font-medium transition"
-              style={{
-                borderColor: exportMode === id ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                backgroundColor: exportMode === id ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {t(labelKey, locale)}
-            </button>
-          ))}
-        </fieldset>
+        <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
+          {exportPreset.format.toUpperCase()}
+          {exportPreset.autoTrim ? ' · Trim' : ''}
+          {exportPreset.paddingPercent > 0 ? ` · +${exportPreset.paddingPercent}%` : ''}
+          {exportPreset.aspectRatio !== 'original' ? ` · ${exportPreset.aspectRatio}` : ''}
+          {exportPreset.backgroundColor ? ` · ${exportPreset.backgroundColor}` : ' · Alpha'}
+        </span>
       </div>
 
       {lastExportSummary && (
@@ -332,11 +313,18 @@ export function BatchQueueGrid({
                 style={backdropStyle}
               >
                 {item.thumbUrl ? (
-                  <img
-                    src={item.thumbUrl}
-                    alt={item.filename}
-                    className="max-h-[184px] max-w-[280px] object-contain"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => onInspectItem(item.itemId)}
+                    aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
+                    className="flex h-full w-full cursor-zoom-in items-center justify-center border-0 bg-transparent p-0"
+                  >
+                    <img
+                      src={item.thumbUrl}
+                      alt={item.filename}
+                      className="max-h-[184px] max-w-[280px] object-contain"
+                    />
+                  </button>
                 ) : (
                   <span className="font-mono-metrics text-xs text-[var(--text-secondary)]">
                     {item.status === 'error'
@@ -349,7 +337,7 @@ export function BatchQueueGrid({
 
                 <span
                   data-testid={`card-status-${item.itemId}`}
-                  className="font-mono-metrics absolute top-2 right-2 rounded-full bg-[#0B0D12]/85 px-2.5 py-0.5 text-[10px] font-semibold"
+                  className="font-mono-metrics pointer-events-none absolute top-2 right-2 rounded-full bg-[#0B0D12]/85 px-2.5 py-0.5 text-[10px] font-semibold"
                   style={{ color: badgeColor }}
                 >
                   {item.status === 'done'
@@ -412,16 +400,38 @@ export function BatchQueueGrid({
                 )}
 
                 {item.status === 'done' && (
-                  <div className="mt-auto pt-1">
+                  <div className="mt-auto grid grid-cols-3 gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid={`card-compare-${item.itemId}`}
+                      disabled={isExporting}
+                      onClick={() => onInspectItem(item.itemId)}
+                      aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
+                      className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
+                    >
+                      {t('CARD_COMPARE_BTN', locale)}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`card-brush-${item.itemId}`}
+                      disabled={isExporting}
+                      onClick={() => onRefineItem(item.itemId)}
+                      aria-label={`${t('CARD_BRUSH_BTN', locale)} ${item.filename}`}
+                      className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
+                    >
+                      {t('CARD_BRUSH_BTN', locale)}
+                    </button>
+
                     <button
                       type="button"
                       data-testid={`card-download-${item.itemId}`}
                       disabled={isExporting || exportingItemId === item.itemId}
                       onClick={() => onDownloadSingle(item.itemId)}
                       aria-label={`${t('BATCH_ITEM_DOWNLOAD_BTN', locale)} ${item.filename}`}
-                      className="min-h-[36px] w-full cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
+                      className="min-h-[36px] cursor-pointer rounded-md border border-[var(--accent-primary)]/50 bg-[var(--accent-primary)]/15 px-2 text-[11px] font-semibold text-[var(--text-primary)] transition hover:bg-[var(--accent-primary)]/25 disabled:opacity-50"
                     >
-                      {t('BATCH_ITEM_DOWNLOAD_BTN', locale)} (.{targetFormat})
+                      .{targetFormat}
                     </button>
                   </div>
                 )}

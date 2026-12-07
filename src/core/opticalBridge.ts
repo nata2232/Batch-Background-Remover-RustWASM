@@ -1,5 +1,8 @@
 import type {
   BatchErrorCode,
+  BrushPatchResult,
+  BrushSessionOpenedResult,
+  BrushToolMode,
   CleanAlphaBBox,
   ExportPreset,
   OpticalBuildZipResult,
@@ -57,6 +60,12 @@ export class OpticalBridge {
           entry.resolve(msg.result);
         } else if (msg.type === 'ZIP_RESULT') {
           entry.resolve(msg.result);
+        } else if (msg.type === 'BRUSH_OPENED') {
+          entry.resolve(msg.result);
+        } else if (msg.type === 'BRUSH_PATCH') {
+          entry.resolve(msg.result);
+        } else if (msg.type === 'BRUSH_CLOSED') {
+          entry.resolve(undefined);
         } else if (msg.type === 'WORKER_ERROR') {
           entry.reject(new OpticalWorkerError(msg.code));
         }
@@ -202,6 +211,136 @@ export class OpticalBridge {
         preset: params.preset,
       };
       worker.postMessage(req);
+    });
+  }
+
+  openBrushSession(params: {
+    jobId: string;
+    itemId: string;
+    file: File;
+    targetWidth: number;
+    targetHeight: number;
+    basePngBuffer?: ArrayBuffer;
+    maskLz4Buffer?: ArrayBuffer;
+    onStatus?: (code: WorkerStatusCode) => void;
+  }): Promise<BrushSessionOpenedResult> {
+    const worker = this.ensureWorker();
+    const requestId = this.nextRequestId('brush_open');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        onStatus: params.onStatus,
+      });
+
+      const transferables: Transferable[] = [];
+      let baseCopy: ArrayBuffer | undefined;
+      let maskCopy: ArrayBuffer | undefined;
+      if (params.basePngBuffer) {
+        baseCopy = params.basePngBuffer.slice(0);
+        transferables.push(baseCopy);
+      }
+      if (params.maskLz4Buffer) {
+        maskCopy = params.maskLz4Buffer.slice(0);
+        transferables.push(maskCopy);
+      }
+
+      const req: OpticalWorkerRequest = {
+        type: 'OPEN_BRUSH_SESSION',
+        requestId,
+        jobId: params.jobId,
+        itemId: params.itemId,
+        file: params.file,
+        targetWidth: params.targetWidth,
+        targetHeight: params.targetHeight,
+        basePngBuffer: baseCopy,
+        maskLz4Buffer: maskCopy,
+      };
+      worker.postMessage(req, transferables);
+    });
+  }
+
+  applyBrushStroke(params: {
+    points: number[];
+    radius: number;
+    mode: BrushToolMode;
+    hardness: number;
+  }): Promise<BrushPatchResult> {
+    const worker = this.ensureWorker();
+    const requestId = this.nextRequestId('brush_stroke');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+
+      const req: OpticalWorkerRequest = {
+        type: 'APPLY_BRUSH_STROKE',
+        requestId,
+        points: params.points,
+        radius: params.radius,
+        mode: params.mode,
+        hardness: params.hardness,
+      };
+      worker.postMessage(req);
+    });
+  }
+
+  undoBrushStroke(): Promise<BrushPatchResult> {
+    const worker = this.ensureWorker();
+    const requestId = this.nextRequestId('brush_undo');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      worker.postMessage({ type: 'UNDO_BRUSH_STROKE', requestId } satisfies OpticalWorkerRequest);
+    });
+  }
+
+  commitBrushSession(params: {
+    jobId: string;
+    itemId: string;
+    thumbMaxPx?: number;
+    saveToOpfs: boolean;
+    onStatus?: (code: WorkerStatusCode) => void;
+  }): Promise<OpticalMatteResult> {
+    const worker = this.ensureWorker();
+    const requestId = this.nextRequestId('brush_commit');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        onStatus: params.onStatus,
+      });
+
+      const req: OpticalWorkerRequest = {
+        type: 'COMMIT_BRUSH_SESSION',
+        requestId,
+        jobId: params.jobId,
+        itemId: params.itemId,
+        thumbMaxPx: params.thumbMaxPx ?? 300,
+        saveToOpfs: params.saveToOpfs,
+      };
+      worker.postMessage(req);
+    });
+  }
+
+  closeBrushSession(): Promise<void> {
+    if (!this.worker) return Promise.resolve();
+    const worker = this.worker;
+    const requestId = this.nextRequestId('brush_close');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      worker.postMessage({ type: 'CLOSE_BRUSH_SESSION', requestId } satisfies OpticalWorkerRequest);
     });
   }
 

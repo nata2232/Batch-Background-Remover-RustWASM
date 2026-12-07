@@ -18,6 +18,7 @@ import type {
   ExportPreset,
   HardwareCapabilities,
   JobCheckpoint,
+  OpticalMatteResult,
   WorkerStatusCode,
 } from './types';
 import { type BatchExportOutcome, type ExportableBatchItem, exportBatchItems } from './zipExporter';
@@ -77,6 +78,7 @@ export class BatchOrchestrator {
 
   private readonly sourceFiles = new Map<string, File>();
   private readonly inMemoryBasePngs = new Map<string, ArrayBuffer>();
+  private readonly inMemoryMaskLz4s = new Map<string, ArrayBuffer>();
   private readonly thumbUrls = new Map<string, string>();
   private readonly pendingIncognitoItemIds: string[] = [];
   private readonly listeners = new Set<SnapshotListener>();
@@ -542,6 +544,9 @@ export class BatchOrchestrator {
         this.isBoundedMemoryMode = true;
         if (matte.basePngBuffer) {
           this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
+          if (matte.maskLz4Buffer) {
+            this.inMemoryMaskLz4s.set(item.itemId, matte.maskLz4Buffer);
+          }
           if (!this.pendingIncognitoItemIds.includes(item.itemId)) {
             this.pendingIncognitoItemIds.push(item.itemId);
           }
@@ -649,6 +654,7 @@ export class BatchOrchestrator {
     // Flush ONLY the output buffers for this downloaded chunk; keep 300px thumbUrl & sourceFiles Map!
     for (const exported of chunkItems) {
       this.inMemoryBasePngs.delete(exported.itemId);
+      this.inMemoryMaskLz4s.delete(exported.itemId);
       const meta = this.items.find((i) => i.itemId === exported.itemId);
       if (meta) {
         meta.chunkFlushed = true;
@@ -711,6 +717,7 @@ export class BatchOrchestrator {
     if (this.isBoundedMemoryMode && completed.length > 0) {
       for (const item of completed) {
         this.inMemoryBasePngs.delete(item.itemId);
+        this.inMemoryMaskLz4s.delete(item.itemId);
         const meta = this.items.find((i) => i.itemId === item.itemId);
         if (meta) meta.chunkFlushed = true;
       }
@@ -720,6 +727,118 @@ export class BatchOrchestrator {
     }
 
     return outcome;
+  }
+
+  /**
+   * Prepares a completed item for full-res CompareViewport or BrushRefineModal editing.
+   * For flushed Incognito items whose RAM buffer was already released, transparently re-runs
+   * AI + Optical matting from the retained original `File` ref without holding other items in RAM.
+   */
+  async prepareItemForEditing(itemId: string): Promise<{
+    jobId: string;
+    item: BatchItemMeta;
+    file: File;
+    basePngBuffer?: ArrayBuffer;
+    maskLz4Buffer?: ArrayBuffer;
+  }> {
+    const item = this.items.find((i) => i.itemId === itemId);
+    if (item?.status !== 'done' || !item.bbox || !item.width || !item.height) {
+      throw new Error(`Item ${itemId} is not ready for editing`);
+    }
+    const file = this.sourceFiles.get(itemId);
+    if (!file) {
+      throw new Error(`Original source File missing for ${itemId}`);
+    }
+
+    if (item.savedToOpfs) {
+      return {
+        jobId: this.jobId,
+        item: { ...item, warnings: [...item.warnings] },
+        file,
+      };
+    }
+
+    let basePngBuffer = this.inMemoryBasePngs.get(itemId);
+    let maskLz4Buffer = this.inMemoryMaskLz4s.get(itemId);
+    if (!basePngBuffer) {
+      const ready = await this.deps.ensureModelReady();
+      if (!ready) {
+        throw new Error('AI model not ready for flushed item regeneration');
+      }
+      const seg = await this.deps.inferenceBridge.segmentImage({
+        itemId,
+        file,
+        maxLongEdgePx: this.runOptions.maxLongEdgePx,
+        preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+        enablePass2: this.runOptions.enablePass2,
+      });
+      const matte = await this.deps.opticalBridge.processMatte({
+        jobId: this.jobId,
+        itemId,
+        file,
+        targetWidth: seg.width,
+        targetHeight: seg.height,
+        maskBuffer: seg.maskBuffer,
+        maskWidth: seg.maskWidth,
+        maskHeight: seg.maskHeight,
+        thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
+        saveToOpfs: false,
+        heicRgbaBuffer: seg.heicRgbaBuffer,
+      });
+      basePngBuffer = matte.basePngBuffer;
+      maskLz4Buffer = matte.maskLz4Buffer;
+    }
+
+    return {
+      jobId: this.jobId,
+      item: { ...item, warnings: [...item.warnings] },
+      file,
+      basePngBuffer,
+      maskLz4Buffer,
+    };
+  }
+
+  /**
+   * Commits an updated matte result from BrushRefineModal back into the batch queue:
+   * updates `cleanAlphaBBox`, replaces `<= 300px` thumbnail URL cleanly, refreshes Incognito
+   * RAM buffer if needed, and updates OPFS `checkpoint.json`.
+   */
+  async applyBrushCommit(itemId: string, matte: OpticalMatteResult): Promise<void> {
+    const item = this.items.find((i) => i.itemId === itemId);
+    if (!item) return;
+
+    const prevThumb = this.thumbUrls.get(itemId);
+    if (prevThumb) {
+      this.revokeThumbUrl(prevThumb);
+    }
+    const nextThumbUrl = this.createThumbUrl(matte.thumbPngBuffer);
+    this.thumbUrls.set(itemId, nextThumbUrl);
+
+    item.bbox = matte.bbox;
+    item.width = matte.width;
+    item.height = matte.height;
+    item.thumbUrl = nextThumbUrl;
+    item.basePngBytes = matte.basePngBytes;
+    item.maskLz4Bytes = matte.maskLz4Bytes;
+    item.savedToOpfs = matte.savedToOpfs;
+    // Clear manual review warnings once user has refined the matte
+    item.warnings = item.warnings.filter(
+      (code) => code !== 'EMPTY_MASK_WARNING' && code !== 'FULL_MASK_WARNING',
+    );
+
+    if (!matte.savedToOpfs && matte.basePngBuffer) {
+      this.inMemoryBasePngs.set(itemId, matte.basePngBuffer);
+      if (matte.maskLz4Buffer) {
+        this.inMemoryMaskLz4s.set(itemId, matte.maskLz4Buffer);
+      }
+      item.chunkFlushed = false;
+      if (!this.pendingIncognitoItemIds.includes(itemId)) {
+        this.pendingIncognitoItemIds.push(itemId);
+      }
+    }
+
+    await this.persistCheckpoint(false);
+    this.emit();
   }
 
   /**
@@ -805,6 +924,7 @@ export class BatchOrchestrator {
     this.thumbUrls.clear();
     this.sourceFiles.clear();
     this.inMemoryBasePngs.clear();
+    this.inMemoryMaskLz4s.clear();
     this.pendingIncognitoItemIds.length = 0;
     this.items = [];
     this.status = 'idle';
@@ -839,6 +959,7 @@ export class BatchOrchestrator {
     this.thumbUrls.clear();
     this.sourceFiles.clear();
     this.inMemoryBasePngs.clear();
+    this.inMemoryMaskLz4s.clear();
     this.pendingIncognitoItemIds.length = 0;
     void this.activeLock?.release();
     this.activeLock = null;

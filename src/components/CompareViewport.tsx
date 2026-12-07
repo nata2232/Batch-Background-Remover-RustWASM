@@ -1,0 +1,309 @@
+import { type PointerEvent, useEffect, useRef, useState, type WheelEvent } from 'react';
+import { t } from '../core/i18n';
+import type { InspectBackdrop, Locale } from '../core/types';
+
+interface CompareViewportProps {
+  locale: Locale;
+  filename: string;
+  width: number;
+  height: number;
+  originalUrl: string | null;
+  cutoutUrl: string | null;
+  isLoading: boolean;
+  isDownloading: boolean;
+  initialBackdrop: InspectBackdrop;
+  onClose: () => void;
+  onOpenBrush: () => void;
+  onDownload: () => void;
+}
+
+export function CompareViewport({
+  locale,
+  filename,
+  width,
+  height,
+  originalUrl,
+  cutoutUrl,
+  isLoading,
+  isDownloading,
+  initialBackdrop,
+  onClose,
+  onOpenBrush,
+  onDownload,
+}: CompareViewportProps) {
+  const [backdrop, setBackdrop] = useState<InspectBackdrop>(initialBackdrop);
+  const [splitPercent, setSplitPercent] = useState<number>(50);
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.15 : 0.87;
+    setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
+  };
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (zoom <= 1) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragStartRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      panX: pan.x,
+      panY: pan.y,
+    };
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const start = dragStartRef.current;
+    if (!start) return;
+    setPan({
+      x: start.panX + (event.clientX - start.x),
+      y: start.panY + (event.clientY - start.y),
+    });
+  };
+
+  const handlePointerUp = () => {
+    dragStartRef.current = null;
+  };
+
+  const handleResetView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setSplitPercent(50);
+  };
+
+  const backdropStyle =
+    backdrop === 'black'
+      ? { backgroundColor: 'var(--inspect-black)' }
+      : backdrop === 'white'
+        ? { backgroundColor: 'var(--inspect-white)' }
+        : backdrop === 'neon'
+          ? { backgroundColor: 'var(--inspect-neon)' }
+          : undefined;
+
+  return (
+    <div
+      data-testid="compare-viewport-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('COMPARE_MODAL_TITLE', locale)}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+    >
+      <div className="flex h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
+        {/* Top bar */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              {t('COMPARE_MODAL_TITLE', locale)}
+            </h2>
+            <p className="font-mono-metrics text-xs text-[var(--text-secondary)]">
+              {filename} · {width}×{height} · {Math.round(zoom * 100)}%
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="compare-open-brush-btn"
+              disabled={isLoading}
+              onClick={onOpenBrush}
+              aria-label={t('COMPARE_OPEN_BRUSH_BTN', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+            >
+              {t('COMPARE_OPEN_BRUSH_BTN', locale)}
+            </button>
+
+            <button
+              type="button"
+              data-testid="compare-download-btn"
+              disabled={isLoading || isDownloading}
+              onClick={onDownload}
+              aria-label={t('COMPARE_DOWNLOAD_BTN', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
+            >
+              {t('COMPARE_DOWNLOAD_BTN', locale)}
+            </button>
+
+            <button
+              type="button"
+              data-testid="compare-close-btn"
+              onClick={onClose}
+              aria-label={t('COMPARE_CLOSE_BTN', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)]"
+            >
+              {t('COMPARE_CLOSE_BTN', locale)}
+            </button>
+          </div>
+        </header>
+
+        {/* Controls strip */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-5 py-2.5">
+          <fieldset
+            className="flex flex-wrap items-center gap-1.5 border-0 p-0"
+            aria-label="Inspect backdrop color"
+          >
+            {(
+              [
+                ['checker', 'BACKDROP_CHECKER'],
+                ['black', 'BACKDROP_BLACK'],
+                ['white', 'BACKDROP_WHITE'],
+                ['neon', 'BACKDROP_NEON'],
+              ] as const
+            ).map(([id, labelKey]) => (
+              <button
+                key={id}
+                type="button"
+                data-testid={`compare-backdrop-${id}`}
+                onClick={() => setBackdrop(id)}
+                aria-label={t(labelKey, locale)}
+                className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition"
+                style={{
+                  borderColor: backdrop === id ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor: backdrop === id ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {t(labelKey, locale)}
+              </button>
+            ))}
+          </fieldset>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="compare-zoom-out"
+              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+              aria-label="Zoom out"
+              className="font-mono-metrics min-h-[36px] min-w-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)]"
+            >
+              -
+            </button>
+            <span className="font-mono-metrics min-w-[46px] text-center text-xs text-[var(--text-primary)]">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              data-testid="compare-zoom-in"
+              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+              aria-label="Zoom in"
+              className="font-mono-metrics min-h-[36px] min-w-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)]"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              data-testid="compare-zoom-reset"
+              onClick={handleResetView}
+              aria-label={t('COMPARE_ZOOM_RESET', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {t('COMPARE_ZOOM_RESET', locale)}
+            </button>
+          </div>
+        </div>
+
+        {/* Main Interactive Stage */}
+        <div
+          data-testid="compare-stage"
+          onWheel={handleWheel}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          className={`relative flex flex-1 items-center justify-center overflow-hidden select-none ${
+            backdrop === 'checker' ? 'bg-inspect-checker' : ''
+          }`}
+          style={{
+            ...backdropStyle,
+            cursor: zoom > 1 ? 'grab' : 'default',
+          }}
+        >
+          {isLoading || !cutoutUrl ? (
+            <p className="rounded-lg bg-[#0B0D12]/80 px-4 py-2 text-xs font-medium text-[var(--text-primary)]">
+              {t('COMPARE_LOADING', locale)}
+            </p>
+          ) : (
+            <div
+              className="relative max-h-[72vh] max-w-[92%] overflow-hidden"
+              style={{
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transformOrigin: 'center center',
+              }}
+            >
+              {/* After: Full-res Cutout */}
+              <img
+                data-testid="compare-after-img"
+                src={cutoutUrl}
+                alt={t('COMPARE_AFTER_LABEL', locale)}
+                draggable={false}
+                className="block max-h-[72vh] max-w-full object-contain"
+              />
+
+              {/* Before: Original Image clipped to splitPercent */}
+              {originalUrl && (
+                <img
+                  data-testid="compare-before-img"
+                  src={originalUrl}
+                  alt={t('COMPARE_BEFORE_LABEL', locale)}
+                  draggable={false}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  style={{
+                    clipPath: `inset(0 ${100 - splitPercent}% 0 0)`,
+                  }}
+                />
+              )}
+
+              {/* Split divider line */}
+              <div
+                className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow-[0_0_8px_rgba(0,0,0,0.85)]"
+                style={{ left: `${splitPercent}%` }}
+              />
+            </div>
+          )}
+
+          {/* Corner labels */}
+          <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-[#0B0D12]/80 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)]">
+            {t('COMPARE_BEFORE_LABEL', locale)}
+          </span>
+          <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-[#0B0D12]/80 px-2.5 py-1 text-[11px] font-semibold text-[var(--status-ok)]">
+            {t('COMPARE_AFTER_LABEL', locale)}
+          </span>
+        </div>
+
+        {/* Bottom Before / After Split Slider */}
+        <footer className="flex items-center gap-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+          <span className="text-xs font-semibold text-[var(--text-secondary)]">
+            {t('COMPARE_BEFORE_LABEL', locale)}
+          </span>
+          <input
+            data-testid="compare-split-slider"
+            type="range"
+            min={0}
+            max={100}
+            value={splitPercent}
+            aria-label="Before and after split slider"
+            onChange={(e) => setSplitPercent(Number.parseInt(e.target.value, 10))}
+            className="w-full accent-[var(--accent-primary)]"
+          />
+          <span className="font-mono-metrics min-w-[38px] text-right text-xs text-[var(--text-primary)]">
+            {splitPercent}%
+          </span>
+          <span className="text-xs font-semibold text-[var(--status-ok)]">
+            {t('COMPARE_AFTER_LABEL', locale)}
+          </span>
+        </footer>
+      </div>
+    </div>
+  );
+}

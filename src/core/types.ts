@@ -12,6 +12,28 @@ export type AspectRatioPreset = 'original' | '1:1' | '4:5';
 
 export type ExportFormat = 'png' | 'jpg';
 
+export type BrushToolMode = 'keep' | 'erase' | 'smart_edge';
+
+export interface BrushSessionOpenedResult {
+  jobId: string;
+  itemId: string;
+  width: number;
+  height: number;
+  workRgbaBuffer: ArrayBuffer;
+  origRgbaBuffer: ArrayBuffer;
+  elapsedMs: number;
+}
+
+export interface BrushPatchResult {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgbaBuffer: ArrayBuffer | null;
+  canUndo: boolean;
+  elapsedMs: number;
+}
+
 export interface CleanAlphaBBox {
   x: number;
   y: number;
@@ -172,6 +194,41 @@ export type OpticalWorkerRequest =
       jobId: string;
       entries: OpticalZipEntry[];
       preset: ExportPreset;
+    }
+  | {
+      type: 'OPEN_BRUSH_SESSION';
+      requestId: string;
+      jobId: string;
+      itemId: string;
+      file: File;
+      targetWidth: number;
+      targetHeight: number;
+      basePngBuffer?: ArrayBuffer;
+      maskLz4Buffer?: ArrayBuffer;
+    }
+  | {
+      type: 'APPLY_BRUSH_STROKE';
+      requestId: string;
+      points: number[];
+      radius: number;
+      mode: BrushToolMode;
+      hardness: number;
+    }
+  | {
+      type: 'UNDO_BRUSH_STROKE';
+      requestId: string;
+    }
+  | {
+      type: 'COMMIT_BRUSH_SESSION';
+      requestId: string;
+      jobId: string;
+      itemId: string;
+      thumbMaxPx: number;
+      saveToOpfs: boolean;
+    }
+  | {
+      type: 'CLOSE_BRUSH_SESSION';
+      requestId: string;
     };
 
 export type OpticalWorkerResponse =
@@ -200,6 +257,20 @@ export type OpticalWorkerResponse =
       type: 'ZIP_RESULT';
       requestId: string;
       result: OpticalBuildZipResult;
+    }
+  | {
+      type: 'BRUSH_OPENED';
+      requestId: string;
+      result: BrushSessionOpenedResult;
+    }
+  | {
+      type: 'BRUSH_PATCH';
+      requestId: string;
+      result: BrushPatchResult;
+    }
+  | {
+      type: 'BRUSH_CLOSED';
+      requestId: string;
     }
   | {
       type: 'WORKER_ERROR';

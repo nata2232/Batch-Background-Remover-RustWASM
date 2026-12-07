@@ -102,7 +102,46 @@ export type MessageKey =
   | 'INCOGNITO_CHUNK_TITLE'
   | 'INCOGNITO_CHUNK_DESC'
   | 'INCOGNITO_CHUNK_CTA'
-  | 'BATCH_QUOTA_FALLBACK_NOTICE';
+  | 'BATCH_QUOTA_FALLBACK_NOTICE'
+  | 'PRESET_SECTION_TITLE'
+  | 'PRESET_NO_AI_HINT'
+  | 'PRESET_QUICK_TRANSPARENT'
+  | 'PRESET_QUICK_WHITE_1X1'
+  | 'PRESET_QUICK_WHITE_4X5'
+  | 'PRESET_AUTOTRIM'
+  | 'PRESET_PADDING'
+  | 'PRESET_ASPECT'
+  | 'PRESET_ASPECT_ORIGINAL'
+  | 'PRESET_BACKGROUND'
+  | 'PRESET_BG_TRANSPARENT'
+  | 'PRESET_BG_WHITE'
+  | 'PRESET_BG_BLACK'
+  | 'PRESET_BG_CUSTOM'
+  | 'PRESET_FORMAT'
+  | 'CARD_COMPARE_BTN'
+  | 'CARD_BRUSH_BTN'
+  | 'COMPARE_MODAL_TITLE'
+  | 'COMPARE_BEFORE_LABEL'
+  | 'COMPARE_AFTER_LABEL'
+  | 'COMPARE_ZOOM_RESET'
+  | 'COMPARE_CLOSE_BTN'
+  | 'COMPARE_OPEN_BRUSH_BTN'
+  | 'COMPARE_DOWNLOAD_BTN'
+  | 'COMPARE_LOADING'
+  | 'BRUSH_MODAL_TITLE'
+  | 'BRUSH_TOOL_KEEP'
+  | 'BRUSH_TOOL_ERASE'
+  | 'BRUSH_TOOL_SMART_EDGE'
+  | 'BRUSH_TOOL_PAN'
+  | 'BRUSH_SIZE_LABEL'
+  | 'BRUSH_HARDNESS_LABEL'
+  | 'BRUSH_UNDO_BTN'
+  | 'BRUSH_SHOW_ORIGINAL'
+  | 'BRUSH_CANCEL_BTN'
+  | 'BRUSH_SAVE_BTN'
+  | 'BRUSH_SAVING'
+  | 'BRUSH_LAST_STROKE_MS'
+  | 'BRUSH_LOADING_SESSION';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -123,7 +162,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Ready',
     STATE_FAILED: 'Failed',
     M0_STATUS_NOTE:
-      'Milestone 3 active: O(1) RAM sequential batch queue, Web Locks multi-tab safety, Incognito 10-image chunking & OPFS disk-streamed ZIP.',
+      'Milestone 4 active: Sub-50ms Dirty-ROI Brush Refine (Keep / Erase / Smart Edge), Before/After Compare Viewport & Instant E-Commerce Export Presets.',
     tier1_gpu_fast: 'Tier 1 · GPU Fast',
     tier2_gpu_standard: 'Tier 2 · GPU Standard',
     tier3_cpu_fallback: 'Tier 3 · CPU Fallback',
@@ -217,6 +256,45 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     INCOGNITO_CHUNK_CTA: 'Download Chunk & Continue',
     BATCH_QUOTA_FALLBACK_NOTICE:
       'Storage quota reached mid-batch: switched automatically to bounded 10-image RAM chunks.',
+    PRESET_SECTION_TITLE: 'Batch E-Commerce Export Preset',
+    PRESET_NO_AI_HINT: 'Applies directly from saved straight-alpha base PNGs — zero AI re-runs.',
+    PRESET_QUICK_TRANSPARENT: 'Transparent PNG',
+    PRESET_QUICK_WHITE_1X1: 'Marketplace 1:1 White JPG',
+    PRESET_QUICK_WHITE_4X5: 'Catalog 4:5 White JPG',
+    PRESET_AUTOTRIM: 'Auto-Trim to Subject',
+    PRESET_PADDING: 'Padding',
+    PRESET_ASPECT: 'Aspect Ratio',
+    PRESET_ASPECT_ORIGINAL: 'Original',
+    PRESET_BACKGROUND: 'Background',
+    PRESET_BG_TRANSPARENT: 'Transparent',
+    PRESET_BG_WHITE: 'White',
+    PRESET_BG_BLACK: 'Black',
+    PRESET_BG_CUSTOM: 'Custom',
+    PRESET_FORMAT: 'Format',
+    CARD_COMPARE_BTN: 'Compare',
+    CARD_BRUSH_BTN: 'Refine Brush',
+    COMPARE_MODAL_TITLE: 'Inspect & Compare Cutout',
+    COMPARE_BEFORE_LABEL: 'Original',
+    COMPARE_AFTER_LABEL: 'Cutout',
+    COMPARE_ZOOM_RESET: 'Reset',
+    COMPARE_CLOSE_BTN: 'Close',
+    COMPARE_OPEN_BRUSH_BTN: 'Refine with Brush',
+    COMPARE_DOWNLOAD_BTN: 'Download (Preset)',
+    COMPARE_LOADING: 'Loading full-resolution preview from local storage…',
+    BRUSH_MODAL_TITLE: 'Local Edge Brush Refine (< 50ms Dirty-ROI)',
+    BRUSH_TOOL_KEEP: 'Keep',
+    BRUSH_TOOL_ERASE: 'Erase',
+    BRUSH_TOOL_SMART_EDGE: 'Smart Edge',
+    BRUSH_TOOL_PAN: 'Pan',
+    BRUSH_SIZE_LABEL: 'Brush Size',
+    BRUSH_HARDNESS_LABEL: 'Hardness',
+    BRUSH_UNDO_BTN: 'Undo',
+    BRUSH_SHOW_ORIGINAL: 'Hold / Toggle Original',
+    BRUSH_CANCEL_BTN: 'Cancel',
+    BRUSH_SAVE_BTN: 'Save & Update Cutout',
+    BRUSH_SAVING: 'Saving to OPFS…',
+    BRUSH_LAST_STROKE_MS: 'Last ROI stroke',
+    BRUSH_LOADING_SESSION: 'Loading original & matte into Rust/WASM session…',
     IDLE: 'Idle',
     WASM_LOADING: 'Loading Rust/WASM optical core…',
     WASM_READY: 'Rust/WASM core ready',
@@ -261,7 +339,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Sẵn sàng',
     STATE_FAILED: 'Lỗi',
     M0_STATUS_NOTE:
-      'Milestone 3 đang hoạt động: Hàng đợi lô O(1) RAM, khóa đa tab Web Locks, chia chặng 10 ảnh Ẩn danh & xuất ZIP trực tiếp từ ổ đĩa OPFS.',
+      'Milestone 4 đang hoạt động: Cọ tinh chỉnh cục bộ < 50ms (Keep / Erase / Smart Edge), Soi viền Before/After Zoom & Preset xuất E-Commerce không chạy lại AI.',
     tier1_gpu_fast: 'Tier 1 · GPU Nhanh',
     tier2_gpu_standard: 'Tier 2 · GPU Tiêu chuẩn',
     tier3_cpu_fallback: 'Tier 3 · CPU Dự phòng',
@@ -356,6 +434,45 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     INCOGNITO_CHUNK_CTA: 'Tải chặng & Chạy tiếp',
     BATCH_QUOTA_FALLBACK_NOTICE:
       'Hết dung lượng lưu trữ tạm giữa chừng: đã tự động chuyển sang chia chặng 10 ảnh trong RAM.',
+    PRESET_SECTION_TITLE: 'Preset xuất hàng loạt E-Commerce',
+    PRESET_NO_AI_HINT: 'Áp dụng trực tiếp từ ảnh gốc Straight-Alpha đã lưu — không chạy lại AI.',
+    PRESET_QUICK_TRANSPARENT: 'PNG trong suốt',
+    PRESET_QUICK_WHITE_1X1: 'Sàn TMĐT 1:1 Nền trắng JPG',
+    PRESET_QUICK_WHITE_4X5: 'Danh mục 4:5 Nền trắng JPG',
+    PRESET_AUTOTRIM: 'Tự cắt sát chủ thể (Auto-Trim)',
+    PRESET_PADDING: 'Lề đệm',
+    PRESET_ASPECT: 'Tỷ lệ khung',
+    PRESET_ASPECT_ORIGINAL: 'Gốc',
+    PRESET_BACKGROUND: 'Màu nền',
+    PRESET_BG_TRANSPARENT: 'Trong suốt',
+    PRESET_BG_WHITE: 'Trắng',
+    PRESET_BG_BLACK: 'Đen',
+    PRESET_BG_CUSTOM: 'Tùy chọn',
+    PRESET_FORMAT: 'Định dạng',
+    CARD_COMPARE_BTN: 'Soi viền',
+    CARD_BRUSH_BTN: 'Cọ sửa viền',
+    COMPARE_MODAL_TITLE: 'Soi viền & So sánh Trước / Sau',
+    COMPARE_BEFORE_LABEL: 'Ảnh gốc',
+    COMPARE_AFTER_LABEL: 'Đã tách nền',
+    COMPARE_ZOOM_RESET: 'Đặt lại',
+    COMPARE_CLOSE_BTN: 'Đóng',
+    COMPARE_OPEN_BRUSH_BTN: 'Mở cọ tinh chỉnh',
+    COMPARE_DOWNLOAD_BTN: 'Tải ảnh (theo Preset)',
+    COMPARE_LOADING: 'Đang nạp bản xem trước độ phân giải đầy đủ từ đĩa cục bộ…',
+    BRUSH_MODAL_TITLE: 'Cọ tinh chỉnh cục bộ (< 50ms Dirty-ROI)',
+    BRUSH_TOOL_KEEP: 'Giữ (Keep)',
+    BRUSH_TOOL_ERASE: 'Xóa (Erase)',
+    BRUSH_TOOL_SMART_EDGE: 'Viền thông minh',
+    BRUSH_TOOL_PAN: 'Kéo vùng nhìn',
+    BRUSH_SIZE_LABEL: 'Cỡ cọ',
+    BRUSH_HARDNESS_LABEL: 'Độ cứng',
+    BRUSH_UNDO_BTN: 'Hoàn tác',
+    BRUSH_SHOW_ORIGINAL: 'Xem ảnh gốc',
+    BRUSH_CANCEL_BTN: 'Hủy',
+    BRUSH_SAVE_BTN: 'Lưu & Cập nhật',
+    BRUSH_SAVING: 'Đang lưu OPFS…',
+    BRUSH_LAST_STROKE_MS: 'Nét cọ ROI gần nhất',
+    BRUSH_LOADING_SESSION: 'Đang nạp ảnh gốc & mặt nạ vào phiên Rust/WASM…',
     IDLE: 'Chờ xử lý',
     WASM_LOADING: 'Đang nạp lõi quang học Rust/WASM…',
     WASM_READY: 'Lõi Rust/WASM sẵn sàng',

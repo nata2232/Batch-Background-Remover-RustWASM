@@ -337,4 +337,109 @@ describe('BatchOrchestrator', () => {
 
     orchestrator.dispose();
   });
+
+  it('prepares items for editing and applies brush commits (revoking old thumb, clearing mask warnings, updating checkpoint)', async () => {
+    const { adapter, checkpoints } = makeMemoryOpfs();
+    let thumbIdx = 0;
+    const revokedUrls: string[] = [];
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId }) => ({
+        itemId,
+        originalWidth: 800,
+        originalHeight: 600,
+        width: 800,
+        height: 600,
+        maskWidth: 320,
+        maskHeight: 320,
+        maskBuffer: new Float32Array(4).buffer,
+        warnings: ['EMPTY_MASK_WARNING' as const],
+        pass2Applied: false,
+        pass2IoU: null,
+        hadExistingAlpha: false,
+        elapsedMs: 40,
+        activeProvider: 'webgpu' as const,
+        fallbackTriggered: false,
+      })),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId, saveToOpfs }) => ({
+        itemId,
+        jobId,
+        width: 800,
+        height: 600,
+        bbox: { x: 20, y: 20, width: 100, height: 100 },
+        thumbWidth: 300,
+        thumbHeight: 225,
+        thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+        basePngBytes: 15000,
+        maskLz4Bytes: 1800,
+        specklesRemoved: 0,
+        savedToOpfs: saveToOpfs,
+        basePngBuffer: saveToOpfs ? undefined : new Uint8Array([137, 80, 78, 71]).buffer,
+        maskLz4Buffer: saveToOpfs ? undefined : new Uint8Array([4, 3, 2, 1]).buffer,
+        elapsedMs: 25,
+      })),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => `blob:thumb-${++thumbIdx}`,
+      revokeThumbUrl: (url) => revokedUrls.push(url),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    await orchestrator.enqueueFiles([makeFile('product.jpg')]);
+    const initialSnap = orchestrator.getSnapshot();
+    const item = initialSnap.items[0];
+    expect(item).toBeDefined();
+    if (!item) throw new Error('Expected item');
+    expect(item.warnings).toContain('EMPTY_MASK_WARNING');
+    const oldThumbUrl = item.thumbUrl;
+
+    const prepared = await orchestrator.prepareItemForEditing(item.itemId);
+    expect(prepared.file.name).toBe('product.jpg');
+    expect(prepared.basePngBuffer).toBeUndefined();
+
+    const cpCountBefore = checkpoints.length;
+    await orchestrator.applyBrushCommit(item.itemId, {
+      itemId: item.itemId,
+      jobId: initialSnap.jobId,
+      width: 800,
+      height: 600,
+      bbox: { x: 10, y: 15, width: 420, height: 310 },
+      thumbWidth: 300,
+      thumbHeight: 225,
+      thumbPngBuffer: new Uint8Array([9, 8, 7]).buffer,
+      basePngBytes: 19000,
+      maskLz4Bytes: 2100,
+      specklesRemoved: 0,
+      savedToOpfs: true,
+      elapsedMs: 18,
+    });
+
+    const updated = orchestrator.getSnapshot().items[0];
+    expect(updated?.bbox).toEqual({ x: 10, y: 15, width: 420, height: 310 });
+    expect(updated?.warnings).not.toContain('EMPTY_MASK_WARNING');
+    expect(updated?.thumbUrl).toBe('blob:thumb-2');
+    expect(revokedUrls).toContain(oldThumbUrl);
+    expect(checkpoints.length).toBeGreaterThan(cpCountBefore);
+    expect(checkpoints[checkpoints.length - 1]?.completedItems[0]?.bbox).toEqual({
+      x: 10,
+      y: 15,
+      width: 420,
+      height: 310,
+    });
+
+    orchestrator.dispose();
+  });
 });

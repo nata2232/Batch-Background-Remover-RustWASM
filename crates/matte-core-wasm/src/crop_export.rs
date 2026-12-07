@@ -548,4 +548,58 @@ mod tests {
         // 20 + 2*2 = 24 -> 1:1 square = 24x24
         assert_eq!((ow, oh), (24, 24));
     }
+
+    #[test]
+    #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
+    fn bench_30_ecommerce_preset_reexports_under_5s() {
+        let w = 1200usize;
+        let h = 1200usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 150..1050 {
+            for x in 250..950 {
+                let i = (y * w + x) * 4;
+                rgba[i] = ((x * 255) / w) as u8;
+                rgba[i + 1] = ((y * 255) / h) as u8;
+                rgba[i + 2] = 160;
+                rgba[i + 3] = 255;
+            }
+        }
+        let base_png =
+            encode_straight_rgba_png(&rgba, w as u32, h as u32).expect("encode synthetic base.png");
+        let bbox = CleanAlphaBBox {
+            x: 250,
+            y: 150,
+            width: 700,
+            height: 900,
+        };
+        let opts = ExportPresetOptions {
+            auto_trim: true,
+            padding_percent: 10,
+            aspect_mode: AspectRatioMode::Square1x1,
+            bg_solid: true,
+            bg_rgb: [255, 255, 255],
+            output_jpg: true,
+            jpg_quality: 92,
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..30 {
+            let (decoded, dw, dh) = decode_straight_rgba_png(&base_png).expect("decode base.png");
+            let jpg = apply_export_preset(&decoded, dw as usize, dh as usize, bbox, opts)
+                .expect("export 1:1 white JPG");
+            total_bytes += jpg.len();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "[M4 Bench] 30x 1200x1200 Auto-Trim + 10% Pad + 1:1 White JPG: {:.1} ms (total {} KB)",
+            elapsed.as_secs_f64() * 1000.0,
+            total_bytes / 1024
+        );
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "30 preset re-exports took {:?}, exceeding 5s AC",
+            elapsed
+        );
+    }
 }

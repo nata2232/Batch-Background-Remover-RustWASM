@@ -239,7 +239,7 @@ async function getLazyLibheif(): Promise<LibheifInstance> {
   return lazyLibheifPromise;
 }
 
-async function decodeHeicViaLazyWasm(
+export async function decodeHeicViaLazyWasm(
   file: File,
   maxLongEdgePx: number,
   onStatus?: (code: WorkerStatusCode) => void,

@@ -7,6 +7,7 @@ pub mod trimap_band;
 
 use wasm_bindgen::prelude::*;
 
+use crate::brush_refine::{BrushMode, BrushRoiPatch, BrushSessionCore};
 use crate::crop_export::{
     apply_export_preset, downscale_straight_rgba_thumbnail, filter_speckles_with_trimap,
     AspectRatioMode, CleanAlphaBBox, ExportPresetOptions, CLEAN_BBOX_ALPHA_THRESHOLD,
@@ -16,7 +17,7 @@ use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationC
 use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
 use crate::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
 use crate::trimap_band::{
-    adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4,
+    adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4, decompress_mask_lz4,
     upsample_mask_bilinear_u8,
 };
 
@@ -247,6 +248,146 @@ pub fn export_from_base_png(
         },
     )
     .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Dirty-ROI RGBA patch returned to JS after a local brush stroke or undo.
+#[wasm_bindgen]
+pub struct BrushPatchOutput {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl BrushPatchOutput {
+    pub fn x(&self) -> u32 {
+        self.x
+    }
+
+    pub fn y(&self) -> u32 {
+        self.y
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn take_rgba(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rgba)
+    }
+}
+
+impl From<BrushRoiPatch> for BrushPatchOutput {
+    fn from(patch: BrushRoiPatch) -> Self {
+        Self {
+            x: patch.x,
+            y: patch.y,
+            width: patch.width,
+            height: patch.height,
+            rgba: patch.rgba,
+        }
+    }
+}
+
+/// Stateful WASM brush refinement session held inside `optical.worker.ts` while modal is open.
+#[wasm_bindgen]
+pub struct BrushSession {
+    core: BrushSessionCore,
+}
+
+#[wasm_bindgen]
+impl BrushSession {
+    /// Initializes a brush session from full-res original RGBA, encoded `.base.png`,
+    /// and optional `.mask.lz4` (falls back to `.base.png` alpha channel if empty).
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        orig_rgba: &[u8],
+        base_png: &[u8],
+        mask_lz4: &[u8],
+    ) -> Result<BrushSession, JsValue> {
+        let (work_rgba, w, h) =
+            decode_straight_rgba_png(base_png).map_err(|e| JsValue::from_str(&e))?;
+        let width = w as usize;
+        let height = h as usize;
+        let n = width * height;
+
+        if orig_rgba.len() != n * 4 {
+            return Err(JsValue::from_str(
+                "Original RGBA dimensions do not match base PNG",
+            ));
+        }
+
+        let alpha = if !mask_lz4.is_empty() {
+            match decompress_mask_lz4(mask_lz4) {
+                Ok(restored) if restored.len() == n => restored,
+                _ => {
+                    let px: &[[u8; 4]] = bytemuck::cast_slice(&work_rgba);
+                    px.iter().map(|p| p[3]).collect()
+                }
+            }
+        } else {
+            let px: &[[u8; 4]] = bytemuck::cast_slice(&work_rgba);
+            px.iter().map(|p| p[3]).collect()
+        };
+
+        let core = BrushSessionCore::new(orig_rgba.to_vec(), work_rgba, alpha, width, height)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(Self { core })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.core.width() as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.core.height() as u32
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.core.can_undo()
+    }
+
+    pub fn copy_work_rgba(&self) -> Vec<u8> {
+        self.core.work_rgba().to_vec()
+    }
+
+    pub fn apply_stroke(
+        &mut self,
+        points: &[f32],
+        radius: f32,
+        mode_code: u8,
+        hardness: f32,
+    ) -> Option<BrushPatchOutput> {
+        self.core
+            .apply_stroke(points, radius, BrushMode::from_code(mode_code), hardness)
+            .map(BrushPatchOutput::from)
+    }
+
+    pub fn undo(&mut self) -> Option<BrushPatchOutput> {
+        self.core.undo().map(BrushPatchOutput::from)
+    }
+
+    pub fn commit(&self, thumb_max_px: u32) -> Result<OpticalMatteOutput, JsValue> {
+        let res = self
+            .core
+            .commit(thumb_max_px)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(OpticalMatteOutput {
+            base_png: res.base_png,
+            mask_lz4: res.mask_lz4,
+            thumb_png: res.thumb_png,
+            bbox: res.bbox,
+            thumb_w: res.thumb_w,
+            thumb_h: res.thumb_h,
+            speckles_removed: 0,
+        })
+    }
 }
 
 #[cfg(test)]

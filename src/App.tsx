@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BatchDropzone } from './components/BatchDropzone';
 import { BatchQueueGrid } from './components/BatchQueueGrid';
+import { BrushRefineModal } from './components/BrushRefineModal';
+import { CompareViewport } from './components/CompareViewport';
+import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
 import { RecoveryBanner } from './components/RecoveryBanner';
 import { BatchOrchestrator } from './core/batchOrchestrator';
@@ -14,6 +17,9 @@ import { OpticalBridge, OpticalWorkerError } from './core/opticalBridge';
 import type {
   BatchErrorCode,
   BatchSnapshot,
+  BrushPatchResult,
+  BrushSessionOpenedResult,
+  BrushToolMode,
   ExecutionProvider,
   ExportPreset,
   HardwareCapabilities,
@@ -26,15 +32,6 @@ import type {
 } from './core/types';
 import { DEFAULT_TRANSPARENT_PNG_PRESET, exportBatchItems } from './core/zipExporter';
 
-const WHITE_BG_SQUARE_JPG_PRESET: ExportPreset = {
-  autoTrim: true,
-  paddingPercent: 10,
-  aspectRatio: '1:1',
-  backgroundColor: '#FFFFFF',
-  format: 'jpg',
-  jpgQuality: 92,
-};
-
 const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
 
 interface LastExportSummary {
@@ -42,6 +39,26 @@ interface LastExportSummary {
   bytes: number;
   elapsedMs: number;
   mode: 'single' | 'zip-opfs' | 'zip-bounded-chunk';
+}
+
+interface CompareModalState {
+  itemId: string;
+  filename: string;
+  width: number;
+  height: number;
+  originalUrl: string | null;
+  cutoutUrl: string | null;
+  isLoading: boolean;
+}
+
+interface BrushModalState {
+  jobId: string;
+  itemId: string;
+  filename: string;
+  savedToOpfs: boolean;
+  sessionData: BrushSessionOpenedResult | null;
+  isLoading: boolean;
+  isSaving: boolean;
 }
 
 function formatMiB(bytes: number): string {
@@ -66,13 +83,16 @@ export function App() {
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
   const [inspectBackdrop, setInspectBackdrop] = useState<InspectBackdrop>('checker');
-  const [exportMode, setExportMode] = useState<'png' | 'jpg-white'>('png');
+  const [exportPreset, setExportPreset] = useState<ExportPreset>(DEFAULT_TRANSPARENT_PNG_PRESET);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportingItemId, setExportingItemId] = useState<string | null>(null);
   const [exportErrorCode, setExportErrorCode] = useState<BatchErrorCode | null>(null);
   const [lastExportSummary, setLastExportSummary] = useState<LastExportSummary | null>(null);
   const [recoverableSessions, setRecoverableSessions] = useState<RecoverableBatchSession[]>([]);
   const [batchSnapshot, setBatchSnapshot] = useState<BatchSnapshot | null>(null);
+
+  const [compareModal, setCompareModal] = useState<CompareModalState | null>(null);
+  const [brushModal, setBrushModal] = useState<BrushModalState | null>(null);
 
   const inferenceBridgeRef = useRef<InferenceBridge | null>(null);
   const opticalBridgeRef = useRef<OpticalBridge | null>(null);
@@ -83,13 +103,17 @@ export function App() {
   const activeProviderRef = useRef<ExecutionProvider | null>(null);
   const enablePass2Ref = useRef<boolean>(true);
   const preserveAlphaRef = useRef<boolean>(true);
+  const compareUrlsRef = useRef<string[]>([]);
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
 
-  const getActivePreset = useCallback((): ExportPreset => {
-    return exportMode === 'jpg-white' ? WHITE_BG_SQUARE_JPG_PRESET : DEFAULT_TRANSPARENT_PNG_PRESET;
-  }, [exportMode]);
+  const revokeCompareUrls = useCallback(() => {
+    for (const url of compareUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    compareUrlsRef.current = [];
+  }, []);
 
   const ensureModelLoaded = useCallback(
     async (targetModel: ModelId, forceReload = false): Promise<boolean> => {
@@ -205,6 +229,7 @@ export function App() {
 
     return () => {
       active = false;
+      revokeCompareUrls();
       unsubscribe();
       orchestrator.dispose();
       inferenceBridge.terminate();
@@ -213,7 +238,7 @@ export function App() {
       inferenceBridgeRef.current = null;
       opticalBridgeRef.current = null;
     };
-  }, [ensureModelLoaded]);
+  }, [ensureModelLoaded, revokeCompareUrls]);
 
   const handleToggleLocale = () => {
     const next: Locale = locale === 'en' ? 'vi' : 'en';
@@ -267,7 +292,7 @@ export function App() {
     setIsExporting(true);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.exportCompleted(getActivePreset());
+      const outcome = await orch.exportCompleted(exportPreset);
       setLastExportSummary({
         filename: outcome.downloadFilename,
         bytes: outcome.totalBytes,
@@ -288,7 +313,7 @@ export function App() {
     setExportingItemId(itemId);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.exportSingleItem(itemId, getActivePreset());
+      const outcome = await orch.exportSingleItem(itemId, exportPreset);
       setLastExportSummary({
         filename: outcome.downloadFilename,
         bytes: outcome.totalBytes,
@@ -309,7 +334,7 @@ export function App() {
     setIsExporting(true);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.downloadIncognitoChunkAndContinue(getActivePreset());
+      const outcome = await orch.downloadIncognitoChunkAndContinue(exportPreset);
       if (outcome) {
         setLastExportSummary({
           filename: outcome.downloadFilename,
@@ -354,7 +379,7 @@ export function App() {
           bbox: item.bbox,
           savedToOpfs: true,
         })),
-        preset: getActivePreset(),
+        preset: exportPreset,
         opticalBridge,
         zipDownloadName: `recovered-${session.completedItems.length}-images.zip`,
         markDownloaded: true,
@@ -379,7 +404,170 @@ export function App() {
     setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== jobId));
   };
 
+  const handleCloseCompare = useCallback(() => {
+    revokeCompareUrls();
+    setCompareModal(null);
+  }, [revokeCompareUrls]);
+
+  const handleOpenCompare = async (itemId: string) => {
+    const orch = orchestratorRef.current;
+    const opticalBridge = opticalBridgeRef.current;
+    if (!orch || !opticalBridge) return;
+
+    const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
+    if (!existing) return;
+
+    revokeCompareUrls();
+    setCompareModal({
+      itemId,
+      filename: existing.filename,
+      width: existing.width ?? 0,
+      height: existing.height ?? 0,
+      originalUrl: null,
+      cutoutUrl: null,
+      isLoading: true,
+    });
+
+    try {
+      const prepared = await orch.prepareItemForEditing(itemId);
+      const exported = await opticalBridge.exportItem({
+        jobId: prepared.jobId,
+        itemId: prepared.item.itemId,
+        bbox: prepared.item.bbox ?? {
+          x: 0,
+          y: 0,
+          width: prepared.item.width ?? 1,
+          height: prepared.item.height ?? 1,
+        },
+        preset: DEFAULT_TRANSPARENT_PNG_PRESET,
+        basePngBuffer: prepared.basePngBuffer,
+      });
+
+      const cutoutBlob = new Blob([exported.outputBuffer], { type: 'image/png' });
+      const cutoutUrl = URL.createObjectURL(cutoutBlob);
+      const originalUrl = URL.createObjectURL(prepared.file);
+      compareUrlsRef.current = [cutoutUrl, originalUrl];
+
+      setCompareModal({
+        itemId,
+        filename: prepared.item.filename,
+        width: prepared.item.width ?? 0,
+        height: prepared.item.height ?? 0,
+        originalUrl,
+        cutoutUrl,
+        isLoading: false,
+      });
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+      handleCloseCompare();
+    }
+  };
+
+  const handleCloseBrush = useCallback(() => {
+    void opticalBridgeRef.current?.closeBrushSession().catch(() => {});
+    setBrushModal(null);
+  }, []);
+
+  const handleOpenBrush = async (itemId: string) => {
+    const orch = orchestratorRef.current;
+    const opticalBridge = opticalBridgeRef.current;
+    if (!orch || !opticalBridge) return;
+
+    const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
+    if (!existing?.width || !existing.height) return;
+
+    // Close CompareViewport cleanly if transitioning from Compare -> Brush
+    handleCloseCompare();
+    setExportErrorCode(null);
+
+    setBrushModal({
+      jobId: orch.getSnapshot().jobId,
+      itemId,
+      filename: existing.filename,
+      savedToOpfs: existing.savedToOpfs,
+      sessionData: null,
+      isLoading: true,
+      isSaving: false,
+    });
+
+    try {
+      const prepared = await orch.prepareItemForEditing(itemId);
+      const opened = await opticalBridge.openBrushSession({
+        jobId: prepared.jobId,
+        itemId: prepared.item.itemId,
+        file: prepared.file,
+        targetWidth: prepared.item.width ?? existing.width,
+        targetHeight: prepared.item.height ?? existing.height,
+        basePngBuffer: prepared.basePngBuffer,
+        maskLz4Buffer: prepared.maskLz4Buffer,
+      });
+
+      setBrushModal({
+        jobId: prepared.jobId,
+        itemId: prepared.item.itemId,
+        filename: prepared.item.filename,
+        savedToOpfs: prepared.item.savedToOpfs,
+        sessionData: opened,
+        isLoading: false,
+        isSaving: false,
+      });
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+      handleCloseBrush();
+    }
+  };
+
+  const handleApplyBrushStroke = useCallback(
+    async (params: {
+      points: number[];
+      radius: number;
+      mode: BrushToolMode;
+      hardness: number;
+    }): Promise<BrushPatchResult> => {
+      const bridge = opticalBridgeRef.current;
+      if (!bridge) {
+        throw new Error('Optical bridge unavailable');
+      }
+      return bridge.applyBrushStroke(params);
+    },
+    [],
+  );
+
+  const handleUndoBrushStroke = useCallback(async (): Promise<BrushPatchResult> => {
+    const bridge = opticalBridgeRef.current;
+    if (!bridge) {
+      throw new Error('Optical bridge unavailable');
+    }
+    return bridge.undoBrushStroke();
+  }, []);
+
+  const handleCommitBrush = async () => {
+    const orch = orchestratorRef.current;
+    const bridge = opticalBridgeRef.current;
+    if (!orch || !bridge || !brushModal) return;
+
+    setBrushModal((prev) => (prev ? { ...prev, isSaving: true } : null));
+    try {
+      const committed = await bridge.commitBrushSession({
+        jobId: brushModal.jobId,
+        itemId: brushModal.itemId,
+        thumbMaxPx: 300,
+        saveToOpfs: !orch.getSnapshot().isBoundedMemoryMode,
+      });
+      await orch.applyBrushCommit(brushModal.itemId, committed);
+      setBrushModal(null);
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+      handleCloseBrush();
+    }
+  };
+
   const handleClearBatch = async () => {
+    handleCloseCompare();
+    handleCloseBrush();
     setLastExportSummary(null);
     setExportErrorCode(null);
     await orchestratorRef.current?.clearBatch();
@@ -527,6 +715,15 @@ export function App() {
           onFilesSelected={handleFilesSelected}
         />
 
+        {batchSnapshot && batchSnapshot.totalCount > 0 && (
+          <ExportPresetToolbar
+            locale={locale}
+            preset={exportPreset}
+            disabled={isExporting}
+            onChange={setExportPreset}
+          />
+        )}
+
         {exportErrorCode && (
           <div
             data-testid="export-error"
@@ -542,17 +739,18 @@ export function App() {
             locale={locale}
             snapshot={batchSnapshot}
             inspectBackdrop={inspectBackdrop}
-            exportMode={exportMode}
+            exportPreset={exportPreset}
             isExporting={isExporting}
             exportingItemId={exportingItemId}
             lastExportSummary={lastExportSummary}
             onChangeBackdrop={setInspectBackdrop}
-            onChangeExportMode={setExportMode}
             onPause={() => orchestratorRef.current?.pause()}
             onResume={() => void orchestratorRef.current?.startOrResume()}
             onClear={() => void handleClearBatch()}
             onDownloadAll={() => void handleDownloadAll()}
             onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
+            onInspectItem={(itemId) => void handleOpenCompare(itemId)}
+            onRefineItem={(itemId) => void handleOpenBrush(itemId)}
           />
         )}
 
@@ -648,6 +846,38 @@ export function App() {
           <p className="mt-6 text-xs text-[var(--text-secondary)]">{t('M0_STATUS_NOTE', locale)}</p>
         </section>
       </main>
+
+      {compareModal && (
+        <CompareViewport
+          locale={locale}
+          filename={compareModal.filename}
+          width={compareModal.width}
+          height={compareModal.height}
+          originalUrl={compareModal.originalUrl}
+          cutoutUrl={compareModal.cutoutUrl}
+          isLoading={compareModal.isLoading}
+          isDownloading={exportingItemId === compareModal.itemId}
+          initialBackdrop={inspectBackdrop}
+          onClose={handleCloseCompare}
+          onOpenBrush={() => void handleOpenBrush(compareModal.itemId)}
+          onDownload={() => void handleDownloadSingle(compareModal.itemId)}
+        />
+      )}
+
+      {brushModal && (
+        <BrushRefineModal
+          locale={locale}
+          filename={brushModal.filename}
+          initialBackdrop={inspectBackdrop}
+          sessionData={brushModal.sessionData}
+          isLoading={brushModal.isLoading}
+          isSaving={brushModal.isSaving}
+          onApplyStroke={handleApplyBrushStroke}
+          onUndo={handleUndoBrushStroke}
+          onCommit={handleCommitBrush}
+          onCancel={handleCloseBrush}
+        />
+      )}
     </div>
   );
 }
