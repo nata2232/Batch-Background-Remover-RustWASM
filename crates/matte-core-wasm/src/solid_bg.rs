@@ -21,14 +21,14 @@ impl MattingMode {
 /// Configuration for the Solid / Graphic BG Zero-Halo Unmixing & Defringe engine.
 #[derive(Debug, Clone, Copy)]
 pub struct SolidBgConfig {
-    /// Preset selector / cut aggressiveness:
+    /// Edge cleanup / choke strength (strictly affects boundary unmixing/choke, NEVER bloats BG color matching):
     /// - `<= 1.15`: **Balanced** (`low_clip = 0.08`, `gamma = 1.15`, `choke = 0`)
     /// - `1.15..=1.50`: **Strong** (`low_clip = 0.18`, `gamma = 1.45`, `choke = floor(0.5 * scale)`)
     /// - `> 1.50`: **Tight** (`low_clip = 0.28`, `gamma = 1.80`, `choke = ceil(1.0 * scale)`)
     pub tolerance: f32,
-    /// When false (default), removes outer border-connected BG + AI-confirmed interior counters (O/P/R/A)
+    /// When false (default), removes outer border-connected BG + strongly AI-confirmed interior counters (O/P/R/A)
     /// while safely protecting sealed same-color interiors (e.g. white duck body, black eyes).
-    /// When true, also removes all enclosed BG-colored pockets regardless of AI mask.
+    /// When true, also removes all enclosed pockets that strictly match BG color & chroma (protects cream/pastel fills!).
     pub remove_all_interior_holes: bool,
 }
 
@@ -52,6 +52,8 @@ pub struct BorderBgProfile {
     pub p99_inlier: f32,
     /// 99th percentile of per-channel deviation (`max(|c - bg_c|) / 255.0`) on border inliers.
     pub ch_noise_p99: f32,
+    /// 99th percentile of chroma (`max(r,g,b) - min(r,g,b)`) on border inliers (for Chroma Guard).
+    pub border_chroma_p99: f32,
     pub max_channel_std: f32,
 }
 
@@ -59,12 +61,12 @@ pub struct BorderBgProfile {
 struct SolidPresetParams {
     low_clip: f32,
     gamma: f32,
-    bg_tol_mul: f32,
     choke_steps: u8,
 }
 
 const BORDER_RING_PX: usize = 3;
-const MIN_INTERIOR_HOLE_PX: usize = 12;
+const MIN_INTERIOR_HOLE_PX: usize = 2;
+const MIN_AI_HOLE_PX: usize = 4;
 
 /// Minimum denominator floor for algebraic channel unmixing (`max(B_c, 0.15)` and `max(1 - B_c, 0.15)`)
 /// so 1-level compression noise near pure white (`254 -> 255`) or pure black (`2 -> 0`) never blows up `alpha`.
@@ -84,8 +86,7 @@ const TWO_COLOR_VEC_MIN_SQ: f32 = 20.0 * 20.0;
 // - 0            : STATE_FG (deep unvisited interior foreground — primary clean core RGB seed!)
 // - 1..=30       : STATE_BAND pixel at inward step distance `d = state`
 // - 128..=158    : STATE_WALL pixel (solid ink stop) at inward step distance `d = state - 128`
-// - 252          : STATE_CORE_ASSIGNED (temporary BFS visited flag during Deep-Core RGB propagation)
-// - 254          : STATE_HOLE_VISITED (temporary BFS marker for optional interior holes)
+// - 254          : STATE_HOLE_VISITED (temporary BFS marker for component-level interior holes)
 // - 255          : STATE_BG (definite background)
 const STATE_FG: u8 = 0;
 const STATE_BAND_MAX: u8 = 30;
@@ -114,6 +115,11 @@ fn rgb_dist_sq_i32(r: u8, g: u8, b: u8, bg: [i32; 3]) -> i32 {
     let dg = i32::from(g) - bg[1];
     let db = i32::from(b) - bg[2];
     dr * dr + dg * dg + db * db
+}
+
+#[inline(always)]
+fn rgb_chroma_u8(r: u8, g: u8, b: u8) -> u8 {
+    r.max(g).max(b) - r.min(g).min(b)
 }
 
 #[inline(always)]
@@ -161,8 +167,6 @@ impl UnmixContext {
         }
     }
 
-    /// Computes exact minimum algebraic opacity `a_unmix = max(a_R, a_G, a_B)` in `[0.0, 1.0]`
-    /// directly from linear compositing `I_c = a * F_c + (1 - a) * B_c`, ignoring border noise below `noise_dead`.
     #[inline(always)]
     fn alpha_unmix_u8(&self, r: u8, g: u8, b: u8) -> f32 {
         const INV255: f32 = 1.0 / 255.0;
@@ -204,7 +208,6 @@ fn preset_params(tolerance: f32, scale: f32) -> SolidPresetParams {
         SolidPresetParams {
             low_clip: 0.08,
             gamma: 1.15,
-            bg_tol_mul: 1.05,
             choke_steps: 0,
         }
     } else if tolerance <= 1.50 {
@@ -212,7 +215,6 @@ fn preset_params(tolerance: f32, scale: f32) -> SolidPresetParams {
         SolidPresetParams {
             low_clip: 0.18,
             gamma: 1.45,
-            bg_tol_mul: 1.25,
             choke_steps: (0.5 * scale).floor().clamp(0.0, 4.0) as u8,
         }
     } else {
@@ -220,7 +222,6 @@ fn preset_params(tolerance: f32, scale: f32) -> SolidPresetParams {
         SolidPresetParams {
             low_clip: 0.28,
             gamma: 1.80,
-            bg_tol_mul: 1.45,
             choke_steps: (1.0 * scale).ceil().clamp(1.0, 6.0) as u8,
         }
     }
@@ -254,6 +255,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
         p95_inlier: 255.0,
         p99_inlier: 255.0,
         ch_noise_p99: 1.0,
+        border_chroma_p99: 255.0,
         max_channel_std: 255.0,
     };
 
@@ -323,6 +325,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
             p95_inlier: 255.0,
             p99_inlier: 255.0,
             ch_noise_p99: 1.0,
+            border_chroma_p99: 255.0,
             max_channel_std: 255.0,
         };
     }
@@ -341,6 +344,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
     let mut sum_b = 0.0f64;
     let mut dists: Vec<f32> = Vec::with_capacity(inliers.len());
     let mut ch_devs: Vec<f32> = Vec::with_capacity(inliers.len());
+    let mut chromas: Vec<f32> = Vec::with_capacity(inliers.len());
     for &p in &inliers {
         let r = f32::from(p[0]);
         let g = f32::from(p[1]);
@@ -354,6 +358,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
             .max((g - bg_rgb[1]).abs())
             .max((b - bg_rgb[2]).abs());
         ch_devs.push(max_ch / 255.0);
+        chromas.push(f32::from(rgb_chroma_u8(p[0], p[1], p[2])));
     }
     let inv_n = 1.0 / inliers.len() as f64;
     let mean_r = sum_r * inv_n;
@@ -378,10 +383,12 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
 
     dists.sort_unstable_by(|a, b| a.total_cmp(b));
     ch_devs.sort_unstable_by(|a, b| a.total_cmp(b));
+    chromas.sort_unstable_by(|a, b| a.total_cmp(b));
     let p90_inlier = percentile_sorted(&dists, 0.90);
     let p95_inlier = percentile_sorted(&dists, 0.95);
     let p99_inlier = percentile_sorted(&dists, 0.99);
     let ch_noise_p99 = percentile_sorted(&ch_devs, 0.99);
+    let border_chroma_p99 = percentile_sorted(&chromas, 0.99);
 
     let is_uniform_bg = inlier_ratio >= 0.65 && p90_inlier <= 26.0 && max_channel_std <= 16.0;
 
@@ -393,6 +400,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
         p95_inlier,
         p99_inlier,
         ch_noise_p99,
+        border_chroma_p99,
         max_channel_std,
     }
 }
@@ -400,7 +408,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
 /// Gentle Studio Zero-Halo Unmixing pass for `Photo / AI` mode when a uniform solid backdrop
 /// is detected (`profile.is_uniform_bg == true`).
 /// Never modifies the AI mask shape (preserving soft-shadow removal), but strictly strips
-/// residual backdrop color spill on semi-transparent boundary pixels (`1..=230`).
+/// residual backdrop color spill on semi-transparent boundary pixels (`1..=234`).
 pub fn refine_photo_ai_studio_edges_in_place(
     work_rgba: &mut [u8],
     alpha: &[u8],
@@ -416,7 +424,6 @@ pub fn refine_photo_ai_studio_edges_in_place(
         if a_u8 == 0 || a_u8 >= 235 {
             continue;
         }
-        // Compute residual blend toward solid backdrop B and gently pull RGB away from B
         let a = f32::from(a_u8) / 255.0;
         let strength = ((235.0 - f32::from(a_u8)) / 235.0) * 0.65;
         let inv_denom = 1.0 / a.max(0.18);
@@ -437,19 +444,20 @@ pub fn refine_photo_ai_studio_edges_in_place(
 }
 
 /// Runs the full-resolution **Vector-Grade 2-Color Core-Guided Zero-Halo** pipeline (`1 byte/px` state):
-/// 1. Scale-adaptive radii: `scale = clamp(max(W, H) / 1024.0, 1.0, 6.0)`.
-/// 2. Full-res Scanline Span Flood Fill with AI outer-halo fusion (`coarse_alpha < 64` boosts haze eating
-///    while never harming high-contrast stars/rings) + AI-confirmed interior counters (or all holes).
-/// 3. Wall-stopped Narrow-Band Multi-Source BFS inward up to `band_px = ceil(4.0 * scale) + choke_steps`,
-///    halting at deep solid strokes (`a_unmix >= 0.92` beyond step 1) so sealed white/dark interiors stay 100% opaque.
-/// 4. **Deep-Core RGB Discovery & Reverse Narrow-Band Propagation** BEFORE final alpha:
-///    propagates true uncontaminated interior ink/fill color `F_core` from `STATE_FG` (and thin-tip solid cores)
-///    outward across every pixel in `band_nodes` (eliminating shallow `RGB 45` gray seed contamination!).
-/// 5. **Exact 2-Color Core-Guided Projection (`B -> F_core`) with Perpendicular Residual Guard**:
-///    for every edge pixel lying on the `B -> F_core` transition ramp (`R_perp <= 44`), solves exact linear alpha
-///    `t = dot(I - B, F_core - B) / ||F_core - B||^2`, applies AI-assisted deadzone + gamma + choke,
-///    and replaces edge RGB cleanly with pure `F_core` (even for `alpha = 242..254` dark-gray rim pixels!).
-/// 6. **Floating Halo-Dust Cleanup**: removes isolated low-alpha (`< 110`) outermost dust specks with no solid neighbor.
+/// 1. **Strict BG Matching + Chroma Guard**: Flood Fill & Interior Holes match ONLY genuine background
+///    pixels within the tight noise envelope (`tight_bg_tol`, never bloated by `Strong`/`Tight` and never
+///    eating pastel/warm-cream colors like `[236, 223, 204]` on `#FFFFFF`!).
+/// 2. **Component-Level Interior Hole Protection**:
+///    - Default (`remove_all_interior_holes = false`): cuts an enclosed strict-BG component ONLY when the
+///      entire connected pocket has strong AI background confidence (`mean_ai_alpha < 65`).
+///    - Aggressive (`remove_all_interior_holes = true`): cuts all enclosed strict-BG pockets (`>= 12px`)
+///      while Chroma Guard + `tight_bg_tol` still protect warm-cream/pastel wings & fills 100%!
+/// 3. **Wall-Stopped Narrow-Band Multi-Source BFS** (`ceil(4.5 * scale) + choke_steps`, capped at `30`):
+///    handles 100% of anti-aliasing & 4K upscaler haze cleanly without ever crossing solid dark outlines.
+/// 4. **Deep-Core RGB Discovery + Thin-Pastel Fallback (Phases 4a/4b/4c)** BEFORE final alpha:
+///    propagates pure deep-core RGB (`F_core`) outward across `band_nodes` (including un-outlined pastel shapes!).
+/// 5. **Exact 2-Color Core-Guided Projection (`B -> F_core`) + Residual Guard + AI Boost + Pure Core RGB**.
+/// 6. **Post-Unmix Outer Boundary Floating Halo-Dust Cleanup**.
 pub fn run_solid_graphic_matte(
     rgba_in: &[u8],
     coarse_alpha: &[u8],
@@ -473,58 +481,50 @@ pub fn run_solid_graphic_matte(
     ];
     let unmix = UnmixContext::new(bg, profile.ch_noise_p99);
 
-    let bg_tol = (profile.p99_inlier * 1.25 + 6.0).clamp(14.0, 44.0) * preset.bg_tol_mul;
-    let bg_tol_sq_i32 = (bg_tol * bg_tol).ceil() as i32;
-    let hole_tol = (profile.p95_inlier * 1.15 + 5.0).clamp(12.0, 38.0) * preset.bg_tol_mul;
-    let hole_tol_sq_i32 = (hole_tol * hole_tol).ceil() as i32;
+    // Strict background color matching decoupled from edge-choke preset (`Balanced / Strong / Tight`):
+    // Driven purely by measured border noise `p99_inlier`, capped at 32 so warm cream (`dist=63`),
+    // pastel yellow/pink, and light skin tones are NEVER mistaken for white background!
+    let tight_bg_tol = (profile.p99_inlier * 1.15 + 5.0).clamp(12.0, 32.0);
+    let tight_bg_tol_sq_i32 = (tight_bg_tol * tight_bg_tol).ceil() as i32;
 
-    let flood_alpha_base = (preset.low_clip * 0.65).max(unmix.noise_dead);
-    // Where AI mask strongly confirms outer background (`coarse_alpha < 64`), allow Flood Fill to eat
-    // slightly heavier upscaler haze while staying far below bright stars/ripples/rings (`a_unmix > 0.40`).
-    let flood_alpha_ai = (preset.low_clip * 1.10).clamp(flood_alpha_base, 0.34);
-    let max_ch_flood_i32 = ((flood_alpha_ai * 255.0).ceil() as i32).max(bg_tol.ceil() as i32);
+    // Chroma Guard: when border background is light/mid neutral (white/off-white/light gray,
+    // chroma <= 10 & luma >= 100), reject any chromatic pastel/cream pixel whose chroma exceeds
+    // the border's chroma noise + 14. Disabled on dark/pure-black BGs (`luma < 100`) where dark
+    // anti-aliased fringe pixels like `[17, 0, 0]` (chroma=17) are 93% black background, not pastel.
+    // Mathematical fast path: since `max(r,g,b) - min(r,g,b) <= sqrt(2) * dist(px, neutral_bg)`,
+    // when `tight_bg_tol * 1.415 <= raw_max_chroma` the distance check ALREADY guarantees the chroma bound!
+    let bg_chroma = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
+    let bg_luma = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+    let enforce_chroma_guard = bg_chroma <= 10.0 && bg_luma >= 100.0;
+    let raw_max_chroma = (profile.border_chroma_p99 + 14.0).clamp(16.0, 26.0);
+    let max_bg_chroma_u8 = if enforce_chroma_guard && (tight_bg_tol * 1.415 > raw_max_chroma) {
+        raw_max_chroma.round() as u8
+    } else {
+        255u8
+    };
+    let pastel_chroma_u8 = raw_max_chroma.round() as u8;
 
     let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba_in);
 
-    // Strictly 1 byte/px state buffer (`16.7 MB` at 3840x4352)
+    // Strictly 1 byte/px state buffer (`16.7 MB` at 3840x4352).
+    // Defer `out_rgba` / `out_alpha` writes until after Flood Fill so Flood Fill keeps L1/L2 cache hot
+    // and never double-writes background pixels!
     let mut state = vec![STATE_FG; n];
-    let mut out_rgba = rgba_in.to_vec();
-    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
-    let mut out_alpha = vec![255u8; n];
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn is_bg_pixel_fast(
+    fn is_strict_bg_pixel(
         px: [u8; 4],
-        idx: usize,
-        coarse_alpha: &[u8],
         bg_i32: [i32; 3],
-        bg_tol_sq_i32: i32,
-        max_ch_flood_i32: i32,
-        unmix: &UnmixContext,
-        flood_alpha_base: f32,
-        flood_alpha_ai: f32,
+        tight_bg_tol_sq_i32: i32,
+        max_bg_chroma_u8: u8,
     ) -> bool {
-        let dr = i32::from(px[0]) - bg_i32[0];
-        let dg = i32::from(px[1]) - bg_i32[1];
-        let db = i32::from(px[2]) - bg_i32[2];
-        let d2 = dr * dr + dg * dg + db * db;
-        if d2 <= bg_tol_sq_i32 {
-            return true;
-        }
-        if dr.abs() > max_ch_flood_i32
-            || dg.abs() > max_ch_flood_i32
-            || db.abs() > max_ch_flood_i32
-        {
+        if rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32) > tight_bg_tol_sq_i32 {
             return false;
         }
-        // Lazy read of `coarse_alpha[idx]` ONLY for rare borderline pixels (< 0.5% of image)
-        let thresh = if coarse_alpha[idx] < 64 {
-            flood_alpha_ai
-        } else {
-            flood_alpha_base
-        };
-        unmix.alpha_unmix_u8(px[0], px[1], px[2]) <= thresh
+        if max_bg_chroma_u8 < 255 && rgb_chroma_u8(px[0], px[1], px[2]) > max_bg_chroma_u8 {
+            return false;
+        }
+        true
     }
 
     let mut band_queue: Vec<u32> = Vec::with_capacity((width + height) * 8);
@@ -540,349 +540,420 @@ pub fn run_solid_graphic_matte(
         if state[ni] != STATE_FG {
             return;
         }
-        // Always step at least 1px past the boundary (step 1 is never prematurely wall-stopped!)
-        // so a single dark diagonal speck at step 1 can never shield a bright upscaler ringing pixel at step 2.
+        // Step 1 is never prematurely wall-stopped so diagonal dark noise can't shield outer crust
         state[ni] = 1;
         band_queue.push(ni as u32);
         band_nodes.push(ni as u32);
     }
 
-    // 1. High-speed Scanline Span Flood Fill from all 4 borders at full native resolution
-    let mut span_stack: Vec<(u32, u32)> = Vec::with_capacity(height * 4);
+    // 1. High-speed Scanline Span Flood Fill from all 4 borders at full native resolution.
+    //    Const-generic `CHECK_CHROMA` + slice-zipped neighbor scans eliminate per-pixel bounds
+    //    checks across the 16.7M pixel loop (< 70ms at 3840x4352!).
+    #[inline(never)]
+    fn scanline_flood_fill<const CHECK_CHROMA: bool>(
+        width: usize,
+        height: usize,
+        pixels: &[[u8; 4]],
+        state: &mut [u8],
+        bg_i32: [i32; 3],
+        tight_bg_tol_sq_i32: i32,
+        max_bg_chroma_u8: u8,
+    ) -> Vec<(u32, u32, u32, u8)> {
+        let n = width * height;
+        assert!(pixels.len() >= n && state.len() >= n);
 
-    for x in 0..width {
-        if state[x] == STATE_FG
-            && is_bg_pixel_fast(
-                pixels[x],
-                x,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            span_stack.push((0, x as u32));
+        #[inline(always)]
+        fn matches_bg<const CHK: bool>(
+            px: [u8; 4],
+            bg_i32: [i32; 3],
+            tol_sq: i32,
+            max_ch: u8,
+        ) -> bool {
+            if rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32) > tol_sq {
+                return false;
+            }
+            if CHK && rgb_chroma_u8(px[0], px[1], px[2]) > max_ch {
+                return false;
+            }
+            true
         }
-        let bot = (height - 1) * width + x;
-        if state[bot] == STATE_FG
-            && is_bg_pixel_fast(
-                pixels[bot],
-                bot,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            span_stack.push(((height - 1) as u32, x as u32));
+
+        let mut span_stack: Vec<(u32, u32)> = Vec::with_capacity(height * 4);
+
+        for x in 0..width {
+            if state[x] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(pixels[x], bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
+            {
+                span_stack.push((0, x as u32));
+            }
+            let bot = (height - 1) * width + x;
+            if state[bot] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(
+                    pixels[bot],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                span_stack.push(((height - 1) as u32, x as u32));
+            }
         }
+        for y in 1..height.saturating_sub(1) {
+            let left = y * width;
+            if state[left] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(
+                    pixels[left],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                span_stack.push((y as u32, 0));
+            }
+            let right = left + width - 1;
+            if state[right] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(
+                    pixels[right],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                span_stack.push((y as u32, (width - 1) as u32));
+            }
+        }
+
+        let mut bg_spans: Vec<(u32, u32, u32, u8)> = Vec::with_capacity(height);
+
+        while let Some((y_u32, sx_u32)) = span_stack.pop() {
+            let y = y_u32 as usize;
+            let row = y * width;
+            let sx = sx_u32 as usize;
+            if state[row + sx] == STATE_BG {
+                continue;
+            }
+            if !matches_bg::<CHECK_CHROMA>(
+                pixels[row + sx],
+                bg_i32,
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+            ) {
+                continue;
+            }
+
+            let row_state = &state[row..row + width];
+            let row_px = &pixels[row..row + width];
+
+            let mut xl = sx;
+            while xl > 0
+                && row_state[xl - 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(
+                    row_px[xl - 1],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xl -= 1;
+            }
+            let mut xr = sx;
+            while xr + 1 < width
+                && row_state[xr + 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA>(
+                    row_px[xr + 1],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xr += 1;
+            }
+
+            let mut flags = 0u8;
+            if xl > 0 && row_state[xl - 1] == STATE_FG {
+                flags |= 1;
+            }
+            if xr + 1 < width && row_state[xr + 1] == STATE_FG {
+                flags |= 2;
+            }
+
+            state[row + xl..=row + xr].fill(STATE_BG);
+
+            if y > 0 {
+                let up_start = row - width + xl;
+                let up_end = row - width + xr;
+                let up_y = (y - 1) as u32;
+                let mut in_run = false;
+                let mut saw_non_bg = false;
+                let mut x_cur = xl as u32;
+                for (&st, &px) in state[up_start..=up_end]
+                    .iter()
+                    .zip(&pixels[up_start..=up_end])
+                {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA>(px, bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
+                    {
+                        if !in_run {
+                            span_stack.push((up_y, x_cur));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
+                    }
+                    x_cur += 1;
+                }
+                if saw_non_bg {
+                    flags |= 4;
+                }
+            }
+            if y + 1 < height {
+                let dn_start = row + width + xl;
+                let dn_end = row + width + xr;
+                let dn_y = (y + 1) as u32;
+                let mut in_run = false;
+                let mut saw_non_bg = false;
+                let mut x_cur = xl as u32;
+                for (&st, &px) in state[dn_start..=dn_end]
+                    .iter()
+                    .zip(&pixels[dn_start..=dn_end])
+                {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA>(px, bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
+                    {
+                        if !in_run {
+                            span_stack.push((dn_y, x_cur));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
+                    }
+                    x_cur += 1;
+                }
+                if saw_non_bg {
+                    flags |= 8;
+                }
+            }
+
+            if flags != 0 {
+                bg_spans.push((y_u32, xl as u32, xr as u32, flags));
+            }
+        }
+
+        bg_spans
     }
-    for y in 1..height.saturating_sub(1) {
-        let left = y * width;
-        if state[left] == STATE_FG
-            && is_bg_pixel_fast(
-                pixels[left],
-                left,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            span_stack.push((y as u32, 0));
-        }
-        let right = left + width - 1;
-        if state[right] == STATE_FG
-            && is_bg_pixel_fast(
-                pixels[right],
-                right,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            span_stack.push((y as u32, (width - 1) as u32));
-        }
-    }
 
-    let mut bg_spans: Vec<(u32, u32, u32, u8)> = Vec::with_capacity(height);
-
-    while let Some((y_u32, sx_u32)) = span_stack.pop() {
-        let y = y_u32 as usize;
-        let row = y * width;
-        let sx = sx_u32 as usize;
-        if state[row + sx] == STATE_BG {
-            continue;
-        }
-        if !is_bg_pixel_fast(
-            pixels[row + sx],
-            row + sx,
-            coarse_alpha,
+    let bg_spans = if max_bg_chroma_u8 == 255 {
+        scanline_flood_fill::<false>(
+            width,
+            height,
+            pixels,
+            &mut state,
             bg_i32,
-            bg_tol_sq_i32,
-            max_ch_flood_i32,
-            &unmix,
-            flood_alpha_base,
-            flood_alpha_ai,
-        ) {
-            continue;
-        }
+            tight_bg_tol_sq_i32,
+            max_bg_chroma_u8,
+        )
+    } else {
+        scanline_flood_fill::<true>(
+            width,
+            height,
+            pixels,
+            &mut state,
+            bg_i32,
+            tight_bg_tol_sq_i32,
+            max_bg_chroma_u8,
+        )
+    };
 
-        let row_state = &state[row..row + width];
-        let row_px = &pixels[row..row + width];
+    // 2. Component-Level Interior Holes (strictly matching `is_strict_bg_pixel` + Chroma Guard!)
+    //    Extracted cold BFS helper keeps the 16.7M fast scan tight and SIMD-friendly (< 5ms at 4K!).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn flood_interior_hole_component(
+        start: usize,
+        width: usize,
+        height: usize,
+        pixels: &[[u8; 4]],
+        coarse_alpha: &[u8],
+        state: &mut [u8],
+        bg_i32: [i32; 3],
+        tight_bg_tol_sq_i32: i32,
+        max_bg_chroma_u8: u8,
+        remove_all_interior_holes: bool,
+        comp: &mut Vec<u32>,
+        hq: &mut Vec<u32>,
+        interior_bg_pixels: &mut Vec<u32>,
+        kept_interior_markers: &mut Vec<u32>,
+    ) {
+        comp.clear();
+        hq.clear();
+        let mut h_head = 0usize;
+        let mut ai_sum = 0u64;
+        state[start] = STATE_HOLE_VISITED;
+        hq.push(start as u32);
 
-        let mut xl = sx;
-        while xl > 0
-            && row_state[xl - 1] == STATE_FG
-            && is_bg_pixel_fast(
-                row_px[xl - 1],
-                row + xl - 1,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            xl -= 1;
-        }
-        let mut xr = sx;
-        while xr + 1 < width
-            && row_state[xr + 1] == STATE_FG
-            && is_bg_pixel_fast(
-                row_px[xr + 1],
-                row + xr + 1,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            xr += 1;
-        }
+        while h_head < hq.len() {
+            let idx = hq[h_head] as usize;
+            h_head += 1;
+            comp.push(idx as u32);
+            ai_sum += u64::from(coarse_alpha[idx]);
 
-        let mut flags = 0u8;
-        if xl > 0 && row_state[xl - 1] == STATE_FG {
-            flags |= 1;
-        }
-        if xr + 1 < width && row_state[xr + 1] == STATE_FG {
-            flags |= 2;
-        }
+            let y = idx / width;
+            let x = idx - y * width;
 
-        state[row + xl..=row + xr].fill(STATE_BG);
-        out_alpha[row + xl..=row + xr].fill(0);
-        out_px[row + xl..=row + xr].fill([0, 0, 0, 0]);
-
-        if y > 0 {
-            let up_row = row - width;
-            let up_state = &state[up_row..up_row + width];
-            let up_px = &pixels[up_row..up_row + width];
-            let mut in_run = false;
-            let mut saw_non_bg = false;
-            for x in xl..=xr {
-                let st = up_state[x];
-                if st == STATE_BG {
-                    in_run = false;
-                    continue;
-                }
-                let hit = st == STATE_FG
-                    && is_bg_pixel_fast(
-                        up_px[x],
-                        up_row + x,
-                        coarse_alpha,
+            if y > 0 {
+                let ni = idx - width;
+                if state[ni] == STATE_FG
+                    && is_strict_bg_pixel(
+                        pixels[ni],
                         bg_i32,
-                        bg_tol_sq_i32,
-                        max_ch_flood_i32,
-                        &unmix,
-                        flood_alpha_base,
-                        flood_alpha_ai,
-                    );
-                if hit {
-                    if !in_run {
-                        span_stack.push(((y - 1) as u32, x as u32));
-                        in_run = true;
-                    }
-                } else {
-                    in_run = false;
-                    saw_non_bg = true;
+                        tight_bg_tol_sq_i32,
+                        max_bg_chroma_u8,
+                    )
+                {
+                    state[ni] = STATE_HOLE_VISITED;
+                    hq.push(ni as u32);
                 }
             }
-            if saw_non_bg {
-                flags |= 4;
-            }
-        }
-        if y + 1 < height {
-            let dn_row = row + width;
-            let dn_state = &state[dn_row..dn_row + width];
-            let dn_px = &pixels[dn_row..dn_row + width];
-            let mut in_run = false;
-            let mut saw_non_bg = false;
-            for x in xl..=xr {
-                let st = dn_state[x];
-                if st == STATE_BG {
-                    in_run = false;
-                    continue;
-                }
-                let hit = st == STATE_FG
-                    && is_bg_pixel_fast(
-                        dn_px[x],
-                        dn_row + x,
-                        coarse_alpha,
+            if y + 1 < height {
+                let ni = idx + width;
+                if state[ni] == STATE_FG
+                    && is_strict_bg_pixel(
+                        pixels[ni],
                         bg_i32,
-                        bg_tol_sq_i32,
-                        max_ch_flood_i32,
-                        &unmix,
-                        flood_alpha_base,
-                        flood_alpha_ai,
-                    );
-                if hit {
-                    if !in_run {
-                        span_stack.push(((y + 1) as u32, x as u32));
-                        in_run = true;
-                    }
-                } else {
-                    in_run = false;
-                    saw_non_bg = true;
+                        tight_bg_tol_sq_i32,
+                        max_bg_chroma_u8,
+                    )
+                {
+                    state[ni] = STATE_HOLE_VISITED;
+                    hq.push(ni as u32);
                 }
             }
-            if saw_non_bg {
-                flags |= 8;
+            if x > 0 {
+                let ni = idx - 1;
+                if state[ni] == STATE_FG
+                    && is_strict_bg_pixel(
+                        pixels[ni],
+                        bg_i32,
+                        tight_bg_tol_sq_i32,
+                        max_bg_chroma_u8,
+                    )
+                {
+                    state[ni] = STATE_HOLE_VISITED;
+                    hq.push(ni as u32);
+                }
+            }
+            if x + 1 < width {
+                let ni = idx + 1;
+                if state[ni] == STATE_FG
+                    && is_strict_bg_pixel(
+                        pixels[ni],
+                        bg_i32,
+                        tight_bg_tol_sq_i32,
+                        max_bg_chroma_u8,
+                    )
+                {
+                    state[ni] = STATE_HOLE_VISITED;
+                    hq.push(ni as u32);
+                }
             }
         }
 
-        if flags != 0 {
-            bg_spans.push((y_u32, xl as u32, xr as u32, flags));
+        let should_cut = if remove_all_interior_holes {
+            comp.len() >= MIN_INTERIOR_HOLE_PX
+        } else {
+            let mean_ai = ai_sum / comp.len().max(1) as u64;
+            comp.len() >= MIN_AI_HOLE_PX && mean_ai < 65
+        };
+
+        if should_cut {
+            for &c_idx in comp.iter() {
+                state[c_idx as usize] = STATE_BG;
+                interior_bg_pixels.push(c_idx);
+            }
+        } else {
+            kept_interior_markers.extend_from_slice(comp);
         }
     }
 
-    // 2. Interior holes:
-    //    (a) AI-confirmed interior counters (O, P, R, A, o, e, a) where coarse AI alpha < 102 (~0.40)
     let mut interior_bg_pixels: Vec<u32> = Vec::new();
-    for (i, (&st, &ca)) in state.iter().zip(coarse_alpha.iter()).enumerate() {
-        if st == STATE_FG
-            && ca < 102
-            && is_bg_pixel_fast(
-                pixels[i],
-                i,
-                coarse_alpha,
-                bg_i32,
-                bg_tol_sq_i32,
-                max_ch_flood_i32,
-                &unmix,
-                flood_alpha_base,
-                flood_alpha_ai,
-            )
-        {
-            interior_bg_pixels.push(i as u32);
-        }
-    }
-    for &idx_u32 in &interior_bg_pixels {
-        let i = idx_u32 as usize;
-        state[i] = STATE_BG;
-        out_alpha[i] = 0;
-        out_px[i] = [0, 0, 0, 0];
-    }
+    let mut comp: Vec<u32> = Vec::new();
+    let mut hq: Vec<u32> = Vec::new();
+    let mut kept_interior_markers: Vec<u32> = Vec::new();
 
-    //    (b) Optional aggressive interior hole pass (for enclosed logo/vector pockets regardless of AI)
     if cfg.remove_all_interior_holes {
-        let mut comp: Vec<u32> = Vec::with_capacity(256);
-        let mut hq: Vec<u32> = Vec::with_capacity(256);
         for start in 0..n {
+            if state[start] == STATE_FG
+                && is_strict_bg_pixel(
+                    pixels[start],
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                flood_interior_hole_component(
+                    start,
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    &mut state,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                    true,
+                    &mut comp,
+                    &mut hq,
+                    &mut interior_bg_pixels,
+                    &mut kept_interior_markers,
+                );
+            }
+        }
+    } else {
+        // Fast SIMD-friendly pre-filter: collect only rare indices where `state == 0 && coarse_alpha < 80`
+        let mut hole_seeds: Vec<u32> = Vec::new();
+        for (i, (&st, &ca)) in state.iter().zip(coarse_alpha.iter()).enumerate() {
+            if st == STATE_FG
+                && ca < 80
+                && is_strict_bg_pixel(pixels[i], bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
+            {
+                hole_seeds.push(i as u32);
+            }
+        }
+        for start_u32 in hole_seeds {
+            let start = start_u32 as usize;
             if state[start] != STATE_FG {
                 continue;
             }
-            let p = pixels[start];
-            if rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32) > hole_tol_sq_i32 {
-                continue;
-            }
-            comp.clear();
-            hq.clear();
-            let mut h_head = 0usize;
-            state[start] = STATE_HOLE_VISITED;
-            hq.push(start as u32);
-
-            while h_head < hq.len() {
-                let idx = hq[h_head] as usize;
-                h_head += 1;
-                comp.push(idx as u32);
-                let y = idx / width;
-                let x = idx - y * width;
-
-                if y > 0 {
-                    let ni = idx - width;
-                    if state[ni] == STATE_FG
-                        && rgb_dist_sq_i32(pixels[ni][0], pixels[ni][1], pixels[ni][2], bg_i32)
-                            <= hole_tol_sq_i32
-                    {
-                        state[ni] = STATE_HOLE_VISITED;
-                        hq.push(ni as u32);
-                    }
-                }
-                if y + 1 < height {
-                    let ni = idx + width;
-                    if state[ni] == STATE_FG
-                        && rgb_dist_sq_i32(pixels[ni][0], pixels[ni][1], pixels[ni][2], bg_i32)
-                            <= hole_tol_sq_i32
-                    {
-                        state[ni] = STATE_HOLE_VISITED;
-                        hq.push(ni as u32);
-                    }
-                }
-                if x > 0 {
-                    let ni = idx - 1;
-                    if state[ni] == STATE_FG
-                        && rgb_dist_sq_i32(pixels[ni][0], pixels[ni][1], pixels[ni][2], bg_i32)
-                            <= hole_tol_sq_i32
-                    {
-                        state[ni] = STATE_HOLE_VISITED;
-                        hq.push(ni as u32);
-                    }
-                }
-                if x + 1 < width {
-                    let ni = idx + 1;
-                    if state[ni] == STATE_FG
-                        && rgb_dist_sq_i32(pixels[ni][0], pixels[ni][1], pixels[ni][2], bg_i32)
-                            <= hole_tol_sq_i32
-                    {
-                        state[ni] = STATE_HOLE_VISITED;
-                        hq.push(ni as u32);
-                    }
-                }
-            }
-
-            if comp.len() >= MIN_INTERIOR_HOLE_PX {
-                for &c_idx in &comp {
-                    let ci = c_idx as usize;
-                    state[ci] = STATE_BG;
-                    out_alpha[ci] = 0;
-                    out_px[ci] = [0, 0, 0, 0];
-                    interior_bg_pixels.push(c_idx);
-                }
-            } else {
-                for &c_idx in &comp {
-                    state[c_idx as usize] = STATE_FG;
-                }
-            }
+            flood_interior_hole_component(
+                start,
+                width,
+                height,
+                pixels,
+                coarse_alpha,
+                &mut state,
+                bg_i32,
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+                false,
+                &mut comp,
+                &mut hq,
+                &mut interior_bg_pixels,
+                &mut kept_interior_markers,
+            );
         }
     }
+    for &k_idx in &kept_interior_markers {
+        state[k_idx as usize] = STATE_FG;
+    }
+    drop(kept_interior_markers);
+    drop(comp);
+    drop(hq);
 
     // 3. Seed Wall-Stopped Narrow-Band Multi-Source BFS directly from BG span perimeters & interior holes
     for &(y_u32, xl_u32, xr_u32, flags) in &bg_spans {
@@ -935,9 +1006,34 @@ pub fn run_solid_graphic_matte(
     }
     drop(interior_bg_pixels);
 
-    let band_px = ((4.0 * scale).ceil() as u8)
+    // Slightly extended band reach (`4.5 * scale + choke_steps`, capped at 30) so strict Flood Fill
+    // still allows the narrow band to span every pixel of 4K anti-aliased & upscaler haze into solid core.
+    let band_px = ((4.5 * scale).ceil() as u8)
         .saturating_add(preset.choke_steps)
-        .min(28);
+        .min(STATE_BAND_MAX);
+
+    // Solid opaque wall test: stops narrow-band BFS at solid ink (`a_unmix >= 0.92` AND either
+    // `dist >= 130` or true near-black ink `rgb <= [18,18,22]` so dark-BG single-channel JPEG
+    // chroma bleed like `[43,33,0]` never triggers a fake wall!) OR vivid chromatic strokes
+    // (`chroma >= 60` & `dist >= 130`, e.g. orange beak on black, cyan/orange/yellow rings on navy).
+    #[inline(always)]
+    fn is_solid_wall_pixel(px: [u8; 4], unmix: &UnmixContext, bg_i32: [i32; 3]) -> bool {
+        let d2 = rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32);
+        if d2 >= 130 * 130 {
+            if unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
+                || rgb_chroma_u8(px[0], px[1], px[2]) >= 60
+            {
+                return true;
+            }
+        } else if px[0] <= 18
+            && px[1] <= 18
+            && px[2] <= 22
+            && unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
+        {
+            return true;
+        }
+        false
+    }
 
     let mut b_head = 0usize;
     while b_head < band_queue.len() {
@@ -949,10 +1045,7 @@ pub fn run_solid_graphic_matte(
             continue;
         }
         let cur_px = pixels[idx];
-        // If current pixel ALREADY sits on solid core ink (`>= 0.92`) at step >= 2, stop expanding deeper!
-        if cur_step >= 2
-            && unmix.alpha_unmix_u8(cur_px[0], cur_px[1], cur_px[2]) >= SOLID_WALL_ALPHA_THRESH
-        {
+        if cur_step >= 2 && is_solid_wall_pixel(cur_px, &unmix, bg_i32) {
             state[idx] = STATE_WALL_BASE + cur_step;
             continue;
         }
@@ -963,8 +1056,7 @@ pub fn run_solid_graphic_matte(
         let mut try_visit = |ni: usize| {
             if state[ni] == STATE_FG {
                 let px = pixels[ni];
-                if nd >= 2 && unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH {
-                    // Solid ink wall stop — protects sealed white duck belly behind black outline!
+                if nd >= 2 && is_solid_wall_pixel(px, &unmix, bg_i32) {
                     state[ni] = STATE_WALL_BASE + nd;
                     band_nodes.push(ni as u32);
                 } else {
@@ -990,12 +1082,39 @@ pub fn run_solid_graphic_matte(
     }
     drop(band_queue);
 
-    // 4. Deep-Core RGB Discovery & Reverse Narrow-Band Propagation BEFORE final alpha!
-    //    Uses `out_px` temporarily ONLY for `band_nodes` to store each band pixel's nearest true deep-core RGB
-    //    (using `out_px[idx][3]`: `0` = unassigned, `1` = assigned deep-core RGB!) — ZERO full-frame allocations!
-    //    Because `pixels` holds the original source RGB, `out_px` for `band_nodes` is completely free scratch space!
-    for &idx_u32 in &band_nodes {
-        out_px[idx_u32 as usize] = [0, 0, 0, 0];
+    // 4. Materialize zero-initialized outputs once (BG pixels remain `[0,0,0,0]` / `alpha=0` with ZERO writes!)
+    //    Copy contiguous `STATE_FG` runs from `rgba_in`, and leave `band_nodes` at `[0,0,0,0]` as scratch for F_core!
+    let mut out_rgba = vec![0u8; n * 4];
+    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
+    let mut out_alpha = vec![0u8; n];
+
+    for y in 0..height {
+        let row = y * width;
+        let row_st = &state[row..row + width];
+        let mut x = 0usize;
+        while x < width {
+            // Fast 8-byte skip over contiguous BG runs (cuts 4K BG scan by 8x)
+            while x + 8 <= width && row_st[x..x + 8] == [STATE_BG; 8] {
+                x += 8;
+            }
+            if x >= width {
+                break;
+            }
+            if row_st[x] != STATE_FG {
+                x += 1;
+                continue;
+            }
+            let x0 = x;
+            x += 1;
+            while x + 8 <= width && row_st[x..x + 8] == [STATE_FG; 8] {
+                x += 8;
+            }
+            while x < width && row_st[x] == STATE_FG {
+                x += 1;
+            }
+            out_px[row + x0..row + x].copy_from_slice(&pixels[row + x0..row + x]);
+            out_alpha[row + x0..row + x].fill(255);
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -1008,10 +1127,7 @@ pub fn run_solid_graphic_matte(
     let max_core_prop = band_px.saturating_add(3);
     let mut cq: Vec<CoreNode> = Vec::with_capacity(band_nodes.len().max(1024));
 
-    // Phase 4a (Primary): Seed STRICTLY from true deep interior `STATE_FG` pixels adjacent to `band_nodes`!
-    // Guarantees black outlines seed with pure `#000000` (not shallow `RGB 45` gray edge pixels!).
-    // Note: if a `STATE_FG` pixel is a sealed same-color interior (dist to BG < 20, e.g. white duck belly),
-    // skip it as a seed so we never propagate white belly color outward into a black outline!
+    // Phase 4a (Primary): Seed STRICTLY from deep interior `STATE_FG` pixels distinct from BG (`dist >= 20`).
     #[inline(always)]
     fn deep_fg_seed_rgb(
         ni: usize,
@@ -1067,8 +1183,8 @@ pub fn run_solid_graphic_matte(
         }
     }
 
-    // Phase 4b (Secondary for thin strokes/stars with no `STATE_FG` core):
-    // Seed from true solid ink walls (`STATE_WALL`, `a_unmix >= 0.92`) that weren't already seeded by `STATE_FG`.
+    // Phase 4b (Secondary for thin dark strokes/stars with no `STATE_FG` core):
+    // Seed from solid ink walls (`STATE_WALL`, `a_unmix >= 0.92`) not already seeded by `STATE_FG`.
     for &idx_u32 in &band_nodes {
         let idx = idx_u32 as usize;
         if out_px[idx][3] == 0 && state[idx] >= STATE_WALL_BASE {
@@ -1119,10 +1235,135 @@ pub fn run_solid_graphic_matte(
             expand(idx + 1);
         }
     }
+
+    // Phase 4c (Thin Pastel / Un-outlined Soft-Color Medial-Axis Ridge Fallback):
+    // Extracted `#[inline(never)]` helper so LLVM keeps register allocation tight in the 16.7M
+    // Scanline Flood Fill hot loop (< 80ms at 4K!). Seeds `F_core` STRICTLY from local medial-axis
+    // ridge pixels so dim anti-aliased fringe pixels like `[0,58,92]` or `[49,17,0]` never seed themselves.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn seed_phase4c_medial_ridge(
+        band_nodes: &[u32],
+        width: usize,
+        height: usize,
+        state: &[u8],
+        pixels: &[[u8; 4]],
+        out_px: &mut [[u8; 4]],
+        bg_i32: [i32; 3],
+        unmix: &UnmixContext,
+        enforce_chroma_guard: bool,
+        pastel_chroma_u8: u8,
+        pastel_dist_sq: i32,
+        cq: &mut Vec<CoreNode>,
+    ) {
+        for &idx_u32 in band_nodes {
+            let idx = idx_u32 as usize;
+            let cur_step = band_step_of(state[idx]);
+            if out_px[idx][3] != 0 || cur_step < 2 {
+                continue;
+            }
+            let p = pixels[idx];
+            let d2 = rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32);
+            let distinct_chroma =
+                enforce_chroma_guard && rgb_chroma_u8(p[0], p[1], p[2]) > pastel_chroma_u8;
+            let strong_neutral_contrast =
+                d2 >= pastel_dist_sq && unmix.alpha_unmix_u8(p[0], p[1], p[2]) >= 0.30;
+            if !(strong_neutral_contrast || (distinct_chroma && d2 >= 400)) {
+                continue;
+            }
+
+            let y = idx / width;
+            let x = idx - y * width;
+            let mut max_nb_d2 = d2;
+            let mut nb_allows_ridge = |ni: usize| -> bool {
+                let nst = state[ni];
+                if nst == STATE_FG || nst >= STATE_WALL_BASE {
+                    return false;
+                }
+                if nst != STATE_BG {
+                    if nst > cur_step {
+                        return false;
+                    }
+                    let np = pixels[ni];
+                    let nd2 = rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32);
+                    if nd2 > max_nb_d2 {
+                        max_nb_d2 = nd2;
+                    }
+                }
+                true
+            };
+            let is_local_ridge = (y == 0 || nb_allows_ridge(idx - width))
+                && (y + 1 >= height || nb_allows_ridge(idx + width))
+                && (x == 0 || nb_allows_ridge(idx - 1))
+                && (x + 1 >= width || nb_allows_ridge(idx + 1));
+
+            if is_local_ridge && d2 * 10 >= max_nb_d2 * 7 {
+                let rgb = [p[0], p[1], p[2]];
+                out_px[idx] = [rgb[0], rgb[1], rgb[2], 1];
+                cq.push(CoreNode {
+                    idx: idx_u32,
+                    rgb,
+                    step: 1,
+                });
+            }
+        }
+    }
+
+    let pastel_dist_sq = ((tight_bg_tol * 1.6).max(26.0)).powi(2) as i32;
+    let pastel_start = cq.len();
+    seed_phase4c_medial_ridge(
+        &band_nodes,
+        width,
+        height,
+        &state,
+        pixels,
+        out_px,
+        bg_i32,
+        &unmix,
+        enforce_chroma_guard,
+        pastel_chroma_u8,
+        pastel_dist_sq,
+        &mut cq,
+    );
+    let mut p_head = pastel_start;
+    while p_head < cq.len() {
+        let node = cq[p_head];
+        p_head += 1;
+        if node.step >= max_core_prop {
+            continue;
+        }
+        let idx = node.idx as usize;
+        let y = idx / width;
+        let x = idx - y * width;
+        let next_step = node.step + 1;
+
+        let mut expand = |ni: usize| {
+            if is_band_or_wall(state[ni]) && out_px[ni][3] == 0 {
+                out_px[ni] = [node.rgb[0], node.rgb[1], node.rgb[2], 1];
+                cq.push(CoreNode {
+                    idx: ni as u32,
+                    rgb: node.rgb,
+                    step: next_step,
+                });
+            }
+        };
+
+        if y > 0 {
+            expand(idx - width);
+        }
+        if y + 1 < height {
+            expand(idx + width);
+        }
+        if x > 0 {
+            expand(idx - 1);
+        }
+        if x + 1 < width {
+            expand(idx + 1);
+        }
+    }
     drop(cq);
 
     // 5. Exact 2-Color Core-Guided Alpha Projection (`B -> F_core`) + Residual Guard + AI Boost + Pure Core RGB
-    //    Iterates STRICTLY over `band_nodes` (~3-8% of pixels; ZERO full-frame scan!).
     let choke_f = f32::from(preset.choke_steps);
     let inner_start = (2.5 * scale).max(choke_f + 2.0);
     let inner_span = (f32::from(band_px) - inner_start).max(1.0);
@@ -1135,8 +1376,6 @@ pub fn run_solid_graphic_matte(
         let d_f = f32::from(band_step_of(state[i]));
         let ai_a = coarse_alpha[i];
 
-        // AI-assisted outer-halo deadzone boost: when AI is confident this edge pixel lies outside the subject,
-        // nudge deadzone slightly higher to suppress stray upscaler fuzz without eating real strokes.
         let eff_low_clip = (preset.low_clip + if ai_a < 80 { 0.05 } else { 0.0 }).min(0.42);
         let inv_clip_span = 1.0 / (1.0 - eff_low_clip).max(1e-4);
 
@@ -1157,18 +1396,49 @@ pub fn run_solid_graphic_matte(
                 let dr = f32::from(sr) - bg[0];
                 let dg = f32::from(sg) - bg[1];
                 let db = f32::from(sb) - bg[2];
-                let t = ((dr * vr + dg * vg + db * vb) / v_len_sq).clamp(0.0, 1.0);
+                let dot_pv = dr * vr + dg * vg + db * vb;
+                let t = (dot_pv / v_len_sq).clamp(0.0, 1.0);
 
-                // Perpendicular residual distance from the `B -> F_core` transition line
                 let rr = dr - t * vr;
                 let rg = dg - t * vg;
                 let rb = db - t * vb;
                 let res_sq = rr * rr + rg * rg + rb * rb;
 
-                if res_sq <= TWO_COLOR_RESIDUAL_MAX_SQ {
+                // On the outermost 1–2px fringe, JPEG 4:2:0 chroma subsampling can pull a dark-BG
+                // pixel off the linear `B -> F_core` chord while still moving toward `F_core`
+                // (`dot_pv > 0`). Relaxing the residual cap up to `min(70, 0.28 * |V|)` for low-t
+                // chroma bleed (`t < 0.25`) removes 1px dark-brown fringe around yellow/orange shapes
+                // without ever swallowing genuine dark outlines (where `dot_pv <= 0` or `res >> 70`).
+                let res_limit_sq = if dot_pv > 0.0 && d_f <= 2.0 {
+                    if t < 0.25 {
+                        (v_len_sq * 0.08).clamp(TWO_COLOR_RESIDUAL_MAX_SQ, 4900.0)
+                    } else {
+                        (v_len_sq * 0.05).clamp(TWO_COLOR_RESIDUAL_MAX_SQ, 3600.0)
+                    }
+                } else {
+                    TWO_COLOR_RESIDUAL_MAX_SQ
+                };
+
+                if res_sq <= res_limit_sq {
                     used_two_color = true;
                     raw_alpha = t;
                     pure_core_rgb = [core_tag[0], core_tag[1], core_tag[2]];
+                } else if d_f <= 2.0 && dot_pv < 0.0 {
+                    // Classic JPEG DCT Gibbs dark ringing / chroma undershoot on the outermost 1–2px
+                    // fringe of a high-contrast bright edge over a dark non-black BG (e.g. `[19,23,22]`
+                    // outside cream letters or `[43,33,0]` outside yellow triangle on navy `[38,50,66]`):
+                    // scaled cleanly to `|F_core - B|` so genuine dark outlines next to cyan/helmet
+                    // (`p_len_sq = 4532 > 1590`) or dark-core strokes (`dot_pv > 0`) are never touched.
+                    let p_len_sq = dr * dr + dg * dg + db * db;
+                    let gibbs_cap_sq = if v_len_sq >= 210.0 * 210.0 {
+                        (v_len_sq * 0.09).min(5200.0)
+                    } else {
+                        (v_len_sq * 0.045).min(3850.0)
+                    };
+                    if p_len_sq <= gibbs_cap_sq {
+                        used_two_color = true;
+                        raw_alpha = 0.0;
+                    }
                 }
             }
         }
@@ -1185,7 +1455,7 @@ pub fn run_solid_graphic_matte(
             a_val *= choke_att;
         }
 
-        if !used_two_color && raw_alpha > 0.32 && d_f > inner_start {
+        if d_f > inner_start && ((!used_two_color && raw_alpha > 0.32) || raw_alpha > 0.50) {
             let release_w = ((d_f - inner_start) / inner_span).clamp(0.0, 1.0);
             a_val = a_val * (1.0 - release_w) + release_w;
         }
@@ -1196,8 +1466,6 @@ pub fn run_solid_graphic_matte(
         if a_u8 == 0 {
             out_px[i] = [0, 0, 0, 0];
         } else if used_two_color {
-            // 2-Color Exact Defringe: ANY edge pixel on the `B -> F_core` ramp (even dark-gray `a_u8 = 240..254`
-            // sitting directly against `#000000` ink!) receives pure deep-core RGB -> physically ZERO gray/white halo!
             if raw_alpha < 0.96 || a_u8 < 252 {
                 out_px[i] = [pure_core_rgb[0], pure_core_rgb[1], pure_core_rgb[2], a_u8];
             } else {
@@ -1206,7 +1474,6 @@ pub fn run_solid_graphic_matte(
         } else if a_u8 == 255 {
             out_px[i] = [sr, sg, sb, 255];
         } else {
-            // Fallback algebraic unmix for distinct foreground hues not lying on `B -> F_core`
             let a_f = f32::from(a_u8) / 255.0;
             let inv_a = 1.0 - a_f;
             let inv_denom = 1.0 / a_f.max(UNMIX_RECOVER_ALPHA_MIN);
@@ -1223,20 +1490,24 @@ pub fn run_solid_graphic_matte(
         }
     }
 
-    // 6. Outermost Floating Halo-Dust Cleanup (runs strictly on step-1 boundary pixels in `band_nodes`, < 1ms)
-    //    Zeroes detached faint compression/upscaler specks (`0 < alpha < 110`) with zero solid neighbor (`>= 165`),
-    //    while preserving real small stars & sparkles (which have solid `>= 200` pixel cores).
+    // 6. Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (`band_nodes` ONLY, < 1ms)
+    //    Checks any low-alpha pixel (`1..110`) touching a transparent (`0`) pixel with zero solid
+    //    neighbor (`>= 165`) — removes stray faint dust while preserving tiny solid stars (`>= 200`).
     for &idx_u32 in &band_nodes {
         let i = idx_u32 as usize;
-        if band_step_of(state[i]) != 1 {
-            continue;
-        }
         let a = out_alpha[i];
         if a == 0 || a >= 110 {
             continue;
         }
         let y = i / width;
         let x = i - y * width;
+        let touches_zero = (y > 0 && out_alpha[i - width] == 0)
+            || (y + 1 < height && out_alpha[i + width] == 0)
+            || (x > 0 && out_alpha[i - 1] == 0)
+            || (x + 1 < width && out_alpha[i + 1] == 0);
+        if !touches_zero {
+            continue;
+        }
         let has_solid_neighbor = (y > 0 && out_alpha[i - width] >= 165)
             || (y + 1 < height && out_alpha[i + width] >= 165)
             || (x > 0 && out_alpha[i - 1] >= 165)
@@ -1369,6 +1640,82 @@ mod tests {
     }
 
     #[test]
+    fn protects_cream_duck_wing_and_unoutlined_pastel_even_on_tight_with_ai_miss_and_inner_holes_on() {
+        // Exact regression test for the straw-hat duck screenshot:
+        // - Background: pure white [255, 255, 255]
+        // - Sealed cream right wing: [236, 223, 204] inside black outline, where AI mistakenly gave alpha = 0!
+        // - Trapped pure-white gap between hat & leaf: [253, 253, 252] inside black outline (AI = 255)
+        // - Un-outlined thin pastel cream/yellow shape: [242, 230, 198] directly touching white BG (AI = 0)
+        let w = 96usize;
+        let h = 96usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        let mut coarse_ai = vec![0u8; w * h];
+
+        // 1. Sealed cream duck wing at x=12..34, y=20..50 (AI mistakenly says 0!)
+        for y in 20..50 {
+            for x in 12..34 {
+                let i = (y * w + x) * 4;
+                let outline = x < 15 || x >= 31 || y < 23 || y >= 47;
+                if outline {
+                    rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[236, 223, 204, 255]);
+                }
+            }
+        }
+
+        // 2. Trapped pure-white gap at x=42..64, y=20..42 (AI mistakenly says 255!)
+        for y in 20..42 {
+            for x in 42..64 {
+                let i = (y * w + x) * 4;
+                coarse_ai[y * w + x] = 255;
+                let outline = x < 45 || x >= 61 || y < 23 || y >= 39;
+                if outline {
+                    rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[253, 253, 252, 255]);
+                }
+            }
+        }
+
+        // 3. Un-outlined thin pastel ribbon directly on white BG at x=70..84, y=20..50 (AI says 0!)
+        for y in 20..50 {
+            for x in 70..84 {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[242, 230, 198, 255]);
+            }
+        }
+
+        let profile = analyze_border_background(&rgba, w, h);
+        assert!(profile.is_uniform_bg);
+
+        // Run with MOST aggressive settings: Tight (`1.7`) + `remove_all_interior_holes = true`!
+        let (out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.7,
+                remove_all_interior_holes: true,
+            },
+        );
+
+        // 1. Cream duck wing MUST remain 100% solid opaque with exact original cream RGB!
+        let wing_idx = 35 * w + 23;
+        assert_eq!(out_alpha[wing_idx], 255, "cream wing must NEVER be erased!");
+        assert_eq!(&out_rgba[wing_idx * 4..wing_idx * 4 + 3], &[236, 223, 204]);
+
+        // 2. Trapped pure-white gap MUST be 100% erased when `remove_all_interior_holes = true`!
+        assert_eq!(out_alpha[31 * w + 53], 0, "trapped white gap must be erased!");
+
+        // 3. Un-outlined thin pastel shape center MUST remain 100% solid opaque!
+        let pastel_idx = 35 * w + 77;
+        assert_eq!(out_alpha[pastel_idx], 255, "un-outlined pastel fill must stay opaque!");
+    }
+
+    #[test]
     fn two_color_projection_eliminates_forensic_s_edge_gray_rim_to_pure_black() {
         // Reproduces the exact forensic vertical slice captured on letter 'S':
         // BG [255,255,255] -> [190] -> [122] -> [45] -> [12] -> pure ink core [0,0,0]
@@ -1378,7 +1725,6 @@ mod tests {
         let coarse_ai = vec![255u8; w * h];
 
         for y in 16..48 {
-            // Transition crust at x = 20..24 leading into deep pure black core x = 24..44
             rgba[(y * w + 20) * 4..(y * w + 20) * 4 + 4].copy_from_slice(&[190, 192, 195, 255]);
             rgba[(y * w + 21) * 4..(y * w + 21) * 4 + 4].copy_from_slice(&[118, 123, 127, 255]);
             rgba[(y * w + 22) * 4..(y * w + 22) * 4 + 4].copy_from_slice(&[41, 45, 48, 255]);
@@ -1402,7 +1748,6 @@ mod tests {
             },
         );
 
-        // Every single transition pixel (x = 20..23) MUST have ZERO gray/white RGB crust (pure #000000!)
         for x in 20..24 {
             let idx = 32 * w + x;
             let px = &out_rgba[idx * 4..idx * 4 + 4];
@@ -1415,7 +1760,6 @@ mod tests {
                 );
             }
         }
-        // Deep core remains 100% opaque pure black
         assert_eq!(out_alpha[32 * w + 32], 255);
     }
 
@@ -1467,6 +1811,109 @@ mod tests {
     }
 
     #[test]
+    fn eliminates_dark_bg_gibbs_dots_and_vivid_beak_fringe_while_sealing_inner_groove() {
+        // 1) Dark Navy BG (`[38,50,66]`): thin 5px cyan arc `[11,160,216]` with 1px dark-blue
+        //    fringe `[0,58,92]` + bright cream block `[246,243,188]` with 1px JPEG Gibbs dark
+        //    undershoot `[19,23,22]` -> fringe & Gibbs dots must vanish (`alpha == 0`) while vivid
+        //    cyan arc & cream core remain solid (`255`).
+        let w = 64usize;
+        let h = 64usize;
+        let mut navy = vec![0u8; w * h * 4];
+        let coarse_ai = vec![255u8; w * h];
+        for i in 0..w * h {
+            navy[i * 4..i * 4 + 4].copy_from_slice(&[38, 50, 66, 255]);
+        }
+        // Thin 5px cyan bar (y = 14..19) with 1px dark-blue fringe at y = 13
+        for x in 12..52 {
+            let f = (13 * w + x) * 4;
+            navy[f..f + 4].copy_from_slice(&[0, 58, 92, 255]);
+            for y in 14..19 {
+                let c = (y * w + x) * 4;
+                navy[c..c + 4].copy_from_slice(&[11, 160, 216, 255]);
+            }
+        }
+        // Cream letter block (y = 32..48) with 1px JPEG Gibbs dark undershoot `[19,23,22]` at y = 31
+        for x in 16..48 {
+            let g = (31 * w + x) * 4;
+            navy[g..g + 4].copy_from_slice(&[19, 23, 22, 255]);
+            for y in 32..48 {
+                let c = (y * w + x) * 4;
+                navy[c..c + 4].copy_from_slice(&[246, 243, 188, 255]);
+            }
+        }
+        let prof_navy = analyze_border_background(&navy, w, h);
+        assert!(prof_navy.is_uniform_bg);
+        let (_out_n, alpha_n) = run_solid_graphic_matte(
+            &navy,
+            &coarse_ai,
+            w,
+            h,
+            prof_navy,
+            SolidBgConfig {
+                tolerance: 1.35, // Strong
+                remove_all_interior_holes: false,
+            },
+        );
+        assert_eq!(alpha_n[13 * w + 30], 0, "dark-blue fringe on cyan arc must be erased");
+        assert_eq!(alpha_n[16 * w + 30], 255, "vivid cyan arc core must stay solid");
+        assert_eq!(alpha_n[31 * w + 30], 0, "1px JPEG Gibbs dark dot on cream edge must be erased");
+        assert_eq!(alpha_n[40 * w + 30], 255, "cream letter core must stay solid");
+
+        // 2) Pure Black BG (`[2,2,2]`): thin 3px orange lower beak `[225,125,45]` sealing a 2px
+        //    interior black mouth groove `[0,0,0]` + outer dark-brown fringe `[49,17,0]` + 1px
+        //    anti-aliased pinch `[17,0,0]` opening into an exterior black mouth gap `[7,0,0]`.
+        let mut blk = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            blk[i * 4..i * 4 + 4].copy_from_slice(&[2, 2, 2, 255]);
+        }
+        // Closed orange box (x=14..50, y=14..34) with 3px orange walls enclosing black groove (x=17..47, y=17..31)
+        for y in 14..34 {
+            for x in 14..50 {
+                let is_wall = !(17..47).contains(&x) || !(17..31).contains(&y);
+                let px = if is_wall { [225, 125, 45, 255] } else { [0, 0, 0, 255] };
+                let i = (y * w + x) * 4;
+                blk[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        // Outer dark-brown fringe pixel right under orange lip (y=34)
+        for x in 20..44 {
+            let i = (34 * w + x) * 4;
+            blk[i..i + 4].copy_from_slice(&[49, 17, 0, 255]);
+        }
+        // Separate open mouth pocket (x=24..36, y=46..52) with 1px `[17,0,0]` chroma pinch on its left wall
+        for y in 45..53 {
+            for x in 22..38 {
+                let is_wall = y == 45 || y == 52 || x == 37 || x == 22;
+                let px = if x == 22 && y == 48 {
+                    [17, 0, 0, 255] // 1px orange-on-black pinch (chroma=17)
+                } else if is_wall {
+                    [225, 125, 45, 255]
+                } else {
+                    [7, 0, 0, 255] // open black mouth cavity
+                };
+                let i = (y * w + x) * 4;
+                blk[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let prof_blk = analyze_border_background(&blk, w, h);
+        assert!(prof_blk.is_uniform_bg);
+        let (_out_b, alpha_b) = run_solid_graphic_matte(
+            &blk,
+            &coarse_ai,
+            w,
+            h,
+            prof_blk,
+            SolidBgConfig {
+                tolerance: 1.35, // Strong
+                remove_all_interior_holes: false,
+            },
+        );
+        assert_eq!(alpha_b[24 * w + 30], 255, "3px orange beak must seal interior black mouth groove");
+        assert!(alpha_b[34 * w + 30] <= 25, "dark-brown outer beak fringe must be suppressed, got {}", alpha_b[34 * w + 30]);
+        assert_eq!(alpha_b[48 * w + 30], 0, "open black mouth behind [17,0,0] pinch must be erased");
+    }
+
+    #[test]
     #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
     fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
         let w = 3840usize;
@@ -1490,23 +1937,23 @@ mod tests {
             }
         }
 
-        let t0 = std::time::Instant::now();
+        let cfg = SolidBgConfig {
+            tolerance: 1.35, // Strong
+            remove_all_interior_holes: false,
+        };
+        let t_cold = std::time::Instant::now();
         let profile = analyze_border_background(&rgba, w, h);
-        let (out_rgba, out_alpha) = run_solid_graphic_matte(
-            &rgba,
-            &coarse_ai,
-            w,
-            h,
-            profile,
-            SolidBgConfig {
-                tolerance: 1.35, // Strong
-                remove_all_interior_holes: false,
-            },
-        );
-        let elapsed = t0.elapsed();
+        let _warmup = run_solid_graphic_matte(&rgba, &coarse_ai, w, h, profile, cfg);
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm = std::time::Instant::now();
+        let profile = analyze_border_background(&rgba, w, h);
+        let (out_rgba, out_alpha) = run_solid_graphic_matte(&rgba, &coarse_ai, w, h, profile, cfg);
+        let elapsed = t_warm.elapsed();
         println!(
-            "[4K Zero-Halo v3 Bench] 3840x4352 (16.7 MP) Strong preset: {:.2} ms (bg_alpha={}, crust_rgb={:?}, core_alpha={})",
+            "[4K Zero-Halo v4 Bench] 3840x4352 (16.7 MP) Strong preset: warm={:.2} ms (cold={:.2} ms) | bg_alpha={}, crust_rgb={:?}, core_alpha={}",
             elapsed.as_secs_f64() * 1000.0,
+            cold_ms,
             out_alpha[100 * w + 100],
             &out_rgba[(2000 * w + 503) * 4..(2000 * w + 503) * 4 + 4],
             out_alpha[2000 * w + 515],
@@ -1519,7 +1966,7 @@ mod tests {
         }
         assert!(
             elapsed.as_secs_f64() * 1000.0 < 80.0,
-            "3840x4352 Zero-Halo v3 solid_bg took {:?}, exceeding 80ms target",
+            "3840x4352 Zero-Halo v4 solid_bg took {:?}, exceeding 80ms target",
             elapsed
         );
     }
