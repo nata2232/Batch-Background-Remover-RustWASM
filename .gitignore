@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build & generated artifacts
+dist/
+.wrangler/
+public/ort/
+crates/matte-core-wasm/target/
+crates/matte-core-wasm/pkg/
+
+# Local env & model cache
+.env
+.env.local
+.env.*.local
+models-local/
+
+# OS & editor
+__pycache__/
+.DS_Store
+Thumbs.db
+*.log
