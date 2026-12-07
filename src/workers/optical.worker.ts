@@ -7,6 +7,7 @@ import init, {
   self_test_encoders,
   simd128_enabled,
 } from '../../crates/matte-core-wasm/pkg/matte_core_wasm.js';
+import matteCoreWasmUrl from '../../crates/matte-core-wasm/pkg/matte_core_wasm_bg.wasm?url';
 import type {
   AutoModeReasonCode,
   BatchErrorCode,
@@ -53,9 +54,44 @@ function brushModeToCode(mode: BrushToolMode): number {
   return 2;
 }
 
+function isValidWasmBinary(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x61 &&
+    bytes[2] === 0x73 &&
+    bytes[3] === 0x6d
+  );
+}
+
+async function initWasmWithCacheRecovery(): Promise<unknown> {
+  try {
+    return await init({ module_or_path: matteCoreWasmUrl });
+  } catch (firstErr) {
+    // Self-heal if browser disk cache ever stored a corrupted/HTML response under an immutable
+    // `.wasm` URL: `{ cache: 'reload' }` bypasses and overwrites the poisoned disk cache entry.
+    console.warn('[optical.worker][wasm-init-retry]', firstErr);
+    const response = await fetch(matteCoreWasmUrl, { cache: 'reload' });
+    if (!response.ok) {
+      throw new Error(`WASM reload fetch failed with HTTP ${response.status}`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!isValidWasmBinary(bytes)) {
+      const hex = Array.from(bytes.subarray(0, 4))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join(' ');
+      throw new Error(`Invalid WASM magic bytes after cache reload: ${hex}`);
+    }
+    return await init({ module_or_path: bytes });
+  }
+}
+
 async function ensureWasmInitialized(): Promise<void> {
   if (!wasmInitPromise) {
-    wasmInitPromise = init();
+    wasmInitPromise = initWasmWithCacheRecovery().catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
   }
   await wasmInitPromise;
 }
