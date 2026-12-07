@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Batch Background Remover — 100% Client-Side WebGPU + Rust/WASM</title>
+    <meta
+      name="description"
+      content="Free 100% client-side batch background remover powered by WebGPU AI and Rust/WASM optical matting. Process 50+ 4K images privately on your device with straight-alpha PNG & JPG export."
+    />
+    <meta name="theme-color" content="#0B0D12" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Batch Background Remover",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Any (WebGPU / WebAssembly Browser)",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "100% client-side private image processing",
+          "WebGPU 1024x1024 AI inference with Rust/WASM SIMD optical matting",
+          "O(1) RAM batch processing and disk-streamed ZIP export",
+          "Straight-alpha PNG and pure-Rust JPG e-commerce presets"
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
