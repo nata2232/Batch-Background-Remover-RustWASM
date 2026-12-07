@@ -1,3 +1,4 @@
+import { makeZip } from 'client-zip';
 import init, {
   core_version,
   export_from_base_png,
@@ -6,6 +7,7 @@ import init, {
   simd128_enabled,
 } from '../../crates/matte-core-wasm/pkg/matte_core_wasm.js';
 import type {
+  BatchErrorCode,
   ExportPreset,
   OpticalWorkerRequest,
   OpticalWorkerResponse,
@@ -52,11 +54,21 @@ async function getJobDir(jobId: string, create: boolean): Promise<FileSystemDire
   return batchDir.getDirectoryHandle(jobId, { create });
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (err instanceof DOMException) {
+    return err.name === 'QuotaExceededError' || err.code === 22;
+  }
+  if (err instanceof Error) {
+    return err.name === 'QuotaExceededError' || /quota/i.test(err.message);
+  }
+  return false;
+}
+
 async function writeOpfsFileSync(
   jobId: string,
   filename: string,
   bytes: Uint8Array,
-): Promise<boolean> {
+): Promise<{ ok: boolean; quotaExceeded: boolean }> {
   try {
     const dir = await getJobDir(jobId, true);
     const handle = (await dir.getFileHandle(filename, { create: true })) as OpfsFileHandleWithSync;
@@ -69,7 +81,7 @@ async function writeOpfsFileSync(
       } finally {
         sync.close();
       }
-      return true;
+      return { ok: true, quotaExceeded: false };
     }
     if (typeof handle.createWritable === 'function') {
       const writable = await handle.createWritable();
@@ -80,12 +92,13 @@ async function writeOpfsFileSync(
       } finally {
         await writable.close();
       }
-      return true;
+      return { ok: true, quotaExceeded: false };
     }
-    return false;
+    return { ok: false, quotaExceeded: false };
   } catch (err) {
+    const quotaExceeded = isQuotaExceededError(err);
     console.warn(`[optical.worker][opfs-write:${filename}]`, err);
-    return false;
+    return { ok: false, quotaExceeded };
   }
 }
 
@@ -223,12 +236,15 @@ async function handleProcessMatte(
     }
 
     let savedToOpfs = false;
+    let quotaExceeded = false;
     if (req.saveToOpfs) {
-      const okPng = await writeOpfsFileSync(req.jobId, `${req.itemId}.base.png`, basePng);
-      const okMask = okPng
-        ? await writeOpfsFileSync(req.jobId, `${req.itemId}.mask.lz4`, maskLz4)
-        : false;
-      savedToOpfs = okPng && okMask;
+      const resPng = await writeOpfsFileSync(req.jobId, `${req.itemId}.base.png`, basePng);
+      quotaExceeded = resPng.quotaExceeded;
+      if (resPng.ok) {
+        const resMask = await writeOpfsFileSync(req.jobId, `${req.itemId}.mask.lz4`, maskLz4);
+        quotaExceeded = quotaExceeded || resMask.quotaExceeded;
+        savedToOpfs = resMask.ok;
+      }
     }
 
     const thumbOut = new Uint8Array(new ArrayBuffer(thumbPng.byteLength));
@@ -265,6 +281,7 @@ async function handleProcessMatte(
           maskLz4Bytes: maskLz4.byteLength,
           specklesRemoved,
           savedToOpfs,
+          quotaExceeded,
           basePngBuffer,
           maskLz4Buffer,
           elapsedMs: performance.now() - startedAt,
@@ -347,6 +364,122 @@ async function handleExportItem(
   }
 }
 
+async function handleBuildZip(
+  req: Extract<OpticalWorkerRequest, { type: 'BUILD_ZIP' }>,
+): Promise<void> {
+  const startedAt = performance.now();
+  const zipFilename = 'export.zip';
+  try {
+    await ensureWasmInitialized();
+    postStatus(req.requestId, 'ENCODING_OUTPUT');
+
+    const identityPng = isIdentityTransparentPngPreset(req.preset);
+    const [bgR, bgG, bgB] = parseHexRgb(req.preset.backgroundColor);
+    const aspectCode = aspectRatioToCode(req.preset.aspectRatio);
+    const hasSolidBg = req.preset.backgroundColor !== null;
+    const outputJpg = req.preset.format === 'jpg';
+    const jpgQuality = req.preset.jpgQuality;
+
+    // Yield one image at a time so peak RAM stays O(1) (~1 decoded image max)
+    async function* entryStream() {
+      for (const entry of req.entries) {
+        const basePng = await readOpfsFileSync(req.jobId, `${entry.itemId}.base.png`);
+        const bytes = identityPng
+          ? basePng
+          : export_from_base_png(
+              basePng,
+              entry.bbox.x,
+              entry.bbox.y,
+              entry.bbox.width,
+              entry.bbox.height,
+              req.preset.autoTrim,
+              req.preset.paddingPercent,
+              aspectCode,
+              hasSolidBg,
+              bgR,
+              bgG,
+              bgB,
+              outputJpg,
+              jpgQuality,
+            );
+        yield {
+          name: entry.archiveName,
+          input: bytes,
+          lastModified: new Date(),
+        };
+      }
+    }
+
+    const dir = await getJobDir(req.jobId, true);
+    const handle = (await dir.getFileHandle(zipFilename, {
+      create: true,
+    })) as OpfsFileHandleWithSync;
+    const zipStream = makeZip(entryStream(), { compress: false });
+    const reader = zipStream.getReader();
+    let totalBytes = 0;
+
+    if (typeof handle.createSyncAccessHandle === 'function') {
+      const sync = await handle.createSyncAccessHandle();
+      try {
+        sync.truncate(0);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            sync.write(value, { at: totalBytes });
+            totalBytes += value.byteLength;
+          }
+        }
+        sync.flush();
+      } finally {
+        reader.releaseLock();
+        sync.close();
+      }
+    } else if (typeof handle.createWritable === 'function') {
+      const writable = await handle.createWritable();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+            copy.set(value);
+            await writable.write(copy.buffer);
+            totalBytes += value.byteLength;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+        await writable.close();
+      }
+    } else {
+      reader.releaseLock();
+      throw new Error('OPFS writable handle unavailable for disk-streamed ZIP');
+    }
+
+    postStatus(req.requestId, 'DONE');
+    post({
+      type: 'ZIP_RESULT',
+      requestId: req.requestId,
+      result: {
+        jobId: req.jobId,
+        zipFilename,
+        zipBytes: totalBytes,
+        fileCount: req.entries.length,
+        elapsedMs: performance.now() - startedAt,
+      },
+    });
+  } catch (err) {
+    const code: BatchErrorCode = isQuotaExceededError(err) ? 'QUOTA_EXCEEDED' : 'OPTICAL_FAILED';
+    console.error(`[optical.worker][build-zip:${req.jobId}]`, err);
+    post({
+      type: 'WORKER_ERROR',
+      requestId: req.requestId,
+      code,
+    });
+  }
+}
+
 self.onmessage = async (event: MessageEvent<OpticalWorkerRequest>) => {
   const message = event.data;
 
@@ -377,5 +510,7 @@ self.onmessage = async (event: MessageEvent<OpticalWorkerRequest>) => {
     await handleProcessMatte(message);
   } else if (message.type === 'EXPORT_ITEM') {
     await handleExportItem(message);
+  } else if (message.type === 'BUILD_ZIP') {
+    await handleBuildZip(message);
   }
 };

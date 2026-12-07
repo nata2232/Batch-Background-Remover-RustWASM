@@ -1,14 +1,19 @@
-import { type ChangeEvent, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BatchDropzone } from './components/BatchDropzone';
+import { BatchQueueGrid } from './components/BatchQueueGrid';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
+import { RecoveryBanner } from './components/RecoveryBanner';
+import { BatchOrchestrator } from './core/batchOrchestrator';
 import { probeHardware } from './core/hardwareProbe';
 import { detectInitialLocale, persistLocale, t } from './core/i18n';
 import { InferenceBridge, InferenceWorkerError } from './core/inferenceBridge';
 import { getRuntimeAssetConfig } from './core/modelConfig';
 import { clearCachedModels, loadModelWithResume, ModelManagerError } from './core/modelManager';
+import { purgeJobSession, scanAndCleanBatchSessions } from './core/opfsSession';
 import { OpticalBridge, OpticalWorkerError } from './core/opticalBridge';
 import type {
   BatchErrorCode,
-  CleanAlphaBBox,
+  BatchSnapshot,
   ExecutionProvider,
   ExportPreset,
   HardwareCapabilities,
@@ -17,50 +22,30 @@ import type {
   ModelDownloadProgress,
   ModelId,
   OpticalHealthReport,
-  WorkerStatusCode,
+  RecoverableBatchSession,
 } from './core/types';
+import { DEFAULT_TRANSPARENT_PNG_PRESET, exportBatchItems } from './core/zipExporter';
 
-interface M2CutoutSummary {
-  jobId: string;
-  itemId: string;
-  filename: string;
-  originalWidth: number;
-  originalHeight: number;
-  width: number;
-  height: number;
-  aiElapsedMs: number;
-  opticalElapsedMs: number;
-  activeProvider: ExecutionProvider;
-  pass2Applied: boolean;
-  pass2IoU: number | null;
-  hadExistingAlpha: boolean;
-  warnings: BatchErrorCode[];
-  bbox: CleanAlphaBBox;
-  basePngBytes: number;
-  maskLz4Bytes: number;
-  specklesRemoved: number;
-  savedToOpfs: boolean;
-  thumbUrl: string;
-}
+const WHITE_BG_SQUARE_JPG_PRESET: ExportPreset = {
+  autoTrim: true,
+  paddingPercent: 10,
+  aspectRatio: '1:1',
+  backgroundColor: '#FFFFFF',
+  format: 'jpg',
+  jpgQuality: 92,
+};
 
-interface ExportFeedback {
+const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
+
+interface LastExportSummary {
   filename: string;
-  format: 'png' | 'jpg';
   bytes: number;
   elapsedMs: number;
+  mode: 'single' | 'zip-opfs' | 'zip-bounded-chunk';
 }
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-function formatKiB(bytes: number): string {
-  return `${(bytes / 1024).toFixed(1)} KiB`;
-}
-
-function replaceExtension(filename: string, ext: 'png' | 'jpg'): string {
-  const base = filename.replace(/\.[^/.]+$/, '') || 'cutout';
-  return `${base}.${ext}`;
 }
 
 export function App() {
@@ -80,34 +65,107 @@ export function App() {
 
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
-  const [workerStatus, setWorkerStatus] = useState<WorkerStatusCode>('IDLE');
-  const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [isExporting, setIsExporting] = useState<boolean>(false);
-  const [processErrorCode, setProcessErrorCode] = useState<BatchErrorCode | null>(null);
-  const [cutoutSummary, setCutoutSummary] = useState<M2CutoutSummary | null>(null);
   const [inspectBackdrop, setInspectBackdrop] = useState<InspectBackdrop>('checker');
-  const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
-  const [deviceLost, setDeviceLost] = useState<boolean>(false);
+  const [exportMode, setExportMode] = useState<'png' | 'jpg-white'>('png');
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [exportingItemId, setExportingItemId] = useState<string | null>(null);
+  const [exportErrorCode, setExportErrorCode] = useState<BatchErrorCode | null>(null);
+  const [lastExportSummary, setLastExportSummary] = useState<LastExportSummary | null>(null);
+  const [recoverableSessions, setRecoverableSessions] = useState<RecoverableBatchSession[]>([]);
+  const [batchSnapshot, setBatchSnapshot] = useState<BatchSnapshot | null>(null);
 
   const inferenceBridgeRef = useRef<InferenceBridge | null>(null);
   const opticalBridgeRef = useRef<OpticalBridge | null>(null);
-  const sourceFilesRef = useRef<Map<string, File>>(new Map());
-  const incognitoBasePngRef = useRef<Map<string, ArrayBuffer>>(new Map());
-  const currentThumbUrlRef = useRef<string | null>(null);
-  const sessionJobIdRef = useRef<string>(`m2_${Date.now()}`);
+  const orchestratorRef = useRef<BatchOrchestrator | null>(null);
+  const capabilitiesRef = useRef<HardwareCapabilities | null>(null);
+  const selectedModelRef = useRef<ModelId>('birefnet-lite');
+  const loadedModelIdRef = useRef<ModelId | null>(null);
+  const activeProviderRef = useRef<ExecutionProvider | null>(null);
+  const enablePass2Ref = useRef<boolean>(true);
+  const preserveAlphaRef = useRef<boolean>(true);
 
-  const assetConfig = getRuntimeAssetConfig();
+  const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
+
+  const getActivePreset = useCallback((): ExportPreset => {
+    return exportMode === 'jpg-white' ? WHITE_BG_SQUARE_JPG_PRESET : DEFAULT_TRANSPARENT_PNG_PRESET;
+  }, [exportMode]);
+
+  const ensureModelLoaded = useCallback(
+    async (targetModel: ModelId, forceReload = false): Promise<boolean> => {
+      if (!forceReload && loadedModelIdRef.current === targetModel && activeProviderRef.current) {
+        return true;
+      }
+      const bridge = inferenceBridgeRef.current;
+      const caps = capabilitiesRef.current;
+      if (!bridge || !caps) return false;
+
+      const asset =
+        targetModel === 'birefnet-lite'
+          ? RUNTIME_ASSET_CONFIG.birefnet
+          : RUNTIME_ASSET_CONFIG.cpuFallback;
+      setIsLoadingModel(true);
+      setModelErrorCode(null);
+
+      try {
+        const loaded = await loadModelWithResume(asset, {
+          useOpfsCache: !caps.isLowQuotaIncognito,
+          onProgress: (p) => setDownloadProgress(p),
+        });
+
+        const sessionInfo = await bridge.initModel({
+          modelId: targetModel,
+          modelBytes: loaded.bytes,
+          ortWasmBaseUrl: RUNTIME_ASSET_CONFIG.ortWasmBaseUrl,
+          preferredProvider: caps.preferredProvider,
+          crossOriginIsolated: caps.crossOriginIsolated,
+          threads: caps.hardwareConcurrency,
+        });
+
+        loadedModelIdRef.current = sessionInfo.modelId;
+        activeProviderRef.current = sessionInfo.activeProvider;
+        setLoadedModelId(sessionInfo.modelId);
+        setActiveProvider(sessionInfo.activeProvider);
+        setLastModelLoadMs(Math.round(loaded.elapsedMs));
+        setLastModelFromCache(loaded.fromCache);
+        return true;
+      } catch (err) {
+        const code: BatchErrorCode =
+          err instanceof ModelManagerError || err instanceof InferenceWorkerError
+            ? err.code
+            : 'MODEL_DOWNLOAD_FAILED';
+        setModelErrorCode(code);
+        return false;
+      } finally {
+        setIsLoadingModel(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
     const inferenceBridge = new InferenceBridge();
     const opticalBridge = new OpticalBridge();
-    inferenceBridge.setOnDeviceLost(() => {
-      if (active) setDeviceLost(true);
-    });
     inferenceBridgeRef.current = inferenceBridge;
     opticalBridgeRef.current = opticalBridge;
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      ensureModelReady: () => ensureModelLoaded(selectedModelRef.current),
+    });
+    orchestratorRef.current = orchestrator;
+
+    const unsubscribe = orchestrator.subscribe((snap) => {
+      if (active) {
+        setBatchSnapshot(snap);
+        if (snap.activeProvider) {
+          activeProviderRef.current = snap.activeProvider;
+          setActiveProvider(snap.activeProvider);
+        }
+      }
+    });
 
     opticalBridge
       .healthCheck()
@@ -121,25 +179,41 @@ export function App() {
     probeHardware()
       .then((caps) => {
         if (!active) return;
+        capabilitiesRef.current = caps;
+        selectedModelRef.current = caps.defaultModel;
         setCapabilities(caps);
         setSelectedModel(caps.defaultModel);
+        orchestrator.configureFromCapabilities(caps, {
+          enablePass2: enablePass2Ref.current,
+          preserveExistingAlpha: preserveAlphaRef.current,
+        });
       })
       .catch(() => {
-        // Keep badge in checking state if probe throws unexpectedly
+        // Keep badge in checking state if probe fails unexpectedly
+      });
+
+    // Multi-tab safe OPFS startup scan & GC (skips locked tabs, surfaces < 2h interrupted jobs)
+    scanAndCleanBatchSessions({ excludeJobId: orchestrator.getSnapshot().jobId })
+      .then((scan) => {
+        if (active && scan.recoverable.length > 0) {
+          setRecoverableSessions(scan.recoverable);
+        }
+      })
+      .catch(() => {
+        // Non-fatal in Incognito or OPFS-restricted browsers
       });
 
     return () => {
       active = false;
-      if (currentThumbUrlRef.current) {
-        URL.revokeObjectURL(currentThumbUrlRef.current);
-        currentThumbUrlRef.current = null;
-      }
+      unsubscribe();
+      orchestrator.dispose();
       inferenceBridge.terminate();
       opticalBridge.terminate();
+      orchestratorRef.current = null;
       inferenceBridgeRef.current = null;
       opticalBridgeRef.current = null;
     };
-  }, []);
+  }, [ensureModelLoaded]);
 
   const handleToggleLocale = () => {
     const next: Locale = locale === 'en' ? 'vi' : 'en';
@@ -148,60 +222,20 @@ export function App() {
   };
 
   const handleSelectModel = (model: ModelId) => {
+    selectedModelRef.current = model;
     setSelectedModel(model);
-    if (loadedModelId !== model) {
+    if (loadedModelIdRef.current !== model) {
+      loadedModelIdRef.current = null;
+      activeProviderRef.current = null;
       setLoadedModelId(null);
       setActiveProvider(null);
     }
   };
 
-  const ensureModelLoaded = async (targetModel: ModelId): Promise<boolean> => {
-    if (loadedModelId === targetModel && activeProvider) {
-      return true;
-    }
-    const bridge = inferenceBridgeRef.current;
-    if (!bridge || !capabilities) return false;
-
-    const asset = targetModel === 'birefnet-lite' ? assetConfig.birefnet : assetConfig.cpuFallback;
-    setIsLoadingModel(true);
-    setModelErrorCode(null);
-    setDeviceLost(false);
-
-    try {
-      const loaded = await loadModelWithResume(asset, {
-        useOpfsCache: !capabilities.isLowQuotaIncognito,
-        onProgress: (p) => setDownloadProgress(p),
-      });
-
-      const sessionInfo = await bridge.initModel({
-        modelId: targetModel,
-        modelBytes: loaded.bytes,
-        ortWasmBaseUrl: assetConfig.ortWasmBaseUrl,
-        preferredProvider: capabilities.preferredProvider,
-        crossOriginIsolated: capabilities.crossOriginIsolated,
-        threads: capabilities.hardwareConcurrency,
-        onStatus: (code) => setWorkerStatus(code),
-      });
-
-      setLoadedModelId(sessionInfo.modelId);
-      setActiveProvider(sessionInfo.activeProvider);
-      setLastModelLoadMs(Math.round(loaded.elapsedMs));
-      setLastModelFromCache(loaded.fromCache);
-      return true;
-    } catch (err) {
-      const code: BatchErrorCode =
-        err instanceof ModelManagerError || err instanceof InferenceWorkerError
-          ? err.code
-          : 'MODEL_DOWNLOAD_FAILED';
-      setModelErrorCode(code);
-      return false;
-    } finally {
-      setIsLoadingModel(false);
-    }
-  };
-
   const handleClearCache = async () => {
     await clearCachedModels();
+    loadedModelIdRef.current = null;
+    activeProviderRef.current = null;
     setLoadedModelId(null);
     setActiveProvider(null);
     setDownloadProgress(null);
@@ -210,148 +244,148 @@ export function App() {
     setModelErrorCode(null);
   };
 
-  const handleTestFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || !capabilities || !inferenceBridgeRef.current || !opticalBridgeRef.current) return;
-
-    const jobId = sessionJobIdRef.current;
-    const itemId = `item_${Date.now()}`;
-    sourceFilesRef.current.set(itemId, file);
-    setProcessErrorCode(null);
-    setExportFeedback(null);
-    setIsProcessing(true);
-
-    try {
-      const ready = await ensureModelLoaded(selectedModel);
-      if (!ready) return;
-
-      // Stage 1: AI Segmentation in inference.worker.ts
-      const seg = await inferenceBridgeRef.current.segmentImage({
-        itemId,
-        file,
-        maxLongEdgePx: capabilities.maxLongEdgePx,
-        preserveExistingAlpha,
-        enablePass2,
-        onStatus: (code) => setWorkerStatus(code),
-      });
-
-      setActiveProvider(seg.activeProvider);
-
-      // Stage 2: Full-Resolution Rust/WASM SIMD Optical Matting + Straight-Alpha PNG in optical.worker.ts
-      const matte = await opticalBridgeRef.current.processMatte({
-        jobId,
-        itemId,
-        file,
-        targetWidth: seg.width,
-        targetHeight: seg.height,
-        maskBuffer: seg.maskBuffer,
-        maskWidth: seg.maskWidth,
-        maskHeight: seg.maskHeight,
-        thumbMaxPx: 300,
-        saveToOpfs: !capabilities.isLowQuotaIncognito,
-        heicRgbaBuffer: seg.heicRgbaBuffer,
-        onStatus: (code) => setWorkerStatus(code),
-      });
-
-      if (!matte.savedToOpfs && matte.basePngBuffer) {
-        incognitoBasePngRef.current.set(itemId, matte.basePngBuffer);
-      }
-
-      // Create <= 300px straight-alpha PNG thumbnail URL & revoke prior URL cleanly
-      const thumbBlob = new Blob([matte.thumbPngBuffer], { type: 'image/png' });
-      const thumbUrl = URL.createObjectURL(thumbBlob);
-      if (currentThumbUrlRef.current) {
-        URL.revokeObjectURL(currentThumbUrlRef.current);
-      }
-      currentThumbUrlRef.current = thumbUrl;
-
-      setCutoutSummary({
-        jobId,
-        itemId,
-        filename: file.name,
-        originalWidth: seg.originalWidth,
-        originalHeight: seg.originalHeight,
-        width: seg.width,
-        height: seg.height,
-        aiElapsedMs: Math.round(seg.elapsedMs),
-        opticalElapsedMs: Math.round(matte.elapsedMs),
-        activeProvider: seg.activeProvider,
-        pass2Applied: seg.pass2Applied,
-        pass2IoU: seg.pass2IoU,
-        hadExistingAlpha: seg.hadExistingAlpha,
-        warnings: seg.warnings,
-        bbox: matte.bbox,
-        basePngBytes: matte.basePngBytes,
-        maskLz4Bytes: matte.maskLz4Bytes,
-        specklesRemoved: matte.specklesRemoved,
-        savedToOpfs: matte.savedToOpfs,
-        thumbUrl,
-      });
-    } catch (err) {
-      const code: BatchErrorCode =
-        err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
-          ? err.code
-          : 'INFERENCE_FAILED';
-      setProcessErrorCode(code);
-      setWorkerStatus('IDLE');
-    } finally {
-      setIsProcessing(false);
-    }
+  const handleTogglePass2 = (next: boolean) => {
+    enablePass2Ref.current = next;
+    setEnablePass2(next);
+    orchestratorRef.current?.updateProcessingPrefs({ enablePass2: next });
   };
 
-  const handleExportSingle = async (preset: ExportPreset) => {
-    if (!cutoutSummary || !opticalBridgeRef.current) return;
+  const handleTogglePreserveAlpha = (next: boolean) => {
+    preserveAlphaRef.current = next;
+    setPreserveExistingAlpha(next);
+    orchestratorRef.current?.updateProcessingPrefs({ preserveExistingAlpha: next });
+  };
+
+  const handleFilesSelected = (files: File[]) => {
+    setExportErrorCode(null);
+    void orchestratorRef.current?.enqueueFiles(files);
+  };
+
+  const handleDownloadAll = async () => {
+    const orch = orchestratorRef.current;
+    if (!orch) return;
     setIsExporting(true);
-    setProcessErrorCode(null);
-
+    setExportErrorCode(null);
     try {
-      const exported = await opticalBridgeRef.current.exportItem({
-        jobId: cutoutSummary.jobId,
-        itemId: cutoutSummary.itemId,
-        bbox: cutoutSummary.bbox,
-        preset,
-        basePngBuffer: cutoutSummary.savedToOpfs
-          ? undefined
-          : incognitoBasePngRef.current.get(cutoutSummary.itemId),
-        onStatus: (code) => setWorkerStatus(code),
-      });
-
-      const mime = exported.format === 'jpg' ? 'image/jpeg' : 'image/png';
-      const downloadName = replaceExtension(cutoutSummary.filename, exported.format);
-      const blob = new Blob([exported.outputBuffer], { type: mime });
-      const url = URL.createObjectURL(blob);
-      try {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = downloadName;
-        a.click();
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      }
-
-      setExportFeedback({
-        filename: downloadName,
-        format: exported.format,
-        bytes: exported.outputBuffer.byteLength,
-        elapsedMs: Math.round(exported.elapsedMs),
+      const outcome = await orch.exportCompleted(getActivePreset());
+      setLastExportSummary({
+        filename: outcome.downloadFilename,
+        bytes: outcome.totalBytes,
+        elapsedMs: Math.round(outcome.elapsedMs),
+        mode: outcome.mode,
       });
     } catch (err) {
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
-      setProcessErrorCode(code);
+      setExportErrorCode(code);
     } finally {
       setIsExporting(false);
     }
   };
 
-  const backdropStyle =
-    inspectBackdrop === 'black'
-      ? { backgroundColor: 'var(--inspect-black)' }
-      : inspectBackdrop === 'white'
-        ? { backgroundColor: 'var(--inspect-white)' }
-        : inspectBackdrop === 'neon'
-          ? { backgroundColor: 'var(--inspect-neon)' }
-          : undefined;
+  const handleDownloadSingle = async (itemId: string) => {
+    const orch = orchestratorRef.current;
+    if (!orch) return;
+    setExportingItemId(itemId);
+    setExportErrorCode(null);
+    try {
+      const outcome = await orch.exportSingleItem(itemId, getActivePreset());
+      setLastExportSummary({
+        filename: outcome.downloadFilename,
+        bytes: outcome.totalBytes,
+        elapsedMs: Math.round(outcome.elapsedMs),
+        mode: outcome.mode,
+      });
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+    } finally {
+      setExportingItemId(null);
+    }
+  };
+
+  const handleDownloadIncognitoChunk = async () => {
+    const orch = orchestratorRef.current;
+    if (!orch) return;
+    setIsExporting(true);
+    setExportErrorCode(null);
+    try {
+      const outcome = await orch.downloadIncognitoChunkAndContinue(getActivePreset());
+      if (outcome) {
+        setLastExportSummary({
+          filename: outcome.downloadFilename,
+          bytes: outcome.totalBytes,
+          elapsedMs: Math.round(outcome.elapsedMs),
+          mode: outcome.mode,
+        });
+      }
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleReinitGpuAndResume = async () => {
+    const orch = orchestratorRef.current;
+    const bridge = inferenceBridgeRef.current;
+    if (!orch || !bridge) return;
+    await orch.recoverFromDeviceLost(async () => {
+      bridge.terminate();
+      loadedModelIdRef.current = null;
+      activeProviderRef.current = null;
+      setLoadedModelId(null);
+      setActiveProvider(null);
+      return ensureModelLoaded(selectedModelRef.current, true);
+    });
+  };
+
+  const handleRecoverSession = async (session: RecoverableBatchSession) => {
+    const opticalBridge = opticalBridgeRef.current;
+    if (!opticalBridge) return;
+    setIsExporting(true);
+    setExportErrorCode(null);
+    try {
+      const outcome = await exportBatchItems({
+        jobId: session.jobId,
+        items: session.completedItems.map((item) => ({
+          itemId: item.itemId,
+          filename: item.filename,
+          bbox: item.bbox,
+          savedToOpfs: true,
+        })),
+        preset: getActivePreset(),
+        opticalBridge,
+        zipDownloadName: `recovered-${session.completedItems.length}-images.zip`,
+        markDownloaded: true,
+      });
+      setLastExportSummary({
+        filename: outcome.downloadFilename,
+        bytes: outcome.totalBytes,
+        elapsedMs: Math.round(outcome.elapsedMs),
+        mode: outcome.mode,
+      });
+      setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== session.jobId));
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleDiscardSession = async (jobId: string) => {
+    await purgeJobSession(jobId);
+    setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== jobId));
+  };
+
+  const handleClearBatch = async () => {
+    setLastExportSummary(null);
+    setExportErrorCode(null);
+    await orchestratorRef.current?.clearBatch();
+  };
+
+  const isRunning = batchSnapshot?.status === 'running';
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -379,21 +413,31 @@ export function App() {
       </header>
 
       <main className="mx-auto flex max-w-5xl flex-col gap-6 px-6 py-8">
-        {deviceLost && (
-          <div
-            role="alert"
-            className="rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 px-4 py-3 text-xs font-medium text-[var(--status-error)]"
-          >
-            {t('WEBGPU_DEVICE_LOST', locale)}
-          </div>
-        )}
+        <RecoveryBanner
+          locale={locale}
+          recoverableSessions={recoverableSessions}
+          deviceLost={Boolean(batchSnapshot?.deviceLost)}
+          completedCountOnDeviceLost={batchSnapshot?.completedCount ?? 0}
+          incognitoPausedCount={
+            batchSnapshot?.status === 'paused_incognito_chunk'
+              ? batchSnapshot.pendingIncognitoChunkCount
+              : 0
+          }
+          quotaExceededMidBatch={Boolean(batchSnapshot?.quotaExceededMidBatch)}
+          isBusy={isExporting || isLoadingModel}
+          onRecoverSession={(session) => void handleRecoverSession(session)}
+          onDiscardSession={(jobId) => void handleDiscardSession(jobId)}
+          onDownloadDeviceLostCompleted={() => void handleDownloadAll()}
+          onReinitGpuAndResume={() => void handleReinitGpuAndResume()}
+          onDownloadIncognitoChunk={() => void handleDownloadIncognitoChunk()}
+        />
 
         <HardwareStatusBadge
           capabilities={capabilities}
           locale={locale}
           selectedModel={selectedModel}
           onSelectModel={handleSelectModel}
-          disabled={isLoadingModel || isProcessing || isExporting}
+          disabled={isLoadingModel || isRunning || isExporting}
         />
 
         <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
@@ -405,8 +449,8 @@ export function App() {
               <button
                 type="button"
                 data-testid="load-model-btn"
-                disabled={isLoadingModel || isProcessing || !capabilities}
-                onClick={() => void ensureModelLoaded(selectedModel)}
+                disabled={isLoadingModel || isRunning || !capabilities}
+                onClick={() => void ensureModelLoaded(selectedModel, true)}
                 aria-label={t('MODEL_LOAD_BTN', locale)}
                 className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -417,7 +461,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="clear-cache-btn"
-                disabled={isLoadingModel || isProcessing}
+                disabled={isLoadingModel || isRunning}
                 onClick={() => void handleClearCache()}
                 aria-label={t('MODEL_CLEAR_CACHE_BTN', locale)}
                 className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -471,288 +515,46 @@ export function App() {
           </div>
         </section>
 
-        <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
-            <div>
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-                {t('INFERENCE_SECTION_TITLE', locale)}
-              </h2>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                {t('INFERENCE_DROP_HINT', locale)}
-              </p>
-            </div>
-            <span
-              data-testid="worker-status-text"
-              className="font-mono-metrics rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-secondary)]"
-            >
-              {t(workerStatus, locale)}
-            </span>
+        <BatchDropzone
+          locale={locale}
+          disabled={!capabilities || isLoadingModel}
+          recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
+          currentTotalCount={batchSnapshot?.totalCount ?? 0}
+          enablePass2={enablePass2}
+          preserveExistingAlpha={preserveExistingAlpha}
+          onTogglePass2={handleTogglePass2}
+          onTogglePreserveAlpha={handleTogglePreserveAlpha}
+          onFilesSelected={handleFilesSelected}
+        />
+
+        {exportErrorCode && (
+          <div
+            data-testid="export-error"
+            role="alert"
+            className="rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 px-4 py-3 text-xs font-medium text-[var(--status-error)]"
+          >
+            {t(exportErrorCode, locale)}
           </div>
+        )}
 
-          <div className="mt-4 flex flex-wrap items-center gap-4">
-            <label className="inline-flex min-h-[36px] cursor-pointer items-center rounded-md border border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 px-4 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--accent-primary)]/25">
-              <input
-                data-testid="m1-file-input"
-                type="file"
-                accept="image/*,.heic,.heif,.svg"
-                disabled={isLoadingModel || isProcessing || !capabilities}
-                onChange={(e) => void handleTestFileChange(e)}
-                className="sr-only"
-              />
-              {t('INFERENCE_PICK_IMAGE', locale)}
-            </label>
-
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={enablePass2}
-                onChange={(e) => setEnablePass2(e.target.checked)}
-              />
-              {t('INFERENCE_PASS2_LABEL', locale)}
-            </label>
-
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={preserveExistingAlpha}
-                onChange={(e) => setPreserveExistingAlpha(e.target.checked)}
-              />
-              {t('INFERENCE_ALPHA_LABEL', locale)}
-            </label>
-          </div>
-
-          {processErrorCode && (
-            <div
-              data-testid="segment-error"
-              role="alert"
-              className="mt-4 rounded-lg border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 px-4 py-3 text-xs font-medium text-[var(--status-error)]"
-            >
-              {t(processErrorCode, locale)}
-            </div>
-          )}
-
-          {cutoutSummary && (
-            <div className="mt-5 grid gap-5 lg:grid-cols-[320px_1fr]">
-              <div className="space-y-3">
-                <div
-                  data-testid="cutout-preview-stage"
-                  className={`flex min-h-[240px] items-center justify-center rounded-lg border border-[var(--border-subtle)] p-3 ${
-                    inspectBackdrop === 'checker' ? 'bg-inspect-checker' : ''
-                  }`}
-                  style={backdropStyle}
-                >
-                  <img
-                    data-testid="cutout-preview-img"
-                    src={cutoutSummary.thumbUrl}
-                    alt={cutoutSummary.filename}
-                    className="max-h-[300px] max-w-[300px] object-contain"
-                  />
-                </div>
-
-                <fieldset
-                  className="grid grid-cols-4 gap-1.5 border-0 p-0"
-                  aria-label="Inspect backdrop color"
-                >
-                  {(
-                    [
-                      ['checker', 'BACKDROP_CHECKER'],
-                      ['black', 'BACKDROP_BLACK'],
-                      ['white', 'BACKDROP_WHITE'],
-                      ['neon', 'BACKDROP_NEON'],
-                    ] as const
-                  ).map(([id, labelKey]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      data-testid={`backdrop-${id}`}
-                      onClick={() => setInspectBackdrop(id)}
-                      aria-label={t(labelKey, locale)}
-                      className="min-h-[36px] cursor-pointer rounded-md border px-2 text-[11px] font-medium transition"
-                      style={{
-                        borderColor:
-                          inspectBackdrop === id ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                        backgroundColor:
-                          inspectBackdrop === id ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      {t(labelKey, locale)}
-                    </button>
-                  ))}
-                </fieldset>
-              </div>
-
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-mono-metrics text-xs text-[var(--text-primary)]">
-                    {cutoutSummary.filename} ({cutoutSummary.originalWidth}×
-                    {cutoutSummary.originalHeight}
-                    {cutoutSummary.width !== cutoutSummary.originalWidth
-                      ? ` -> ${cutoutSummary.width}×${cutoutSummary.height}`
-                      : ''}
-                    )
-                  </p>
-                  <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
-                    PNG {formatKiB(cutoutSummary.basePngBytes)} · LZ4{' '}
-                    {formatKiB(cutoutSummary.maskLz4Bytes)}
-                  </span>
-                </div>
-
-                <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('INFERENCE_METRICS_TIME', locale)}
-                    </dt>
-                    <dd
-                      data-testid="inference-elapsed"
-                      className="font-mono-metrics mt-1 text-sm font-semibold text-[var(--status-ok)]"
-                    >
-                      {cutoutSummary.aiElapsedMs}ms
-                    </dd>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('OPTICAL_METRICS_TIME', locale)}
-                    </dt>
-                    <dd
-                      data-testid="optical-elapsed"
-                      className="font-mono-metrics mt-1 text-sm font-semibold text-[var(--status-ok)]"
-                    >
-                      {cutoutSummary.opticalElapsedMs}ms
-                    </dd>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('INFERENCE_METRICS_PROVIDER', locale)}
-                    </dt>
-                    <dd
-                      data-testid="inference-provider"
-                      className="font-mono-metrics mt-1 text-sm font-semibold uppercase text-[var(--text-primary)]"
-                    >
-                      {cutoutSummary.activeProvider}
-                    </dd>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('OPTICAL_METRICS_BBOX', locale)}
-                    </dt>
-                    <dd
-                      data-testid="optical-bbox"
-                      className="font-mono-metrics mt-1 text-xs font-semibold text-[var(--text-primary)]"
-                    >
-                      {cutoutSummary.bbox.width}×{cutoutSummary.bbox.height} @ (
-                      {cutoutSummary.bbox.x},{cutoutSummary.bbox.y})
-                    </dd>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('OPTICAL_METRICS_STORAGE', locale)}
-                    </dt>
-                    <dd
-                      data-testid="optical-storage"
-                      className="font-mono-metrics mt-1 text-xs font-semibold"
-                      style={{
-                        color: cutoutSummary.savedToOpfs
-                          ? 'var(--status-ok)'
-                          : 'var(--status-warn)',
-                      }}
-                    >
-                      {cutoutSummary.savedToOpfs
-                        ? t('OPTICAL_STORED_OPFS', locale)
-                        : t('OPTICAL_STORED_MEMORY', locale)}
-                    </dd>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-                    <dt className="text-[11px] text-[var(--text-secondary)]">
-                      {t('INFERENCE_METRICS_PASS2', locale)}
-                    </dt>
-                    <dd
-                      data-testid="inference-pass2"
-                      className="font-mono-metrics mt-1 text-xs font-semibold text-[var(--text-primary)]"
-                    >
-                      {cutoutSummary.pass2Applied
-                        ? `${t('INFERENCE_PASS2_APPLIED', locale)} (IoU ${cutoutSummary.pass2IoU?.toFixed(2) ?? ''})`
-                        : t('INFERENCE_PASS2_SKIPPED', locale)}
-                    </dd>
-                  </div>
-                </dl>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    data-testid="download-png-btn"
-                    disabled={isExporting}
-                    onClick={() =>
-                      void handleExportSingle({
-                        autoTrim: false,
-                        paddingPercent: 0,
-                        aspectRatio: 'original',
-                        backgroundColor: null,
-                        format: 'png',
-                        jpgQuality: 92,
-                      })
-                    }
-                    aria-label={t('EXPORT_DOWNLOAD_PNG', locale)}
-                    className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                  >
-                    {t('EXPORT_DOWNLOAD_PNG', locale)}
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="download-jpg-btn"
-                    disabled={isExporting}
-                    onClick={() =>
-                      void handleExportSingle({
-                        autoTrim: true,
-                        paddingPercent: 10,
-                        aspectRatio: '1:1',
-                        backgroundColor: '#FFFFFF',
-                        format: 'jpg',
-                        jpgQuality: 92,
-                      })
-                    }
-                    aria-label={t('EXPORT_DOWNLOAD_JPG_WHITE', locale)}
-                    className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
-                  >
-                    {t('EXPORT_DOWNLOAD_JPG_WHITE', locale)}
-                  </button>
-                </div>
-
-                {exportFeedback && (
-                  <p
-                    data-testid="export-feedback"
-                    className="font-mono-metrics text-xs text-[var(--status-ok)]"
-                  >
-                    {t('EXPORT_LAST_STATUS', locale)}: {exportFeedback.filename} (
-                    {formatKiB(exportFeedback.bytes)} · {exportFeedback.elapsedMs}ms)
-                  </p>
-                )}
-
-                {cutoutSummary.warnings.length > 0 && (
-                  <div
-                    data-testid="inference-warnings"
-                    className="rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 p-3"
-                  >
-                    <p className="text-[11px] font-semibold uppercase text-[var(--status-warn)]">
-                      {t('INFERENCE_WARNINGS_TITLE', locale)}
-                    </p>
-                    <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-[var(--status-warn)]">
-                      {cutoutSummary.warnings.map((code) => (
-                        <li key={code}>{t(code, locale)}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </section>
+        {batchSnapshot && (
+          <BatchQueueGrid
+            locale={locale}
+            snapshot={batchSnapshot}
+            inspectBackdrop={inspectBackdrop}
+            exportMode={exportMode}
+            isExporting={isExporting}
+            exportingItemId={exportingItemId}
+            lastExportSummary={lastExportSummary}
+            onChangeBackdrop={setInspectBackdrop}
+            onChangeExportMode={setExportMode}
+            onPause={() => orchestratorRef.current?.pause()}
+            onResume={() => void orchestratorRef.current?.startOrResume()}
+            onClear={() => void handleClearBatch()}
+            onDownloadAll={() => void handleDownloadAll()}
+            onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
+          />
+        )}
 
         <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
           <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">

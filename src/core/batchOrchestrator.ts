@@ -1,0 +1,848 @@
+import { type InferenceBridge, InferenceWorkerError } from './inferenceBridge';
+import {
+  type ActiveJobLock,
+  acquireJobLock,
+  type BatchOpfsAdapter,
+  createBrowserBatchOpfsAdapter,
+  createJobId,
+  type LockProvider,
+} from './opfsSession';
+import { type OpticalBridge, OpticalWorkerError } from './opticalBridge';
+import type {
+  BatchErrorCode,
+  BatchItemMeta,
+  BatchRunStatus,
+  BatchSnapshot,
+  CheckpointItemRecord,
+  ExecutionProvider,
+  ExportPreset,
+  HardwareCapabilities,
+  JobCheckpoint,
+  WorkerStatusCode,
+} from './types';
+import { type BatchExportOutcome, type ExportableBatchItem, exportBatchItems } from './zipExporter';
+
+export interface BatchRunOptions {
+  maxLongEdgePx: number;
+  preserveExistingAlpha: boolean;
+  enablePass2: boolean;
+  isLowQuotaIncognito: boolean;
+  incognitoChunkSize: number;
+  thumbMaxPx?: number;
+}
+
+export interface BatchOrchestratorDeps {
+  inferenceBridge: Pick<InferenceBridge, 'segmentImage' | 'setOnDeviceLost'>;
+  opticalBridge: Pick<OpticalBridge, 'processMatte' | 'exportItem' | 'buildZip'>;
+  opfsStorage?: BatchOpfsAdapter;
+  lockProvider?: LockProvider | null;
+  ensureModelReady: () => Promise<boolean>;
+  createThumbUrl?: (pngBuffer: ArrayBuffer) => string;
+  revokeThumbUrl?: (url: string) => void;
+  setDocumentTitle?: (title: string) => void;
+  getBaseDocumentTitle?: () => string;
+  downloadFn?: (blobOrFile: Blob | File, filename: string) => void;
+  now?: () => number;
+}
+
+type SnapshotListener = (snapshot: BatchSnapshot) => void;
+
+function defaultCreateThumbUrl(pngBuffer: ArrayBuffer): string {
+  const blob = new Blob([pngBuffer], { type: 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
+function defaultRevokeThumbUrl(url: string): void {
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * O(1) RAM Sequential Batch Orchestrator:
+ * - Keeps original `File` objects in a static `Map<itemId, File>` outside React state.
+ * - Executes strictly sequentially via Promises (never `setTimeout`/`requestAnimationFrame`)
+ *   so background tabs are never throttled while holding `navigator.locks` (`bg_job_<jobId>`).
+ * - Isolates per-image errors without halting the batch.
+ * - Supports Incognito / Low-Quota 10-image bounded chunking (auto-pause -> user gesture download
+ *   -> flush RAM output buffers while retaining 300px thumbnails + original `File` refs).
+ * - Supports `WebGPU device.lost` freeze & resume and OPFS `checkpoint.json` persistence.
+ */
+export class BatchOrchestrator {
+  private readonly deps: BatchOrchestratorDeps;
+  private readonly opfs: BatchOpfsAdapter;
+  private readonly createThumbUrl: (buf: ArrayBuffer) => string;
+  private readonly revokeThumbUrl: (url: string) => void;
+  private readonly setDocumentTitle: (title: string) => void;
+  private readonly baseTitle: string;
+  private readonly now: () => number;
+
+  private readonly sourceFiles = new Map<string, File>();
+  private readonly inMemoryBasePngs = new Map<string, ArrayBuffer>();
+  private readonly thumbUrls = new Map<string, string>();
+  private readonly pendingIncognitoItemIds: string[] = [];
+  private readonly listeners = new Set<SnapshotListener>();
+
+  private jobId: string = createJobId();
+  private jobCreatedAt: number = Date.now();
+  private activeLock: ActiveJobLock | null = null;
+  private items: BatchItemMeta[] = [];
+  private status: BatchRunStatus = 'idle';
+  private runOptions: BatchRunOptions = {
+    maxLongEdgePx: 6000,
+    preserveExistingAlpha: true,
+    enablePass2: true,
+    isLowQuotaIncognito: false,
+    incognitoChunkSize: 10,
+    thumbMaxPx: 300,
+  };
+
+  private isBoundedMemoryMode = false;
+  private quotaExceededMidBatch = false;
+  private flushedChunkCount = 0;
+  private deviceLost = false;
+  private activeProvider: ExecutionProvider | null = null;
+  private activeItemId: string | null = null;
+  private activeWorkerStatus: WorkerStatusCode = 'IDLE';
+
+  private itemCounter = 0;
+  private loopRunning = false;
+  private pauseRequested = false;
+  private disposed = false;
+
+  private batchStartedAt: number | null = null;
+  private totalElapsedMs = 0;
+  private firstItemDurationMs: number | null = null;
+  private postFirstDurationsMs: number[] = [];
+
+  constructor(deps: BatchOrchestratorDeps) {
+    this.deps = deps;
+    this.opfs = deps.opfsStorage ?? createBrowserBatchOpfsAdapter();
+    this.createThumbUrl = deps.createThumbUrl ?? defaultCreateThumbUrl;
+    this.revokeThumbUrl = deps.revokeThumbUrl ?? defaultRevokeThumbUrl;
+    this.now = deps.now ?? (() => Date.now());
+    this.baseTitle =
+      deps.getBaseDocumentTitle?.() ??
+      (typeof document !== 'undefined' && document.title
+        ? document.title
+        : 'Batch Background Remover');
+    this.setDocumentTitle =
+      deps.setDocumentTitle ??
+      ((title: string) => {
+        if (typeof document !== 'undefined') {
+          document.title = title;
+        }
+      });
+
+    this.deps.inferenceBridge.setOnDeviceLost(() => {
+      this.handleDeviceLost();
+    });
+  }
+
+  subscribe(listener: SnapshotListener): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getSourceFile(itemId: string): File | undefined {
+    return this.sourceFiles.get(itemId);
+  }
+
+  getInMemoryBasePng(itemId: string): ArrayBuffer | undefined {
+    return this.inMemoryBasePngs.get(itemId);
+  }
+
+  configureFromCapabilities(
+    caps: HardwareCapabilities,
+    prefs: { enablePass2: boolean; preserveExistingAlpha: boolean },
+  ): void {
+    this.runOptions = {
+      maxLongEdgePx: caps.maxLongEdgePx,
+      preserveExistingAlpha: prefs.preserveExistingAlpha,
+      enablePass2: prefs.enablePass2,
+      isLowQuotaIncognito: caps.isLowQuotaIncognito,
+      incognitoChunkSize: caps.incognitoChunkSize,
+      thumbMaxPx: 300,
+    };
+    if (caps.isLowQuotaIncognito) {
+      this.isBoundedMemoryMode = true;
+    }
+    this.emit();
+  }
+
+  updateProcessingPrefs(prefs: { enablePass2?: boolean; preserveExistingAlpha?: boolean }): void {
+    if (prefs.enablePass2 !== undefined) {
+      this.runOptions.enablePass2 = prefs.enablePass2;
+    }
+    if (prefs.preserveExistingAlpha !== undefined) {
+      this.runOptions.preserveExistingAlpha = prefs.preserveExistingAlpha;
+    }
+  }
+
+  getSnapshot(): BatchSnapshot {
+    let completedCount = 0;
+    let failedCount = 0;
+    let queuedCount = 0;
+    for (const item of this.items) {
+      if (item.status === 'done') completedCount += 1;
+      else if (item.status === 'error') failedCount += 1;
+      else if (item.status === 'queued') queuedCount += 1;
+    }
+
+    const avgItemMs = this.computeAvgItemMs();
+    const remaining = queuedCount + (this.activeItemId ? 1 : 0);
+    const etaSeconds =
+      avgItemMs !== null && remaining > 0 && this.status === 'running'
+        ? Math.max(1, Math.round((avgItemMs * remaining) / 1000))
+        : null;
+
+    return {
+      jobId: this.jobId,
+      status: this.status,
+      items: this.items.map((item) => ({ ...item, warnings: [...item.warnings] })),
+      totalCount: this.items.length,
+      completedCount,
+      failedCount,
+      queuedCount,
+      pendingIncognitoChunkCount: this.pendingIncognitoItemIds.length,
+      flushedChunkCount: this.flushedChunkCount,
+      isBoundedMemoryMode: this.isBoundedMemoryMode,
+      quotaExceededMidBatch: this.quotaExceededMidBatch,
+      deviceLost: this.deviceLost,
+      activeProvider: this.activeProvider,
+      activeItemId: this.activeItemId,
+      activeWorkerStatus: this.activeWorkerStatus,
+      etaSeconds,
+      avgItemMs,
+      totalElapsedMs: this.totalElapsedMs,
+    };
+  }
+
+  private computeAvgItemMs(): number | null {
+    // Use post-image-1 moving average once >= 2 items complete (avoids cold shader compile skew),
+    // while already giving an estimate immediately after the first image finishes.
+    if (this.postFirstDurationsMs.length > 0) {
+      const window = this.postFirstDurationsMs.slice(-8);
+      const sum = window.reduce((acc, v) => acc + v, 0);
+      return sum / window.length;
+    }
+    return this.firstItemDurationMs;
+  }
+
+  private syncDocumentTitle(): void {
+    const total = this.items.length;
+    if (this.status === 'running' && total > 0) {
+      let processed = 0;
+      for (const item of this.items) {
+        if (item.status === 'done' || item.status === 'error') processed += 1;
+      }
+      this.setDocumentTitle(`[${processed}/${total}] ${this.baseTitle}`);
+    } else if (this.status === 'paused_incognito_chunk') {
+      this.setDocumentTitle(`[Paused · Download chunk] ${this.baseTitle}`);
+    } else {
+      this.setDocumentTitle(this.baseTitle);
+    }
+  }
+
+  private emit(): void {
+    this.syncDocumentTitle();
+    const snap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snap);
+    }
+  }
+
+  private async ensureJobLock(): Promise<void> {
+    if (!this.activeLock || this.activeLock.jobId !== this.jobId) {
+      await this.activeLock?.release();
+      this.activeLock = await acquireJobLock(this.jobId, this.deps.lockProvider);
+    }
+  }
+
+  private async persistCheckpoint(downloaded = false): Promise<void> {
+    if (this.isBoundedMemoryMode) return;
+    const completedItems: CheckpointItemRecord[] = [];
+    for (const item of this.items) {
+      if (item.status === 'done' && item.savedToOpfs && item.bbox && item.width && item.height) {
+        completedItems.push({
+          itemId: item.itemId,
+          filename: item.filename,
+          width: item.width,
+          height: item.height,
+          bbox: item.bbox,
+          basePngBytes: item.basePngBytes,
+          maskLz4Bytes: item.maskLz4Bytes,
+          warnings: [...item.warnings],
+        });
+      }
+    }
+    const checkpoint: JobCheckpoint = {
+      jobId: this.jobId,
+      createdAt: this.jobCreatedAt,
+      updatedAt: this.now(),
+      downloaded,
+      totalCount: this.items.length,
+      completedItems,
+    };
+    await this.opfs.writeCheckpoint(this.jobId, checkpoint);
+  }
+
+  /**
+   * Appends files to the current batch queue and starts sequential processing immediately.
+   * Original `File` objects stay strictly inside `this.sourceFiles` (never copied into React state).
+   */
+  async enqueueFiles(files: File[]): Promise<void> {
+    if (files.length === 0 || this.disposed) return;
+
+    if (this.items.length === 0) {
+      this.jobId = createJobId();
+      this.jobCreatedAt = this.now();
+      this.isBoundedMemoryMode = this.runOptions.isLowQuotaIncognito;
+      this.quotaExceededMidBatch = false;
+      this.flushedChunkCount = 0;
+      this.deviceLost = false;
+      this.firstItemDurationMs = null;
+      this.postFirstDurationsMs = [];
+      this.totalElapsedMs = 0;
+      this.batchStartedAt = this.now();
+    }
+
+    for (const file of files) {
+      this.itemCounter += 1;
+      const itemId = `item_${this.itemCounter}`;
+      this.sourceFiles.set(itemId, file);
+      this.items.push({
+        itemId,
+        filename: file.name,
+        fileSizeBytes: file.size,
+        status: 'queued',
+        workerStatus: 'IDLE',
+        errorCode: null,
+        warnings: [],
+        originalWidth: null,
+        originalHeight: null,
+        width: null,
+        height: null,
+        bbox: null,
+        thumbUrl: null,
+        basePngBytes: 0,
+        maskLz4Bytes: 0,
+        specklesRemoved: 0,
+        savedToOpfs: false,
+        chunkFlushed: false,
+        pass2Applied: false,
+        pass2IoU: null,
+        aiElapsedMs: null,
+        opticalElapsedMs: null,
+      });
+    }
+
+    this.emit();
+
+    if (
+      !this.loopRunning &&
+      this.status !== 'paused' &&
+      this.status !== 'paused_incognito_chunk' &&
+      this.status !== 'paused_device_lost'
+    ) {
+      await this.startOrResume();
+    }
+  }
+
+  async startOrResume(): Promise<void> {
+    if (this.disposed || this.loopRunning) return;
+    const hasQueued = this.items.some((item) => item.status === 'queued');
+    if (!hasQueued) {
+      if (this.items.length > 0) {
+        this.status = 'done';
+        this.emit();
+      }
+      return;
+    }
+
+    this.pauseRequested = false;
+    this.deviceLost = false;
+    this.status = 'running';
+    if (this.batchStartedAt === null) {
+      this.batchStartedAt = this.now();
+    }
+    this.emit();
+
+    await this.ensureJobLock();
+
+    const ready = await this.deps.ensureModelReady();
+    if (!ready || this.disposed) {
+      this.status = 'paused';
+      this.emit();
+      return;
+    }
+
+    await this.runQueueLoop();
+  }
+
+  pause(): void {
+    if (this.status !== 'running') return;
+    this.pauseRequested = true;
+    this.emit();
+  }
+
+  private handleDeviceLost(): void {
+    if (this.disposed) return;
+    this.deviceLost = true;
+    this.pauseRequested = true;
+    this.status = 'paused_device_lost';
+    this.activeItemId = null;
+    this.activeWorkerStatus = 'IDLE';
+    // Re-queue any item interrupted mid-flight so resuming retries it cleanly
+    for (const item of this.items) {
+      if (item.status === 'processing') {
+        item.status = 'queued';
+        item.workerStatus = 'IDLE';
+      }
+    }
+    void this.persistCheckpoint(false);
+    this.emit();
+  }
+
+  async recoverFromDeviceLost(reinitializeModel: () => Promise<boolean>): Promise<boolean> {
+    this.deviceLost = false;
+    this.pauseRequested = false;
+    const ok = await reinitializeModel();
+    if (!ok) {
+      this.status = 'paused_device_lost';
+      this.deviceLost = true;
+      this.emit();
+      return false;
+    }
+    await this.startOrResume();
+    return true;
+  }
+
+  private async runQueueLoop(): Promise<void> {
+    if (this.loopRunning) return;
+    this.loopRunning = true;
+
+    try {
+      while (!this.disposed && !this.pauseRequested && !this.deviceLost) {
+        const next = this.items.find((item) => item.status === 'queued');
+        if (!next) {
+          this.status = 'done';
+          break;
+        }
+
+        // Incognito / Low-Quota bounded chunk gate BEFORE pulling item #11 into RAM
+        if (
+          this.isBoundedMemoryMode &&
+          this.pendingIncognitoItemIds.length >= this.runOptions.incognitoChunkSize
+        ) {
+          this.status = 'paused_incognito_chunk';
+          break;
+        }
+
+        await this.processSingleItem(next);
+
+        // Immediately check if we just hit the 10-image Incognito chunk boundary with more queued
+        const stillQueued = this.items.some((item) => item.status === 'queued');
+        if (
+          !this.deviceLost &&
+          this.isBoundedMemoryMode &&
+          stillQueued &&
+          this.pendingIncognitoItemIds.length >= this.runOptions.incognitoChunkSize
+        ) {
+          this.status = 'paused_incognito_chunk';
+          break;
+        }
+      }
+
+      if (this.pauseRequested && !this.deviceLost && this.status === 'running') {
+        this.status = 'paused';
+      }
+    } finally {
+      this.loopRunning = false;
+      this.activeItemId = null;
+      this.activeWorkerStatus = 'IDLE';
+      if (this.batchStartedAt !== null) {
+        this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+      }
+      this.emit();
+    }
+  }
+
+  private async processSingleItem(item: BatchItemMeta): Promise<void> {
+    const file = this.sourceFiles.get(item.itemId);
+    if (!file) {
+      item.status = 'error';
+      item.errorCode = 'DECODE_CORRUPT';
+      this.emit();
+      return;
+    }
+
+    const itemStart = performance.now();
+    item.status = 'processing';
+    item.errorCode = null;
+    item.workerStatus = 'PASS1_INFERENCE';
+    this.activeItemId = item.itemId;
+    this.activeWorkerStatus = 'PASS1_INFERENCE';
+    this.emit();
+
+    try {
+      // Stage 1: AI Segmentation in inference.worker.ts
+      const seg = await this.deps.inferenceBridge.segmentImage({
+        itemId: item.itemId,
+        file,
+        maxLongEdgePx: this.runOptions.maxLongEdgePx,
+        preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+        enablePass2: this.runOptions.enablePass2,
+        onStatus: (code) => {
+          item.workerStatus = code;
+          this.activeWorkerStatus = code;
+          this.emit();
+        },
+      });
+
+      if (this.deviceLost || this.disposed) {
+        item.status = 'queued';
+        item.workerStatus = 'IDLE';
+        return;
+      }
+
+      this.activeProvider = seg.activeProvider;
+
+      // Stage 2: Full-Resolution Optical Matting + Pure-Rust PNG in optical.worker.ts
+      const matte = await this.deps.opticalBridge.processMatte({
+        jobId: this.jobId,
+        itemId: item.itemId,
+        file,
+        targetWidth: seg.width,
+        targetHeight: seg.height,
+        maskBuffer: seg.maskBuffer,
+        maskWidth: seg.maskWidth,
+        maskHeight: seg.maskHeight,
+        thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
+        saveToOpfs: !this.isBoundedMemoryMode,
+        heicRgbaBuffer: seg.heicRgbaBuffer,
+        onStatus: (code) => {
+          item.workerStatus = code;
+          this.activeWorkerStatus = code;
+          this.emit();
+        },
+      });
+
+      const warnings: BatchErrorCode[] = [...seg.warnings];
+      if (matte.quotaExceeded) {
+        this.isBoundedMemoryMode = true;
+        this.quotaExceededMidBatch = true;
+        if (!warnings.includes('QUOTA_EXCEEDED')) {
+          warnings.push('QUOTA_EXCEEDED');
+        }
+      }
+
+      if (!matte.savedToOpfs) {
+        this.isBoundedMemoryMode = true;
+        if (matte.basePngBuffer) {
+          this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
+          if (!this.pendingIncognitoItemIds.includes(item.itemId)) {
+            this.pendingIncognitoItemIds.push(item.itemId);
+          }
+        }
+      }
+
+      const prevThumb = this.thumbUrls.get(item.itemId);
+      if (prevThumb) {
+        this.revokeThumbUrl(prevThumb);
+      }
+      const thumbUrl = this.createThumbUrl(matte.thumbPngBuffer);
+      this.thumbUrls.set(item.itemId, thumbUrl);
+
+      item.status = 'done';
+      item.workerStatus = 'DONE';
+      item.warnings = warnings;
+      item.originalWidth = seg.originalWidth;
+      item.originalHeight = seg.originalHeight;
+      item.width = seg.width;
+      item.height = seg.height;
+      item.bbox = matte.bbox;
+      item.thumbUrl = thumbUrl;
+      item.basePngBytes = matte.basePngBytes;
+      item.maskLz4Bytes = matte.maskLz4Bytes;
+      item.specklesRemoved = matte.specklesRemoved;
+      item.savedToOpfs = matte.savedToOpfs;
+      item.chunkFlushed = false;
+      item.pass2Applied = seg.pass2Applied;
+      item.pass2IoU = seg.pass2IoU;
+      item.aiElapsedMs = Math.round(seg.elapsedMs);
+      item.opticalElapsedMs = Math.round(matte.elapsedMs);
+
+      const elapsed = performance.now() - itemStart;
+      if (this.firstItemDurationMs === null) {
+        this.firstItemDurationMs = elapsed;
+      } else {
+        this.postFirstDurationsMs.push(elapsed);
+      }
+
+      await this.persistCheckpoint(false);
+    } catch (err) {
+      if (this.deviceLost) {
+        item.status = 'queued';
+        item.workerStatus = 'IDLE';
+        return;
+      }
+      const code: BatchErrorCode =
+        err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
+          ? err.code
+          : 'INFERENCE_FAILED';
+      console.error(`[batchOrchestrator][${item.itemId}]`, err);
+      item.status = 'error';
+      item.workerStatus = 'IDLE';
+      item.errorCode = code;
+    } finally {
+      if (this.batchStartedAt !== null) {
+        this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+      }
+      this.emit();
+    }
+  }
+
+  /**
+   * User-gesture CTA for Incognito / Low-Quota bounded batches:
+   * Downloads the pending <= 10 images, flushes their RAM output buffers while retaining
+   * 300px thumbnails + original `File` references, and resumes processing remaining items.
+   */
+  async downloadIncognitoChunkAndContinue(
+    preset: ExportPreset,
+  ): Promise<BatchExportOutcome | null> {
+    const chunkItems: ExportableBatchItem[] = [];
+    for (const itemId of this.pendingIncognitoItemIds) {
+      const meta = this.items.find((i) => i.itemId === itemId);
+      const buf = this.inMemoryBasePngs.get(itemId);
+      if (meta && meta.status === 'done' && meta.bbox && buf) {
+        chunkItems.push({
+          itemId: meta.itemId,
+          filename: meta.filename,
+          bbox: meta.bbox,
+          savedToOpfs: false,
+          basePngBuffer: buf,
+        });
+      }
+    }
+
+    if (chunkItems.length === 0) {
+      if (this.status === 'paused_incognito_chunk') {
+        await this.startOrResume();
+      }
+      return null;
+    }
+
+    const partNumber = this.flushedChunkCount + 1;
+    const outcome = await exportBatchItems({
+      jobId: this.jobId,
+      items: chunkItems,
+      preset,
+      opticalBridge: this.deps.opticalBridge,
+      opfsStorage: this.opfs,
+      zipDownloadName: `cutouts-part-${partNumber}-${chunkItems.length}-images.zip`,
+      markDownloaded: false,
+      downloadFn: this.deps.downloadFn,
+    });
+
+    // Flush ONLY the output buffers for this downloaded chunk; keep 300px thumbUrl & sourceFiles Map!
+    for (const exported of chunkItems) {
+      this.inMemoryBasePngs.delete(exported.itemId);
+      const meta = this.items.find((i) => i.itemId === exported.itemId);
+      if (meta) {
+        meta.chunkFlushed = true;
+      }
+    }
+    this.pendingIncognitoItemIds.length = 0;
+    this.flushedChunkCount += 1;
+    this.emit();
+
+    const hasRemaining = this.items.some((i) => i.status === 'queued');
+    if (hasRemaining) {
+      await this.startOrResume();
+    } else {
+      this.status = 'done';
+      this.emit();
+    }
+
+    return outcome;
+  }
+
+  /**
+   * Exports all currently completed items (single file bypass if 1 item, disk-streamed OPFS ZIP
+   * if >= 2 OPFS items, or bounded chunk ZIP in Incognito).
+   */
+  async exportCompleted(preset: ExportPreset): Promise<BatchExportOutcome> {
+    const completed: ExportableBatchItem[] = [];
+    for (const item of this.items) {
+      if (item.status !== 'done' || !item.bbox) continue;
+      if (item.savedToOpfs) {
+        completed.push({
+          itemId: item.itemId,
+          filename: item.filename,
+          bbox: item.bbox,
+          savedToOpfs: true,
+        });
+      } else {
+        const buf = this.inMemoryBasePngs.get(item.itemId);
+        if (buf) {
+          completed.push({
+            itemId: item.itemId,
+            filename: item.filename,
+            bbox: item.bbox,
+            savedToOpfs: false,
+            basePngBuffer: buf,
+          });
+        }
+      }
+    }
+
+    const outcome = await exportBatchItems({
+      jobId: this.jobId,
+      items: completed,
+      preset,
+      opticalBridge: this.deps.opticalBridge,
+      opfsStorage: this.opfs,
+      markDownloaded: !this.isBoundedMemoryMode && this.status === 'done',
+      downloadFn: this.deps.downloadFn,
+    });
+
+    if (this.isBoundedMemoryMode && completed.length > 0) {
+      for (const item of completed) {
+        this.inMemoryBasePngs.delete(item.itemId);
+        const meta = this.items.find((i) => i.itemId === item.itemId);
+        if (meta) meta.chunkFlushed = true;
+      }
+      this.pendingIncognitoItemIds.length = 0;
+      this.flushedChunkCount += 1;
+      this.emit();
+    }
+
+    return outcome;
+  }
+
+  /**
+   * Exports a single completed item by `itemId`.
+   * In Incognito mode, if that item's RAM buffer was already flushed in a prior 10-image chunk,
+   * transparently regenerates it from `sourceFiles.get(itemId)` and immediately releases RAM!
+   */
+  async exportSingleItem(itemId: string, preset: ExportPreset): Promise<BatchExportOutcome> {
+    const item = this.items.find((i) => i.itemId === itemId);
+    if (item?.status !== 'done' || !item.bbox) {
+      throw new Error(`Item ${itemId} is not ready for export`);
+    }
+
+    let basePngBuffer: ArrayBuffer | undefined;
+    let bbox = item.bbox;
+    if (!item.savedToOpfs) {
+      basePngBuffer = this.inMemoryBasePngs.get(itemId);
+      if (!basePngBuffer) {
+        // Re-process on demand from original retained File handle (Incognito flushed chunk recovery)
+        const file = this.sourceFiles.get(itemId);
+        if (!file) {
+          throw new Error(`Original File missing for flushed item ${itemId}`);
+        }
+        const ready = await this.deps.ensureModelReady();
+        if (!ready) {
+          throw new Error('AI model not ready for single-item re-export');
+        }
+        const seg = await this.deps.inferenceBridge.segmentImage({
+          itemId,
+          file,
+          maxLongEdgePx: this.runOptions.maxLongEdgePx,
+          preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+          enablePass2: this.runOptions.enablePass2,
+        });
+        const matte = await this.deps.opticalBridge.processMatte({
+          jobId: this.jobId,
+          itemId,
+          file,
+          targetWidth: seg.width,
+          targetHeight: seg.height,
+          maskBuffer: seg.maskBuffer,
+          maskWidth: seg.maskWidth,
+          maskHeight: seg.maskHeight,
+          thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
+          saveToOpfs: false,
+          heicRgbaBuffer: seg.heicRgbaBuffer,
+        });
+        basePngBuffer = matte.basePngBuffer;
+        bbox = matte.bbox;
+      }
+    }
+
+    return exportBatchItems({
+      jobId: this.jobId,
+      items: [
+        {
+          itemId: item.itemId,
+          filename: item.filename,
+          bbox,
+          savedToOpfs: item.savedToOpfs,
+          basePngBuffer,
+        },
+      ],
+      preset,
+      opticalBridge: this.deps.opticalBridge,
+      opfsStorage: this.opfs,
+      markDownloaded: false,
+      downloadFn: this.deps.downloadFn,
+    });
+  }
+
+  /**
+   * Clears the current batch, revokes all thumbnail Object URLs, deletes temporary OPFS folder,
+   * and releases the `bg_job_<jobId>` Web Lock.
+   */
+  async clearBatch(): Promise<void> {
+    this.pauseRequested = true;
+    const oldJobId = this.jobId;
+
+    for (const url of this.thumbUrls.values()) {
+      this.revokeThumbUrl(url);
+    }
+    this.thumbUrls.clear();
+    this.sourceFiles.clear();
+    this.inMemoryBasePngs.clear();
+    this.pendingIncognitoItemIds.length = 0;
+    this.items = [];
+    this.status = 'idle';
+    this.deviceLost = false;
+    this.quotaExceededMidBatch = false;
+    this.flushedChunkCount = 0;
+    this.activeItemId = null;
+    this.activeWorkerStatus = 'IDLE';
+    this.firstItemDurationMs = null;
+    this.postFirstDurationsMs = [];
+    this.batchStartedAt = null;
+    this.totalElapsedMs = 0;
+
+    if (this.activeLock) {
+      await this.activeLock.release();
+      this.activeLock = null;
+    }
+    if (!this.isBoundedMemoryMode) {
+      await this.opfs.deleteJobDir(oldJobId);
+    }
+    this.jobId = createJobId();
+    this.jobCreatedAt = this.now();
+    this.emit();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.pauseRequested = true;
+    for (const url of this.thumbUrls.values()) {
+      this.revokeThumbUrl(url);
+    }
+    this.thumbUrls.clear();
+    this.sourceFiles.clear();
+    this.inMemoryBasePngs.clear();
+    this.pendingIncognitoItemIds.length = 0;
+    void this.activeLock?.release();
+    this.activeLock = null;
+    this.setDocumentTitle(this.baseTitle);
+    this.listeners.clear();
+  }
+}

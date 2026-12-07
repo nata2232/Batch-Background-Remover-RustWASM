@@ -107,6 +107,8 @@ export interface OpticalMatteResult {
   maskLz4Bytes: number;
   specklesRemoved: number;
   savedToOpfs: boolean;
+  /** True when OPFS write failed with QuotaExceededError so orchestrator degrades to bounded RAM mode. */
+  quotaExceeded?: boolean;
   /** Present only when savedToOpfs === false (Incognito / Low-Quota bounded memory mode). */
   basePngBuffer?: ArrayBuffer;
   maskLz4Buffer?: ArrayBuffer;
@@ -117,6 +119,20 @@ export interface OpticalExportResult {
   itemId: string;
   format: ExportFormat;
   outputBuffer: ArrayBuffer;
+  elapsedMs: number;
+}
+
+export interface OpticalZipEntry {
+  itemId: string;
+  archiveName: string;
+  bbox: CleanAlphaBBox;
+}
+
+export interface OpticalBuildZipResult {
+  jobId: string;
+  zipFilename: string;
+  zipBytes: number;
+  fileCount: number;
   elapsedMs: number;
 }
 
@@ -149,6 +165,13 @@ export type OpticalWorkerRequest =
       preset: ExportPreset;
       /** Used in Incognito when OPFS storage is unavailable. */
       basePngBuffer?: ArrayBuffer;
+    }
+  | {
+      type: 'BUILD_ZIP';
+      requestId: string;
+      jobId: string;
+      entries: OpticalZipEntry[];
+      preset: ExportPreset;
     };
 
 export type OpticalWorkerResponse =
@@ -172,6 +195,11 @@ export type OpticalWorkerResponse =
       type: 'EXPORT_RESULT';
       requestId: string;
       result: OpticalExportResult;
+    }
+  | {
+      type: 'ZIP_RESULT';
+      requestId: string;
+      result: OpticalBuildZipResult;
     }
   | {
       type: 'WORKER_ERROR';
@@ -252,3 +280,91 @@ export type InferenceWorkerResponse =
       itemId?: string;
       code: BatchErrorCode;
     };
+
+export type BatchItemStatus = 'queued' | 'processing' | 'done' | 'error';
+
+export type BatchRunStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'paused_incognito_chunk'
+  | 'paused_device_lost'
+  | 'done';
+
+export interface BatchItemMeta {
+  itemId: string;
+  filename: string;
+  fileSizeBytes: number;
+  status: BatchItemStatus;
+  workerStatus: WorkerStatusCode;
+  errorCode: BatchErrorCode | null;
+  warnings: BatchErrorCode[];
+  originalWidth: number | null;
+  originalHeight: number | null;
+  width: number | null;
+  height: number | null;
+  bbox: CleanAlphaBBox | null;
+  thumbUrl: string | null;
+  basePngBytes: number;
+  maskLz4Bytes: number;
+  specklesRemoved: number;
+  savedToOpfs: boolean;
+  /** True after an Incognito 10-image chunk is downloaded and its RAM output buffer is flushed. */
+  chunkFlushed: boolean;
+  pass2Applied: boolean;
+  pass2IoU: number | null;
+  aiElapsedMs: number | null;
+  opticalElapsedMs: number | null;
+}
+
+export interface BatchSnapshot {
+  jobId: string;
+  status: BatchRunStatus;
+  items: BatchItemMeta[];
+  totalCount: number;
+  completedCount: number;
+  failedCount: number;
+  queuedCount: number;
+  /** Number of Incognito in-RAM items awaiting chunk download before RAM flush. */
+  pendingIncognitoChunkCount: number;
+  /** Number of Incognito chunks already downloaded & flushed. */
+  flushedChunkCount: number;
+  /** True when OPFS quota failed mid-batch or device started in Incognito/Low-Quota mode. */
+  isBoundedMemoryMode: boolean;
+  quotaExceededMidBatch: boolean;
+  deviceLost: boolean;
+  activeProvider: ExecutionProvider | null;
+  activeItemId: string | null;
+  activeWorkerStatus: WorkerStatusCode;
+  etaSeconds: number | null;
+  avgItemMs: number | null;
+  totalElapsedMs: number;
+}
+
+export interface CheckpointItemRecord {
+  itemId: string;
+  filename: string;
+  width: number;
+  height: number;
+  bbox: CleanAlphaBBox;
+  basePngBytes: number;
+  maskLz4Bytes: number;
+  warnings: BatchErrorCode[];
+}
+
+export interface JobCheckpoint {
+  jobId: string;
+  createdAt: number;
+  updatedAt: number;
+  downloaded: boolean;
+  totalCount: number;
+  completedItems: CheckpointItemRecord[];
+}
+
+export interface RecoverableBatchSession {
+  jobId: string;
+  createdAt: number;
+  updatedAt: number;
+  totalCount: number;
+  completedItems: CheckpointItemRecord[];
+}

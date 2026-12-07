@@ -1,0 +1,340 @@
+import { describe, expect, it, vi } from 'vitest';
+import { BatchOrchestrator } from './batchOrchestrator';
+import { InferenceWorkerError } from './inferenceBridge';
+import type { BatchOpfsAdapter, LockProvider } from './opfsSession';
+import type { JobCheckpoint } from './types';
+import { DEFAULT_TRANSPARENT_PNG_PRESET } from './zipExporter';
+
+function makeLocks(): LockProvider {
+  const held = new Set<string>();
+  return {
+    async request(name, _opts, cb) {
+      held.add(name);
+      try {
+        await cb({ name });
+      } finally {
+        held.delete(name);
+      }
+    },
+    async query() {
+      return { held: Array.from(held).map((name) => ({ name })) };
+    },
+  };
+}
+
+function makeMemoryOpfs(): { adapter: BatchOpfsAdapter; checkpoints: JobCheckpoint[] } {
+  const checkpoints: JobCheckpoint[] = [];
+  const adapter: BatchOpfsAdapter = {
+    listJobIds: async () => [],
+    readCheckpoint: async () => checkpoints[checkpoints.length - 1] ?? null,
+    writeCheckpoint: async (_jobId, cp) => {
+      checkpoints.push(cp);
+      return true;
+    },
+    hasBasePng: async () => true,
+    deleteJobDir: async () => {},
+    readExportZipFile: async () =>
+      new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'export.zip', {
+        type: 'application/zip',
+      }),
+    deleteExportZipFile: async () => {},
+  };
+  return { adapter, checkpoints };
+}
+
+function makeFile(name: string): File {
+  return new File([new Uint8Array([1, 2, 3, 4])], name, { type: 'image/png' });
+}
+
+describe('BatchOrchestrator', () => {
+  it('processes files sequentially, isolates per-item errors, and updates document.title', async () => {
+    const titles: string[] = [];
+    const { adapter, checkpoints } = makeMemoryOpfs();
+    let thumbIdx = 0;
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId, file }) => {
+        if (file.name.endsWith('.svg')) {
+          throw new InferenceWorkerError('UNSUPPORTED_SVG');
+        }
+        return {
+          itemId,
+          originalWidth: 640,
+          originalHeight: 480,
+          width: 640,
+          height: 480,
+          maskWidth: 320,
+          maskHeight: 320,
+          maskBuffer: new Float32Array(4).buffer,
+          warnings: [],
+          pass2Applied: false,
+          pass2IoU: null,
+          hadExistingAlpha: false,
+          elapsedMs: 120,
+          activeProvider: 'webgpu' as const,
+          fallbackTriggered: false,
+        };
+      }),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId, saveToOpfs }) => ({
+        itemId,
+        jobId,
+        width: 640,
+        height: 480,
+        bbox: { x: 10, y: 10, width: 200, height: 200 },
+        thumbWidth: 300,
+        thumbHeight: 225,
+        thumbPngBuffer: new Uint8Array([137, 80, 78, 71]).buffer,
+        basePngBytes: 12000,
+        maskLz4Bytes: 1200,
+        specklesRemoved: 0,
+        savedToOpfs: saveToOpfs,
+        basePngBuffer: saveToOpfs ? undefined : new Uint8Array([137, 80, 78, 71]).buffer,
+        elapsedMs: 45,
+      })),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => `blob:thumb-${++thumbIdx}`,
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: (title) => titles.push(title),
+      getBaseDocumentTitle: () => 'Batch Background Remover',
+    });
+
+    await orchestrator.enqueueFiles([
+      makeFile('ok1.png'),
+      makeFile('bad.svg'),
+      makeFile('ok2.png'),
+    ]);
+
+    const snap = orchestrator.getSnapshot();
+    expect(snap.status).toBe('done');
+    expect(snap.completedCount).toBe(2);
+    expect(snap.failedCount).toBe(1);
+    expect(snap.items[1]?.status).toBe('error');
+    expect(snap.items[1]?.errorCode).toBe('UNSUPPORTED_SVG');
+    expect(snap.items[0]?.status).toBe('done');
+    expect(snap.items[2]?.status).toBe('done');
+    expect(checkpoints.length).toBeGreaterThanOrEqual(2);
+    expect(titles.some((t) => t.startsWith('[1/3]'))).toBe(true);
+    expect(titles[titles.length - 1]).toBe('Batch Background Remover');
+
+    orchestrator.dispose();
+  });
+
+  it('auto-pauses every 10 images in Incognito mode, flushes RAM buffers, retains File refs and resumes', async () => {
+    const downloads: string[] = [];
+    const { adapter } = makeMemoryOpfs();
+    let thumbIdx = 0;
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId }) => ({
+        itemId,
+        originalWidth: 500,
+        originalHeight: 500,
+        width: 500,
+        height: 500,
+        maskWidth: 320,
+        maskHeight: 320,
+        maskBuffer: new Float32Array(4).buffer,
+        warnings: [],
+        pass2Applied: false,
+        pass2IoU: null,
+        hadExistingAlpha: false,
+        elapsedMs: 30,
+        activeProvider: 'wasm' as const,
+        fallbackTriggered: false,
+      })),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => ({
+        itemId,
+        jobId,
+        width: 500,
+        height: 500,
+        bbox: { x: 0, y: 0, width: 500, height: 500 },
+        thumbWidth: 300,
+        thumbHeight: 300,
+        thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+        basePngBytes: 1000,
+        maskLz4Bytes: 100,
+        specklesRemoved: 0,
+        savedToOpfs: false,
+        basePngBuffer: new Uint8Array([137, 80, 78, 71]).buffer,
+        elapsedMs: 15,
+      })),
+      exportItem: vi.fn(async ({ itemId }) => ({
+        itemId,
+        format: 'png' as const,
+        outputBuffer: new Uint8Array([137, 80, 78, 71]).buffer,
+        elapsedMs: 5,
+      })),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => `blob:thumb-${++thumbIdx}`,
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+      downloadFn: (_blob, filename) => downloads.push(filename),
+    });
+
+    orchestrator.configureFromCapabilities(
+      {
+        tier: 'tier3_cpu_fallback',
+        hasWebGpu: false,
+        hasShaderF16: false,
+        maxStorageBufferBindingSize: 0,
+        maxTextureDimension2D: 0,
+        isMobile: false,
+        crossOriginIsolated: true,
+        hardwareConcurrency: 4,
+        opfsSupported: false,
+        storageAvailableBytes: 50_000_000,
+        isLowQuotaIncognito: true,
+        maxLongEdgePx: 4096,
+        recommendedBatchSize: 10,
+        incognitoChunkSize: 10,
+        defaultModel: 'cpu-fallback',
+        preferredProvider: 'wasm',
+      },
+      { enablePass2: false, preserveExistingAlpha: true },
+    );
+
+    const files = Array.from({ length: 12 }, (_, idx) => makeFile(`img_${idx + 1}.png`));
+    await orchestrator.enqueueFiles(files);
+
+    // Must auto-pause at 10 completed images with 2 still queued
+    const pausedSnap = orchestrator.getSnapshot();
+    expect(pausedSnap.status).toBe('paused_incognito_chunk');
+    expect(pausedSnap.completedCount).toBe(10);
+    expect(pausedSnap.queuedCount).toBe(2);
+    expect(pausedSnap.pendingIncognitoChunkCount).toBe(10);
+    const firstId = pausedSnap.items[0]?.itemId ?? '';
+    expect(orchestrator.getInMemoryBasePng(firstId)).toBeDefined();
+
+    // User clicks "Download 10 images & Continue"
+    const chunkOutcome = await orchestrator.downloadIncognitoChunkAndContinue(
+      DEFAULT_TRANSPARENT_PNG_PRESET,
+    );
+    expect(chunkOutcome?.fileCount).toBe(10);
+    expect(downloads[0]).toContain('part-1');
+
+    // First 10 RAM buffers flushed, thumbnails + original File refs retained, remaining 2 finished!
+    const doneSnap = orchestrator.getSnapshot();
+    expect(doneSnap.status).toBe('done');
+    expect(doneSnap.completedCount).toBe(12);
+    expect(doneSnap.items[0]?.chunkFlushed).toBe(true);
+    expect(doneSnap.items[0]?.thumbUrl).toBeTruthy();
+    expect(orchestrator.getInMemoryBasePng(firstId)).toBeUndefined();
+    expect(orchestrator.getSourceFile(firstId)?.name).toBe('img_1.png');
+
+    // Re-downloading flushed item #1 regenerates transparently from original retained File ref
+    const reExport = await orchestrator.exportSingleItem(firstId, DEFAULT_TRANSPARENT_PNG_PRESET);
+    expect(reExport.mode).toBe('single');
+    expect(reExport.downloadFilename).toBe('img_1.png');
+
+    orchestrator.dispose();
+  });
+
+  it('freezes batch on WebGPU device.lost and resumes cleanly after reinitialization', async () => {
+    let triggerDeviceLost: (() => void) | null = null;
+    let callCount = 0;
+    const { adapter } = makeMemoryOpfs();
+
+    const inferenceBridge = {
+      setOnDeviceLost: (cb: (() => void) | null) => {
+        triggerDeviceLost = cb;
+      },
+      segmentImage: vi.fn(async ({ itemId }) => {
+        callCount += 1;
+        if (callCount === 2) {
+          triggerDeviceLost?.();
+          throw new InferenceWorkerError('WEBGPU_DEVICE_LOST');
+        }
+        return {
+          itemId,
+          originalWidth: 400,
+          originalHeight: 400,
+          width: 400,
+          height: 400,
+          maskWidth: 320,
+          maskHeight: 320,
+          maskBuffer: new Float32Array(4).buffer,
+          warnings: [],
+          pass2Applied: false,
+          pass2IoU: null,
+          hadExistingAlpha: false,
+          elapsedMs: 50,
+          activeProvider: 'webgpu' as const,
+          fallbackTriggered: false,
+        };
+      }),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => ({
+        itemId,
+        jobId,
+        width: 400,
+        height: 400,
+        bbox: { x: 0, y: 0, width: 400, height: 400 },
+        thumbWidth: 300,
+        thumbHeight: 300,
+        thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+        basePngBytes: 1000,
+        maskLz4Bytes: 100,
+        specklesRemoved: 0,
+        savedToOpfs: true,
+        elapsedMs: 15,
+      })),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => 'blob:thumb',
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    await orchestrator.enqueueFiles([makeFile('1.png'), makeFile('2.png'), makeFile('3.png')]);
+    const lostSnap = orchestrator.getSnapshot();
+    expect(lostSnap.status).toBe('paused_device_lost');
+    expect(lostSnap.deviceLost).toBe(true);
+    expect(lostSnap.completedCount).toBe(1);
+    expect(lostSnap.queuedCount).toBe(2);
+
+    const recovered = await orchestrator.recoverFromDeviceLost(async () => true);
+    expect(recovered).toBe(true);
+    const doneSnap = orchestrator.getSnapshot();
+    expect(doneSnap.status).toBe('done');
+    expect(doneSnap.completedCount).toBe(3);
+
+    orchestrator.dispose();
+  });
+});

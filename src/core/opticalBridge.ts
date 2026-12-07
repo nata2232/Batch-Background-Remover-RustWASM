@@ -2,11 +2,13 @@ import type {
   BatchErrorCode,
   CleanAlphaBBox,
   ExportPreset,
+  OpticalBuildZipResult,
   OpticalExportResult,
   OpticalHealthReport,
   OpticalMatteResult,
   OpticalWorkerRequest,
   OpticalWorkerResponse,
+  OpticalZipEntry,
   WorkerStatusCode,
 } from './types';
 
@@ -52,6 +54,8 @@ export class OpticalBridge {
         } else if (msg.type === 'MATTE_RESULT') {
           entry.resolve(msg.result);
         } else if (msg.type === 'EXPORT_RESULT') {
+          entry.resolve(msg.result);
+        } else if (msg.type === 'ZIP_RESULT') {
           entry.resolve(msg.result);
         } else if (msg.type === 'WORKER_ERROR') {
           entry.reject(new OpticalWorkerError(msg.code));
@@ -171,6 +175,33 @@ export class OpticalBridge {
         basePngBuffer: baseCopy,
       };
       worker.postMessage(req, transferables);
+    });
+  }
+
+  buildZip(params: {
+    jobId: string;
+    entries: OpticalZipEntry[];
+    preset: ExportPreset;
+    onStatus?: (code: WorkerStatusCode) => void;
+  }): Promise<OpticalBuildZipResult> {
+    const worker = this.ensureWorker();
+    const requestId = this.nextRequestId('zip');
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        onStatus: params.onStatus,
+      });
+
+      const req: OpticalWorkerRequest = {
+        type: 'BUILD_ZIP',
+        requestId,
+        jobId: params.jobId,
+        entries: params.entries,
+        preset: params.preset,
+      };
+      worker.postMessage(req);
     });
   }
 

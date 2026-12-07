@@ -62,7 +62,47 @@ export type MessageKey =
   | 'BACKDROP_NEON'
   | 'EXPORT_DOWNLOAD_PNG'
   | 'EXPORT_DOWNLOAD_JPG_WHITE'
-  | 'EXPORT_LAST_STATUS';
+  | 'EXPORT_LAST_STATUS'
+  | 'BATCH_DROPZONE_TITLE'
+  | 'BATCH_DROPZONE_SUBTITLE'
+  | 'BATCH_PICK_FILES'
+  | 'BATCH_PICK_FOLDER'
+  | 'BATCH_RECOMMENDED_NUDGE'
+  | 'BATCH_QUEUE_TITLE'
+  | 'BATCH_STATUS_IDLE'
+  | 'BATCH_STATUS_RUNNING'
+  | 'BATCH_STATUS_PAUSED'
+  | 'BATCH_STATUS_DONE'
+  | 'BATCH_STATUS_INCOGNITO_PAUSED'
+  | 'BATCH_STATUS_DEVICE_LOST'
+  | 'BATCH_PAUSE_BTN'
+  | 'BATCH_RESUME_BTN'
+  | 'BATCH_CLEAR_BTN'
+  | 'BATCH_DOWNLOAD_ALL_ZIP'
+  | 'BATCH_DOWNLOAD_SINGLE_FILE'
+  | 'BATCH_ITEM_QUEUED'
+  | 'BATCH_ITEM_PROCESSING'
+  | 'BATCH_ITEM_DONE'
+  | 'BATCH_ITEM_DOWNLOADED'
+  | 'BATCH_ITEM_ERROR'
+  | 'BATCH_ITEM_MANUAL_REVIEW'
+  | 'BATCH_ITEM_DOWNLOAD_BTN'
+  | 'BATCH_ETA_LABEL'
+  | 'BATCH_AVG_SPEED_LABEL'
+  | 'BATCH_OUTPUT_FORMAT_LABEL'
+  | 'BATCH_FORMAT_PNG'
+  | 'BATCH_FORMAT_JPG_WHITE'
+  | 'RECOVERY_INTERRUPTED_TITLE'
+  | 'RECOVERY_INTERRUPTED_DESC'
+  | 'RECOVERY_DOWNLOAD_BTN'
+  | 'RECOVERY_DISCARD_BTN'
+  | 'DEVICE_LOST_TITLE'
+  | 'DEVICE_LOST_DOWNLOAD_BTN'
+  | 'DEVICE_LOST_REINIT_BTN'
+  | 'INCOGNITO_CHUNK_TITLE'
+  | 'INCOGNITO_CHUNK_DESC'
+  | 'INCOGNITO_CHUNK_CTA'
+  | 'BATCH_QUOTA_FALLBACK_NOTICE';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -83,7 +123,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Ready',
     STATE_FAILED: 'Failed',
     M0_STATUS_NOTE:
-      'Milestone 2 active: WebGPU 2-Pass AI + Rust/WASM SIMD Optical Matting, Decontamination & Pure-Rust PNG/JPG.',
+      'Milestone 3 active: O(1) RAM sequential batch queue, Web Locks multi-tab safety, Incognito 10-image chunking & OPFS disk-streamed ZIP.',
     tier1_gpu_fast: 'Tier 1 · GPU Fast',
     tier2_gpu_standard: 'Tier 2 · GPU Standard',
     tier3_cpu_fallback: 'Tier 3 · CPU Fallback',
@@ -132,6 +172,51 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     EXPORT_DOWNLOAD_PNG: 'Download Straight-Alpha PNG',
     EXPORT_DOWNLOAD_JPG_WHITE: 'Download Pure-Rust JPG (White BG)',
     EXPORT_LAST_STATUS: 'Last export',
+    BATCH_DROPZONE_TITLE: 'Drop images or folders here to remove backgrounds locally',
+    BATCH_DROPZONE_SUBTITLE:
+      'Supports JPG, PNG, WebP, AVIF & HEIC · Processed sequentially in O(1) RAM · Never uploaded.',
+    BATCH_PICK_FILES: 'Select Images',
+    BATCH_PICK_FOLDER: 'Select Folder',
+    BATCH_RECOMMENDED_NUDGE:
+      'Large batch detected: exceeds recommended batch size for this device tier. Processing remains safe in O(1) RAM.',
+    BATCH_QUEUE_TITLE: 'Batch Queue',
+    BATCH_STATUS_IDLE: 'Ready',
+    BATCH_STATUS_RUNNING: 'Processing',
+    BATCH_STATUS_PAUSED: 'Paused',
+    BATCH_STATUS_DONE: 'All Done',
+    BATCH_STATUS_INCOGNITO_PAUSED: 'Chunk Ready',
+    BATCH_STATUS_DEVICE_LOST: 'GPU Reset Required',
+    BATCH_PAUSE_BTN: 'Pause',
+    BATCH_RESUME_BTN: 'Resume',
+    BATCH_CLEAR_BTN: 'Clear Batch',
+    BATCH_DOWNLOAD_ALL_ZIP: 'Download ZIP',
+    BATCH_DOWNLOAD_SINGLE_FILE: 'Download Image',
+    BATCH_ITEM_QUEUED: 'Queued',
+    BATCH_ITEM_PROCESSING: 'Processing',
+    BATCH_ITEM_DONE: 'Done',
+    BATCH_ITEM_DOWNLOADED: 'Downloaded',
+    BATCH_ITEM_ERROR: 'Failed',
+    BATCH_ITEM_MANUAL_REVIEW: 'Manual review needed',
+    BATCH_ITEM_DOWNLOAD_BTN: 'Download',
+    BATCH_ETA_LABEL: 'ETA',
+    BATCH_AVG_SPEED_LABEL: 'Avg / image',
+    BATCH_OUTPUT_FORMAT_LABEL: 'Output format',
+    BATCH_FORMAT_PNG: 'Transparent PNG',
+    BATCH_FORMAT_JPG_WHITE: 'White-BG JPG (1:1)',
+    RECOVERY_INTERRUPTED_TITLE: 'Interrupted session found on local disk',
+    RECOVERY_INTERRUPTED_DESC:
+      'Completed cutouts from a previous session (< 2 hours ago) were safely preserved in OPFS.',
+    RECOVERY_DOWNLOAD_BTN: 'Recover & Download',
+    RECOVERY_DISCARD_BTN: 'Discard',
+    DEVICE_LOST_TITLE: 'WebGPU device lost — completed images are safely preserved',
+    DEVICE_LOST_DOWNLOAD_BTN: 'Download Completed Now',
+    DEVICE_LOST_REINIT_BTN: 'Reinitialize GPU & Resume',
+    INCOGNITO_CHUNK_TITLE: 'Bounded Memory Chunk Ready (Incognito / Low-Quota)',
+    INCOGNITO_CHUNK_DESC:
+      'Download this batch chunk to flush output buffers from RAM and automatically continue the remaining queue. Thumbnails and original file links remain intact.',
+    INCOGNITO_CHUNK_CTA: 'Download Chunk & Continue',
+    BATCH_QUOTA_FALLBACK_NOTICE:
+      'Storage quota reached mid-batch: switched automatically to bounded 10-image RAM chunks.',
     IDLE: 'Idle',
     WASM_LOADING: 'Loading Rust/WASM optical core…',
     WASM_READY: 'Rust/WASM core ready',
@@ -176,7 +261,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Sẵn sàng',
     STATE_FAILED: 'Lỗi',
     M0_STATUS_NOTE:
-      'Milestone 2 đang hoạt động: AI WebGPU 2-Pass + Lõi Quang học Rust/WASM SIMD, Khử ám màu nền & Nén PNG/JPG thuần Rust.',
+      'Milestone 3 đang hoạt động: Hàng đợi lô O(1) RAM, khóa đa tab Web Locks, chia chặng 10 ảnh Ẩn danh & xuất ZIP trực tiếp từ ổ đĩa OPFS.',
     tier1_gpu_fast: 'Tier 1 · GPU Nhanh',
     tier2_gpu_standard: 'Tier 2 · GPU Tiêu chuẩn',
     tier3_cpu_fallback: 'Tier 3 · CPU Dự phòng',
@@ -226,6 +311,51 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     EXPORT_DOWNLOAD_PNG: 'Tải PNG Straight-Alpha',
     EXPORT_DOWNLOAD_JPG_WHITE: 'Tải JPG thuần Rust (Nền trắng)',
     EXPORT_LAST_STATUS: 'Lần xuất gần nhất',
+    BATCH_DROPZONE_TITLE: 'Kéo thả nhiều ảnh hoặc cả thư mục vào đây để tách nền cục bộ',
+    BATCH_DROPZONE_SUBTITLE:
+      'Hỗ trợ JPG, PNG, WebP, AVIF & HEIC · Xử lý tuần tự RAM phẳng O(1) · Không bao giờ tải lên máy chủ.',
+    BATCH_PICK_FILES: 'Chọn nhiều ảnh',
+    BATCH_PICK_FOLDER: 'Chọn thư mục',
+    BATCH_RECOMMENDED_NUDGE:
+      'Lô ảnh lớn hơn mức khuyến nghị của tầng thiết bị này. Hàng đợi vẫn chạy an toàn với RAM phẳng O(1).',
+    BATCH_QUEUE_TITLE: 'Hàng đợi xử lý lô',
+    BATCH_STATUS_IDLE: 'Sẵn sàng',
+    BATCH_STATUS_RUNNING: 'Đang xử lý',
+    BATCH_STATUS_PAUSED: 'Tạm dừng',
+    BATCH_STATUS_DONE: 'Hoàn tất',
+    BATCH_STATUS_INCOGNITO_PAUSED: 'Chờ tải chặng',
+    BATCH_STATUS_DEVICE_LOST: 'Cần khởi tạo lại GPU',
+    BATCH_PAUSE_BTN: 'Tạm dừng',
+    BATCH_RESUME_BTN: 'Tiếp tục',
+    BATCH_CLEAR_BTN: 'Xóa lô',
+    BATCH_DOWNLOAD_ALL_ZIP: 'Tải toàn bộ (.zip)',
+    BATCH_DOWNLOAD_SINGLE_FILE: 'Tải ảnh',
+    BATCH_ITEM_QUEUED: 'Chờ xử lý',
+    BATCH_ITEM_PROCESSING: 'Đang tách',
+    BATCH_ITEM_DONE: 'Xong',
+    BATCH_ITEM_DOWNLOADED: 'Đã tải',
+    BATCH_ITEM_ERROR: 'Lỗi',
+    BATCH_ITEM_MANUAL_REVIEW: 'Cần kiểm tra thủ công',
+    BATCH_ITEM_DOWNLOAD_BTN: 'Tải lẻ',
+    BATCH_ETA_LABEL: 'Còn lại',
+    BATCH_AVG_SPEED_LABEL: 'TB / ảnh',
+    BATCH_OUTPUT_FORMAT_LABEL: 'Định dạng xuất',
+    BATCH_FORMAT_PNG: 'PNG nền trong suốt',
+    BATCH_FORMAT_JPG_WHITE: 'JPG nền trắng (1:1)',
+    RECOVERY_INTERRUPTED_TITLE: 'Phát hiện phiên làm việc gián đoạn trên ổ đĩa cục bộ',
+    RECOVERY_INTERRUPTED_DESC:
+      'Các ảnh đã tách nền từ phiên trước (< 2 giờ) vẫn được bảo toàn an toàn trong OPFS.',
+    RECOVERY_DOWNLOAD_BTN: 'Khôi phục & Tải ngay',
+    RECOVERY_DISCARD_BTN: 'Hủy bỏ',
+    DEVICE_LOST_TITLE: 'Mất kết nối WebGPU — các ảnh đã xong vẫn được bảo toàn an toàn',
+    DEVICE_LOST_DOWNLOAD_BTN: 'Tải ngay ảnh đã xong',
+    DEVICE_LOST_REINIT_BTN: 'Khởi tạo lại GPU & Chạy tiếp',
+    INCOGNITO_CHUNK_TITLE: 'Chặng 10 ảnh đã sẵn sàng tải (Chế độ Ẩn danh / Giới hạn bộ nhớ)',
+    INCOGNITO_CHUNK_DESC:
+      'Bấm tải chặng này để giải phóng bộ nhớ đệm đầu ra khỏi RAM và tự động chạy tiếp phần còn lại. Ảnh thu nhỏ và liên kết file gốc vẫn được giữ lại.',
+    INCOGNITO_CHUNK_CTA: 'Tải chặng & Chạy tiếp',
+    BATCH_QUOTA_FALLBACK_NOTICE:
+      'Hết dung lượng lưu trữ tạm giữa chừng: đã tự động chuyển sang chia chặng 10 ảnh trong RAM.',
     IDLE: 'Chờ xử lý',
     WASM_LOADING: 'Đang nạp lõi quang học Rust/WASM…',
     WASM_READY: 'Lõi Rust/WASM sẵn sàng',
