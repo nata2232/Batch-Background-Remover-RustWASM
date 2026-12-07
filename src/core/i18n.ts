@@ -505,8 +505,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_MODE_SOLID_GRAPHIC: 'Nền Solid / Đồ họa (POD & Logo)',
     MATTING_SOLID_HINT:
       'Giữ trọn vòng mảnh, sao nhỏ & chủ thể trắng/đen có viền kín, đồng thời xóa triệt để nền phẳng/canvas không bị viền halo.',
-    MATTING_TOLERANCE_LABEL: 'Độ nhạy màu nền',
-    MATTING_TOLERANCE_TIGHT: 'Chặt',
+    MATTING_TOLERANCE_LABEL: 'Độ siết viền',
+    MATTING_TOLERANCE_TIGHT: 'Siết chặt (Tight)',
     MATTING_TOLERANCE_BALANCED: 'Cân bằng',
     MATTING_TOLERANCE_STRONG: 'Mạnh',
     MATTING_REMOVE_INNER_HOLES: 'Xóa mọi lỗ nền kín bên trong',

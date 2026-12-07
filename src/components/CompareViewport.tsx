@@ -309,9 +309,9 @@ export function CompareViewport({
             <div className="flex flex-wrap items-center gap-2">
               {(
                 [
-                  [0.75, 'MATTING_TOLERANCE_TIGHT'],
                   [1.0, 'MATTING_TOLERANCE_BALANCED'],
                   [1.35, 'MATTING_TOLERANCE_STRONG'],
+                  [1.7, 'MATTING_TOLERANCE_TIGHT'],
                 ] as const
               ).map(([val, key]) => {
                 const active = Math.abs(draftTolerance - val) < 0.05;

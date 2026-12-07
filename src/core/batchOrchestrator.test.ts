@@ -440,18 +440,21 @@ describe('BatchOrchestrator', () => {
       height: 310,
     });
 
-    // Instant 1-click Solid / Graphic BG reprocess re-uses retained File ref and updates mattingMode
+    // Instant 1-click Solid / Graphic BG reprocess re-uses cached coarse AI mask (0 AI re-runs!) and updates mattingMode
+    const segCallsBefore = inferenceBridge.segmentImage.mock.calls.length;
     const reprocessed = await orchestrator.reprocessItem(item.itemId, {
       mode: 'solid_graphic',
-      solidTolerance: 1.35,
+      solidTolerance: 1.7,
       removeInteriorHoles: true,
     });
     expect(reprocessed?.mattingMode).toBe('solid_graphic');
+    expect(reprocessed?.aiElapsedMs).toBe(0);
+    expect(inferenceBridge.segmentImage.mock.calls.length).toBe(segCallsBefore);
     expect(opticalBridge.processMatte).toHaveBeenLastCalledWith(
       expect.objectContaining({
         itemId: item.itemId,
         mattingMode: 'solid_graphic',
-        solidTolerance: 1.35,
+        solidTolerance: 1.7,
         removeInteriorHoles: true,
       }),
     );

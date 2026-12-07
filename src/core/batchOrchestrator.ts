@@ -91,6 +91,22 @@ export class BatchOrchestrator {
   private readonly pendingIncognitoItemIds: string[] = [];
   private readonly listeners = new Set<SnapshotListener>();
 
+  /** O(1) single-slot cache of the most recent item's raw coarse AI mask for instant (<100ms) Solid-BG preset re-cuts. */
+  private cachedAiMask: {
+    itemId: string;
+    originalWidth: number;
+    originalHeight: number;
+    width: number;
+    height: number;
+    maskWidth: number;
+    maskHeight: number;
+    maskBufferCopy: ArrayBuffer;
+    warnings: BatchErrorCode[];
+    pass2Applied: boolean;
+    pass2IoU: number | null;
+    aiElapsedMs: number;
+  } | null = null;
+
   private jobId: string = createJobId();
   private jobCreatedAt: number = Date.now();
   private activeLock: ActiveJobLock | null = null;
@@ -534,6 +550,22 @@ export class BatchOrchestrator {
 
       this.activeProvider = seg.activeProvider;
 
+      // Preserve a single-slot O(1) copy of the coarse AI mask before transferring seg.maskBuffer
+      this.cachedAiMask = {
+        itemId: item.itemId,
+        originalWidth: seg.originalWidth,
+        originalHeight: seg.originalHeight,
+        width: seg.width,
+        height: seg.height,
+        maskWidth: seg.maskWidth,
+        maskHeight: seg.maskHeight,
+        maskBufferCopy: seg.maskBuffer.slice(0),
+        warnings: [...seg.warnings],
+        pass2Applied: seg.pass2Applied,
+        pass2IoU: seg.pass2IoU,
+        aiElapsedMs: Math.round(seg.elapsedMs),
+      };
+
       // Stage 2: Full-Resolution Optical Matting + Pure-Rust PNG in optical.worker.ts
       const activeMatting = this.runOptions.matting;
       const matte = await this.deps.opticalBridge.processMatte({
@@ -842,43 +874,100 @@ export class BatchOrchestrator {
       return null;
     }
 
-    const ready = await this.deps.ensureModelReady();
-    if (!ready) {
-      return null;
-    }
-
     item.status = 'processing';
-    item.workerStatus = 'PASS1_INFERENCE';
     item.errorCode = null;
+    const hasCachedMask = this.cachedAiMask?.itemId === itemId;
+    item.workerStatus = hasCachedMask ? 'OPTICAL_MATTING' : 'PASS1_INFERENCE';
     this.emit();
 
     try {
-      const seg = await this.deps.inferenceBridge.segmentImage({
-        itemId: item.itemId,
-        file,
-        maxLongEdgePx: this.runOptions.maxLongEdgePx,
-        preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
-        enablePass2: this.runOptions.enablePass2,
-        onStatus: (code) => {
-          item.workerStatus = code;
-          this.emit();
-        },
-      });
+      let maskBuffer: ArrayBuffer;
+      let maskWidth: number;
+      let maskHeight: number;
+      let originalWidth: number;
+      let originalHeight: number;
+      let width: number;
+      let height: number;
+      let warnings: BatchErrorCode[];
+      let pass2Applied: boolean;
+      let pass2IoU: number | null;
+      let aiElapsedMs: number;
+      let heicRgbaBuffer: ArrayBuffer | undefined;
 
-      this.activeProvider = seg.activeProvider;
+      if (this.cachedAiMask && this.cachedAiMask.itemId === itemId) {
+        // Instant zero-AI re-cut path: clone single-slot cached coarse mask into fresh Transferable buffer
+        const cached = this.cachedAiMask;
+        maskBuffer = cached.maskBufferCopy.slice(0);
+        maskWidth = cached.maskWidth;
+        maskHeight = cached.maskHeight;
+        originalWidth = cached.originalWidth;
+        originalHeight = cached.originalHeight;
+        width = cached.width;
+        height = cached.height;
+        warnings = [...cached.warnings];
+        pass2Applied = cached.pass2Applied;
+        pass2IoU = cached.pass2IoU;
+        aiElapsedMs = 0;
+      } else {
+        const ready = await this.deps.ensureModelReady();
+        if (!ready) {
+          item.status = 'done';
+          item.workerStatus = 'DONE';
+          this.emit();
+          return null;
+        }
+        const seg = await this.deps.inferenceBridge.segmentImage({
+          itemId: item.itemId,
+          file,
+          maxLongEdgePx: this.runOptions.maxLongEdgePx,
+          preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+          enablePass2: this.runOptions.enablePass2,
+          onStatus: (code) => {
+            item.workerStatus = code;
+            this.emit();
+          },
+        });
+        this.activeProvider = seg.activeProvider;
+        this.cachedAiMask = {
+          itemId: item.itemId,
+          originalWidth: seg.originalWidth,
+          originalHeight: seg.originalHeight,
+          width: seg.width,
+          height: seg.height,
+          maskWidth: seg.maskWidth,
+          maskHeight: seg.maskHeight,
+          maskBufferCopy: seg.maskBuffer.slice(0),
+          warnings: [...seg.warnings],
+          pass2Applied: seg.pass2Applied,
+          pass2IoU: seg.pass2IoU,
+          aiElapsedMs: Math.round(seg.elapsedMs),
+        };
+        maskBuffer = seg.maskBuffer;
+        maskWidth = seg.maskWidth;
+        maskHeight = seg.maskHeight;
+        originalWidth = seg.originalWidth;
+        originalHeight = seg.originalHeight;
+        width = seg.width;
+        height = seg.height;
+        warnings = [...seg.warnings];
+        pass2Applied = seg.pass2Applied;
+        pass2IoU = seg.pass2IoU;
+        aiElapsedMs = Math.round(seg.elapsedMs);
+        heicRgbaBuffer = seg.heicRgbaBuffer;
+      }
 
       const matte = await this.deps.opticalBridge.processMatte({
         jobId: this.jobId,
         itemId: item.itemId,
         file,
-        targetWidth: seg.width,
-        targetHeight: seg.height,
-        maskBuffer: seg.maskBuffer,
-        maskWidth: seg.maskWidth,
-        maskHeight: seg.maskHeight,
+        targetWidth: width,
+        targetHeight: height,
+        maskBuffer,
+        maskWidth,
+        maskHeight,
         thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
         saveToOpfs: !this.isBoundedMemoryMode,
-        heicRgbaBuffer: seg.heicRgbaBuffer,
+        heicRgbaBuffer,
         mattingMode: matting.mode,
         solidTolerance: matting.solidTolerance,
         removeInteriorHoles: matting.removeInteriorHoles,
@@ -897,11 +986,11 @@ export class BatchOrchestrator {
 
       item.status = 'done';
       item.workerStatus = 'DONE';
-      item.warnings = [...seg.warnings];
-      item.originalWidth = seg.originalWidth;
-      item.originalHeight = seg.originalHeight;
-      item.width = seg.width;
-      item.height = seg.height;
+      item.warnings = warnings;
+      item.originalWidth = originalWidth;
+      item.originalHeight = originalHeight;
+      item.width = width;
+      item.height = height;
       item.bbox = matte.bbox;
       item.thumbUrl = nextThumbUrl;
       item.basePngBytes = matte.basePngBytes;
@@ -911,9 +1000,9 @@ export class BatchOrchestrator {
       item.mattingMode = matting.mode;
       item.savedToOpfs = matte.savedToOpfs;
       item.chunkFlushed = false;
-      item.pass2Applied = seg.pass2Applied;
-      item.pass2IoU = seg.pass2IoU;
-      item.aiElapsedMs = Math.round(seg.elapsedMs);
+      item.pass2Applied = pass2Applied;
+      item.pass2IoU = pass2IoU;
+      item.aiElapsedMs = aiElapsedMs;
       item.opticalElapsedMs = Math.round(matte.elapsedMs);
 
       if (!matte.savedToOpfs && matte.basePngBuffer) {
@@ -1073,6 +1162,7 @@ export class BatchOrchestrator {
     this.sourceFiles.clear();
     this.inMemoryBasePngs.clear();
     this.inMemoryMaskLz4s.clear();
+    this.cachedAiMask = null;
     this.pendingIncognitoItemIds.length = 0;
     this.items = [];
     this.status = 'idle';
@@ -1108,6 +1198,7 @@ export class BatchOrchestrator {
     this.sourceFiles.clear();
     this.inMemoryBasePngs.clear();
     this.inMemoryMaskLz4s.clear();
+    this.cachedAiMask = null;
     this.pendingIncognitoItemIds.length = 0;
     void this.activeLock?.release();
     this.activeLock = null;
