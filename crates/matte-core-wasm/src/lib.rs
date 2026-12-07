@@ -18,8 +18,8 @@ use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationC
 use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
 use crate::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
 use crate::solid_bg::{
-    analyze_border_background, refine_photo_ai_studio_edges_in_place, run_solid_graphic_matte,
-    MattingMode, SolidBgConfig,
+    analyze_border_background, classify_auto_matting_mode, refine_photo_ai_studio_edges_in_place,
+    run_solid_graphic_matte, AutoModeReason, MattingMode, SolidBgConfig,
 };
 use crate::trimap_band::{
     adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4, decompress_mask_lz4,
@@ -72,6 +72,8 @@ pub struct OpticalMatteOutput {
     thumb_h: u32,
     speckles_removed: u32,
     solid_bg_detected: bool,
+    resolved_matting_mode: u8,
+    auto_reason_code: u8,
 }
 
 #[wasm_bindgen]
@@ -118,6 +120,16 @@ impl OpticalMatteOutput {
 
     pub fn solid_bg_detected(&self) -> bool {
         self.solid_bg_detected
+    }
+
+    /// Actual engine executed for this image: `0 = PhotoAi`, `1 = SolidGraphic`.
+    pub fn resolved_matting_mode(&self) -> u8 {
+        self.resolved_matting_mode
+    }
+
+    /// Typed `AutoModeReason` code explaining how the engine was chosen (`0..=6`).
+    pub fn auto_reason_code(&self) -> u8 {
+        self.auto_reason_code
     }
 }
 
@@ -179,10 +191,42 @@ pub fn run_optical_matte_pipeline_with_mode(
     let solid_bg_detected = border_profile.is_uniform_bg;
     let coarse_u8 = upsample_mask_bilinear_u8(coarse_mask, mw, mh, w, h);
 
+    let (resolved_mode, auto_reason) = match mode {
+        MattingMode::Auto => {
+            classify_auto_matting_mode(rgba_in, &coarse_u8, w, h, border_profile)
+        }
+        MattingMode::SolidGraphic => {
+            if solid_bg_detected {
+                (MattingMode::SolidGraphic, AutoModeReason::Manual)
+            } else {
+                (
+                    MattingMode::PhotoAi,
+                    AutoModeReason::ManualSolidFallbackPhoto,
+                )
+            }
+        }
+        MattingMode::PhotoAi => (MattingMode::PhotoAi, AutoModeReason::Manual),
+    };
+
+    let effective_solid_cfg = if mode == MattingMode::Auto {
+        SolidBgConfig {
+            tolerance: solid_cfg.tolerance.max(1.35),
+            remove_all_interior_holes: solid_cfg.remove_all_interior_holes,
+        }
+    } else {
+        solid_cfg
+    };
+
     let (work_rgba, refined_alpha, bbox, speckles_removed) =
-        if mode == MattingMode::SolidGraphic && solid_bg_detected {
-            let (rgba_out, alpha_out) =
-                run_solid_graphic_matte(rgba_in, &coarse_u8, w, h, border_profile, solid_cfg);
+        if resolved_mode == MattingMode::SolidGraphic {
+            let (rgba_out, alpha_out) = run_solid_graphic_matte(
+                rgba_in,
+                &coarse_u8,
+                w,
+                h,
+                border_profile,
+                effective_solid_cfg,
+            );
             drop(coarse_u8);
             let clean_bbox = compute_clean_bbox(&alpha_out, w, h, CLEAN_BBOX_ALPHA_THRESHOLD);
             (rgba_out, alpha_out, clean_bbox, 0u32)
@@ -236,6 +280,8 @@ pub fn run_optical_matte_pipeline_with_mode(
         thumb_h,
         speckles_removed,
         solid_bg_detected,
+        resolved_matting_mode: resolved_mode.to_resolved_code(),
+        auto_reason_code: auto_reason.to_code(),
     })
 }
 
@@ -449,6 +495,8 @@ impl BrushSession {
             thumb_h: res.thumb_h,
             speckles_removed: 0,
             solid_bg_detected: false,
+            resolved_matting_mode: 0,
+            auto_reason_code: 0,
         })
     }
 }

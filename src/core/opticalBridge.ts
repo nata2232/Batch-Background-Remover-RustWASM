@@ -5,6 +5,7 @@ import type {
   BrushToolMode,
   CleanAlphaBBox,
   ExportPreset,
+  MattingMode,
   OpticalBuildZipResult,
   OpticalExportResult,
   OpticalHealthReport,
@@ -112,7 +113,7 @@ export class OpticalBridge {
     thumbMaxPx?: number;
     saveToOpfs: boolean;
     heicRgbaBuffer?: ArrayBuffer;
-    mattingMode?: 'photo_ai' | 'solid_graphic';
+    mattingMode?: MattingMode;
     solidTolerance?: number;
     removeInteriorHoles?: boolean;
     onStatus?: (code: WorkerStatusCode) => void;

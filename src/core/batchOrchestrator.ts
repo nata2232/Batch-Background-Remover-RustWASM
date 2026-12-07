@@ -25,8 +25,8 @@ import type {
 import { type BatchExportOutcome, type ExportableBatchItem, exportBatchItems } from './zipExporter';
 
 export const DEFAULT_MATTING_SETTINGS: MattingSettings = {
-  mode: 'photo_ai',
-  solidTolerance: 1.0,
+  mode: 'auto',
+  solidTolerance: 1.35,
   removeInteriorHoles: false,
 };
 
@@ -370,6 +370,9 @@ export class BatchOrchestrator {
         specklesRemoved: 0,
         solidBgDetected: false,
         mattingMode: this.runOptions.matting.mode,
+        resolvedMattingMode:
+          this.runOptions.matting.mode === 'solid_graphic' ? 'solid_graphic' : 'photo_ai',
+        autoModeReason: 'MANUAL',
         savedToOpfs: false,
         chunkFlushed: false,
         pass2Applied: false,
@@ -633,6 +636,12 @@ export class BatchOrchestrator {
       item.specklesRemoved = matte.specklesRemoved;
       item.solidBgDetected = Boolean(matte.solidBgDetected);
       item.mattingMode = activeMatting.mode;
+      item.resolvedMattingMode =
+        matte.resolvedMattingMode ??
+        (activeMatting.mode === 'solid_graphic' && matte.solidBgDetected
+          ? 'solid_graphic'
+          : 'photo_ai');
+      item.autoModeReason = matte.autoModeReason ?? 'MANUAL';
       item.savedToOpfs = matte.savedToOpfs;
       item.chunkFlushed = false;
       item.pass2Applied = seg.pass2Applied;
@@ -998,6 +1007,10 @@ export class BatchOrchestrator {
       item.specklesRemoved = matte.specklesRemoved;
       item.solidBgDetected = Boolean(matte.solidBgDetected);
       item.mattingMode = matting.mode;
+      item.resolvedMattingMode =
+        matte.resolvedMattingMode ??
+        (matting.mode === 'solid_graphic' && matte.solidBgDetected ? 'solid_graphic' : 'photo_ai');
+      item.autoModeReason = matte.autoModeReason ?? 'MANUAL';
       item.savedToOpfs = matte.savedToOpfs;
       item.chunkFlushed = false;
       item.pass2Applied = pass2Applied;

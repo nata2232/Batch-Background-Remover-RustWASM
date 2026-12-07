@@ -208,6 +208,24 @@ export function BatchDropzone({
             </span>
             <button
               type="button"
+              data-testid="matting-mode-auto"
+              onClick={() => onChangeMattingSettings({ ...mattingSettings, mode: 'auto' })}
+              aria-label={t('MATTING_MODE_AUTO', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border px-3 text-xs font-semibold transition"
+              style={{
+                borderColor:
+                  mattingSettings.mode === 'auto'
+                    ? 'var(--accent-primary)'
+                    : 'var(--border-subtle)',
+                backgroundColor:
+                  mattingSettings.mode === 'auto' ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {t('MATTING_MODE_AUTO', locale)}
+            </button>
+            <button
+              type="button"
               data-testid="matting-mode-photo"
               onClick={() => onChangeMattingSettings({ ...mattingSettings, mode: 'photo_ai' })}
               aria-label={t('MATTING_MODE_PHOTO_AI', locale)}
@@ -247,6 +265,15 @@ export function BatchDropzone({
               {t('MATTING_MODE_SOLID_GRAPHIC', locale)}
             </button>
           </div>
+
+          {mattingSettings.mode === 'auto' && (
+            <p
+              data-testid="auto-mode-hint"
+              className="max-w-xl text-[11px] text-[var(--text-secondary)]"
+            >
+              {t('MATTING_AUTO_HINT', locale)}
+            </p>
+          )}
 
           {mattingSettings.mode === 'solid_graphic' && (
             <div

@@ -14,11 +14,22 @@ export type ExportFormat = 'png' | 'jpg';
 
 export type BrushToolMode = 'keep' | 'erase' | 'smart_edge';
 
-export type MattingMode = 'photo_ai' | 'solid_graphic';
+export type MattingMode = 'auto' | 'photo_ai' | 'solid_graphic';
+
+export type ResolvedMattingMode = 'photo_ai' | 'solid_graphic';
+
+export type AutoModeReasonCode =
+  | 'MANUAL'
+  | 'AUTO_SOLID_GRAPHIC'
+  | 'AUTO_PHOTO_NON_UNIFORM_BORDER'
+  | 'AUTO_PHOTO_STUDIO_SHADOW'
+  | 'AUTO_PHOTO_PHOTOGRAPHIC'
+  | 'AUTO_SOLID_RESCUED_AI_MISSED'
+  | 'MANUAL_SOLID_FALLBACK_PHOTO';
 
 export interface MattingSettings {
   mode: MattingMode;
-  /** Adaptive border distance tolerance multiplier (0.75 tight, 1.0 balanced, 1.35 strong). */
+  /** Adaptive border distance tolerance multiplier (1.0 balanced, 1.35 strong, 1.7 tight). */
   solidTolerance: number;
   /** When true, also removes all enclosed BG-colored pockets (logos/rings) regardless of AI mask. */
   removeInteriorHoles: boolean;
@@ -138,8 +149,12 @@ export interface OpticalMatteResult {
   basePngBytes: number;
   maskLz4Bytes: number;
   specklesRemoved: number;
-  /** True when the 3px image border matches a uniform solid or subtly textured canvas background. */
+  /** True when the image border matches a uniform solid or subtly textured canvas background. */
   solidBgDetected?: boolean;
+  /** Actual engine executed by Rust/WASM (`photo_ai` or `solid_graphic`). */
+  resolvedMattingMode?: ResolvedMattingMode;
+  /** Typed diagnostic reason explaining how `resolvedMattingMode` was selected. */
+  autoModeReason?: AutoModeReasonCode;
   savedToOpfs: boolean;
   /** True when OPFS write failed with QuotaExceededError so orchestrator degrades to bounded RAM mode. */
   quotaExceeded?: boolean;
@@ -394,10 +409,14 @@ export interface BatchItemMeta {
   basePngBytes: number;
   maskLz4Bytes: number;
   specklesRemoved: number;
-  /** True when the 3px image border matches a uniform solid or subtly textured canvas background. */
+  /** True when the image border matches a uniform solid or subtly textured canvas background. */
   solidBgDetected: boolean;
-  /** Matting mode used to produce this item's current cutout. */
+  /** Requested matting mode (`auto`, `photo_ai`, or `solid_graphic`). */
   mattingMode: MattingMode;
+  /** Actual engine executed by Rust/WASM (`photo_ai` or `solid_graphic`). */
+  resolvedMattingMode: ResolvedMattingMode;
+  /** Typed reason code explaining auto/fallback routing (translated by UI via i18n). */
+  autoModeReason: AutoModeReasonCode;
   savedToOpfs: boolean;
   /** True after an Incognito 10-image chunk is downloaded and its RAM output buffer is flushed. */
   chunkFlushed: boolean;

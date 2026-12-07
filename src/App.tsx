@@ -15,6 +15,7 @@ import { clearCachedModels, loadModelWithResume, ModelManagerError } from './cor
 import { purgeJobSession, scanAndCleanBatchSessions } from './core/opfsSession';
 import { OpticalBridge, OpticalWorkerError } from './core/opticalBridge';
 import type {
+  AutoModeReasonCode,
   BatchErrorCode,
   BatchSnapshot,
   BrushPatchResult,
@@ -31,10 +32,45 @@ import type {
   ModelId,
   OpticalHealthReport,
   RecoverableBatchSession,
+  ResolvedMattingMode,
 } from './core/types';
 import { DEFAULT_TRANSPARENT_PNG_PRESET, exportBatchItems } from './core/zipExporter';
 
 const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
+const MATTING_SETTINGS_STORAGE_KEY = 'bg_remover_matting_v1';
+
+function loadInitialMattingSettings(): MattingSettings {
+  try {
+    const raw = globalThis.localStorage?.getItem(MATTING_SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_MATTING_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<MattingSettings>;
+    const mode: MattingMode =
+      parsed.mode === 'auto' || parsed.mode === 'photo_ai' || parsed.mode === 'solid_graphic'
+        ? parsed.mode
+        : DEFAULT_MATTING_SETTINGS.mode;
+    const solidTolerance =
+      typeof parsed.solidTolerance === 'number' &&
+      parsed.solidTolerance >= 0.7 &&
+      parsed.solidTolerance <= 2.0
+        ? parsed.solidTolerance
+        : DEFAULT_MATTING_SETTINGS.solidTolerance;
+    const removeInteriorHoles =
+      typeof parsed.removeInteriorHoles === 'boolean'
+        ? parsed.removeInteriorHoles
+        : DEFAULT_MATTING_SETTINGS.removeInteriorHoles;
+    return { mode, solidTolerance, removeInteriorHoles };
+  } catch {
+    return DEFAULT_MATTING_SETTINGS;
+  }
+}
+
+function persistMattingSettings(settings: MattingSettings): void {
+  try {
+    globalThis.localStorage?.setItem(MATTING_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Incognito / restricted storage safely ignored
+  }
+}
 
 interface LastExportSummary {
   filename: string;
@@ -52,6 +88,8 @@ interface CompareModalState {
   cutoutUrl: string | null;
   solidBgDetected: boolean;
   mattingMode: MattingMode;
+  resolvedMattingMode: ResolvedMattingMode;
+  autoModeReason: AutoModeReasonCode;
   isLoading: boolean;
   isReprocessing: boolean;
 }
@@ -87,7 +125,9 @@ export function App() {
 
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
-  const [mattingSettings, setMattingSettings] = useState<MattingSettings>(DEFAULT_MATTING_SETTINGS);
+  const [mattingSettings, setMattingSettings] = useState<MattingSettings>(() =>
+    loadInitialMattingSettings(),
+  );
   const [inspectBackdrop, setInspectBackdrop] = useState<InspectBackdrop>('checker');
   const [exportPreset, setExportPreset] = useState<ExportPreset>(DEFAULT_TRANSPARENT_PNG_PRESET);
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -109,7 +149,7 @@ export function App() {
   const activeProviderRef = useRef<ExecutionProvider | null>(null);
   const enablePass2Ref = useRef<boolean>(true);
   const preserveAlphaRef = useRef<boolean>(true);
-  const mattingSettingsRef = useRef<MattingSettings>(DEFAULT_MATTING_SETTINGS);
+  const mattingSettingsRef = useRef<MattingSettings>(mattingSettings);
   const compareUrlsRef = useRef<string[]>([]);
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
@@ -292,6 +332,7 @@ export function App() {
   const handleChangeMattingSettings = (next: MattingSettings) => {
     mattingSettingsRef.current = next;
     setMattingSettings(next);
+    persistMattingSettings(next);
     orchestratorRef.current?.updateProcessingPrefs({ matting: next });
   };
 
@@ -441,6 +482,8 @@ export function App() {
       cutoutUrl: null,
       solidBgDetected: existing.solidBgDetected,
       mattingMode: existing.mattingMode,
+      resolvedMattingMode: existing.resolvedMattingMode,
+      autoModeReason: existing.autoModeReason,
       isLoading: true,
       isReprocessing: false,
     });
@@ -474,6 +517,8 @@ export function App() {
         cutoutUrl,
         solidBgDetected: prepared.item.solidBgDetected,
         mattingMode: prepared.item.mattingMode,
+        resolvedMattingMode: prepared.item.resolvedMattingMode,
+        autoModeReason: prepared.item.autoModeReason,
         isLoading: false,
         isReprocessing: false,
       });
@@ -533,6 +578,8 @@ export function App() {
               cutoutUrl: nextCutoutUrl,
               solidBgDetected: updated.solidBgDetected,
               mattingMode: updated.mattingMode,
+              resolvedMattingMode: updated.resolvedMattingMode,
+              autoModeReason: updated.autoModeReason,
               isReprocessing: false,
             }
           : prev,
@@ -956,6 +1003,8 @@ export function App() {
           isDownloading={exportingItemId === compareModal.itemId}
           solidBgDetected={compareModal.solidBgDetected}
           currentMattingMode={compareModal.mattingMode}
+          resolvedMattingMode={compareModal.resolvedMattingMode}
+          autoModeReason={compareModal.autoModeReason}
           defaultSolidTolerance={mattingSettings.solidTolerance}
           defaultRemoveInteriorHoles={mattingSettings.removeInteriorHoles}
           initialBackdrop={inspectBackdrop}

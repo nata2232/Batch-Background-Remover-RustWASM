@@ -1,6 +1,13 @@
 import { type PointerEvent, useEffect, useRef, useState, type WheelEvent } from 'react';
 import { t } from '../core/i18n';
-import type { InspectBackdrop, Locale, MattingMode, MattingSettings } from '../core/types';
+import type {
+  AutoModeReasonCode,
+  InspectBackdrop,
+  Locale,
+  MattingMode,
+  MattingSettings,
+  ResolvedMattingMode,
+} from '../core/types';
 
 interface CompareViewportProps {
   locale: Locale;
@@ -14,6 +21,8 @@ interface CompareViewportProps {
   isDownloading: boolean;
   solidBgDetected: boolean;
   currentMattingMode: MattingMode;
+  resolvedMattingMode: ResolvedMattingMode;
+  autoModeReason: AutoModeReasonCode;
   defaultSolidTolerance: number;
   defaultRemoveInteriorHoles: boolean;
   initialBackdrop: InspectBackdrop;
@@ -35,6 +44,8 @@ export function CompareViewport({
   isDownloading,
   solidBgDetected,
   currentMattingMode,
+  resolvedMattingMode,
+  autoModeReason,
   defaultSolidTolerance,
   defaultRemoveInteriorHoles,
   initialBackdrop,
@@ -243,6 +254,32 @@ export function CompareViewport({
             </span>
             <button
               type="button"
+              data-testid="compare-mode-auto"
+              disabled={isReprocessing || isLoading}
+              onClick={() => {
+                setDraftMode('auto');
+                if (currentMattingMode !== 'auto') {
+                  onReprocess({
+                    mode: 'auto',
+                    solidTolerance: draftTolerance,
+                    removeInteriorHoles: draftRemoveHoles,
+                  });
+                }
+              }}
+              aria-label={t('MATTING_MODE_AUTO', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              style={{
+                borderColor:
+                  draftMode === 'auto' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                backgroundColor:
+                  draftMode === 'auto' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {t('MATTING_MODE_AUTO', locale)}
+            </button>
+            <button
+              type="button"
               data-testid="compare-mode-photo"
               disabled={isReprocessing || isLoading}
               onClick={() => {
@@ -295,6 +332,41 @@ export function CompareViewport({
               {t('MATTING_MODE_SOLID_GRAPHIC', locale)}
             </button>
 
+            {currentMattingMode === 'auto' && !isReprocessing && (
+              <span
+                data-testid="compare-auto-resolved-badge"
+                title={t(autoModeReason, locale)}
+                className="rounded-md border px-2 py-1 text-[11px] font-medium"
+                style={{
+                  borderColor:
+                    resolvedMattingMode === 'solid_graphic'
+                      ? 'rgba(59, 130, 246, 0.4)'
+                      : 'rgba(16, 185, 129, 0.4)',
+                  backgroundColor:
+                    resolvedMattingMode === 'solid_graphic'
+                      ? 'rgba(59, 130, 246, 0.12)'
+                      : 'rgba(16, 185, 129, 0.12)',
+                  color:
+                    resolvedMattingMode === 'solid_graphic'
+                      ? 'var(--accent-primary)'
+                      : 'var(--status-ok)',
+                }}
+              >
+                {resolvedMattingMode === 'solid_graphic'
+                  ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
+                  : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
+              </span>
+            )}
+
+            {autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' && !isReprocessing && (
+              <span
+                data-testid="compare-solid-fallback-notice"
+                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1 text-[11px] text-[var(--status-warn)]"
+              >
+                {t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
+              </span>
+            )}
+
             {solidBgDetected && currentMattingMode === 'photo_ai' && !isReprocessing && (
               <span
                 data-testid="compare-solid-tip"
@@ -305,7 +377,8 @@ export function CompareViewport({
             )}
           </div>
 
-          {draftMode === 'solid_graphic' && (
+          {(draftMode === 'solid_graphic' ||
+            (draftMode === 'auto' && resolvedMattingMode === 'solid_graphic')) && (
             <div className="flex flex-wrap items-center gap-2">
               {(
                 [
@@ -321,6 +394,7 @@ export function CompareViewport({
                     type="button"
                     disabled={isReprocessing || isLoading}
                     onClick={() => {
+                      setDraftMode('solid_graphic');
                       setDraftTolerance(val);
                       onReprocess({
                         mode: 'solid_graphic',
@@ -348,6 +422,7 @@ export function CompareViewport({
                   checked={draftRemoveHoles}
                   onChange={(e) => {
                     const next = e.target.checked;
+                    setDraftMode('solid_graphic');
                     setDraftRemoveHoles(next);
                     onReprocess({
                       mode: 'solid_graphic',

@@ -1,10 +1,17 @@
-import type { BatchErrorCode, HardwareTier, Locale, WorkerStatusCode } from './types';
+import type {
+  AutoModeReasonCode,
+  BatchErrorCode,
+  HardwareTier,
+  Locale,
+  WorkerStatusCode,
+} from './types';
 
 const LOCALE_STORAGE_KEY = 'bgr_ui_locale';
 
 export type MessageKey =
   | WorkerStatusCode
   | BatchErrorCode
+  | AutoModeReasonCode
   | HardwareTier
   | 'APP_TITLE'
   | 'APP_SUBTITLE'
@@ -143,8 +150,12 @@ export type MessageKey =
   | 'BRUSH_LAST_STROKE_MS'
   | 'BRUSH_LOADING_SESSION'
   | 'MATTING_MODE_LABEL'
+  | 'MATTING_MODE_AUTO'
   | 'MATTING_MODE_PHOTO_AI'
   | 'MATTING_MODE_SOLID_GRAPHIC'
+  | 'MATTING_AUTO_HINT'
+  | 'MATTING_AUTO_RESOLVED_SOLID'
+  | 'MATTING_AUTO_RESOLVED_PHOTO'
   | 'MATTING_SOLID_HINT'
   | 'MATTING_TOLERANCE_LABEL'
   | 'MATTING_TOLERANCE_TIGHT'
@@ -309,8 +320,13 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_LAST_STROKE_MS: 'Last ROI stroke',
     BRUSH_LOADING_SESSION: 'Loading original & matte into Rust/WASM session…',
     MATTING_MODE_LABEL: 'Cutout Mode',
+    MATTING_MODE_AUTO: 'Auto (Smart)',
     MATTING_MODE_PHOTO_AI: 'Photo / AI',
     MATTING_MODE_SOLID_GRAPHIC: 'Solid / Graphic BG (POD & Logos)',
+    MATTING_AUTO_HINT:
+      'Automatically routes POD graphics, logos & canvas designs to Zero-Halo Solid mode and natural/studio photos to Photo / AI per image.',
+    MATTING_AUTO_RESOLVED_SOLID: 'Auto → POD & Logos',
+    MATTING_AUTO_RESOLVED_PHOTO: 'Auto → Photo / AI',
     MATTING_SOLID_HINT:
       'Preserves thin rings, sparkles & sealed white/dark subjects while stripping solid or canvas backgrounds with zero halo.',
     MATTING_TOLERANCE_LABEL: 'Edge Tolerance',
@@ -322,6 +338,14 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_RECUT_SOLID_BTN: 'Fix Solid BG',
     MATTING_RECUT_APPLY_BTN: 'Re-cut Image',
     MATTING_RECUTTING: 'Re-cutting…',
+    MANUAL: 'Manual mode',
+    AUTO_SOLID_GRAPHIC: 'Auto: uniform solid/canvas BG + sharp graphic artwork',
+    AUTO_SOLID_RESCUED_AI_MISSED: 'Auto: solid BG graphic with crisp elements rescued from AI miss',
+    AUTO_PHOTO_NON_UNIFORM_BORDER: 'Auto: natural/asymmetric border — Photo / AI selected',
+    AUTO_PHOTO_STUDIO_SHADOW: 'Auto: studio drop shadow detected — Photo / AI selected',
+    AUTO_PHOTO_PHOTOGRAPHIC: 'Auto: photographic shading/hair detected — Photo / AI selected',
+    MANUAL_SOLID_FALLBACK_PHOTO:
+      'Non-uniform border detected — safely fell back to Photo / AI mode',
     IDLE: 'Idle',
     WASM_LOADING: 'Loading Rust/WASM optical core…',
     WASM_READY: 'Rust/WASM core ready',
@@ -501,8 +525,13 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_LAST_STROKE_MS: 'Nét cọ ROI gần nhất',
     BRUSH_LOADING_SESSION: 'Đang nạp ảnh gốc & mặt nạ vào phiên Rust/WASM…',
     MATTING_MODE_LABEL: 'Chế độ tách nền',
+    MATTING_MODE_AUTO: 'Tự động (Thông minh)',
     MATTING_MODE_PHOTO_AI: 'Ảnh chụp / AI',
     MATTING_MODE_SOLID_GRAPHIC: 'Nền Solid / Đồ họa (POD & Logo)',
+    MATTING_AUTO_HINT:
+      'Tự phân loại từng ảnh: thiết kế POD/logo/nền canvas chuyển sang Zero-Halo Solid, ảnh chụp tự nhiên/studio bóng đổ giữ ở Ảnh chụp AI.',
+    MATTING_AUTO_RESOLVED_SOLID: 'Auto → Nền Solid',
+    MATTING_AUTO_RESOLVED_PHOTO: 'Auto → Ảnh chụp AI',
     MATTING_SOLID_HINT:
       'Giữ trọn vòng mảnh, sao nhỏ & chủ thể trắng/đen có viền kín, đồng thời xóa triệt để nền phẳng/canvas không bị viền halo.',
     MATTING_TOLERANCE_LABEL: 'Độ siết viền',
@@ -514,6 +543,14 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_RECUT_SOLID_BTN: 'Tách nền Solid',
     MATTING_RECUT_APPLY_BTN: 'Tách lại ảnh',
     MATTING_RECUTTING: 'Đang tách lại…',
+    MANUAL: 'Chế độ chọn tay',
+    AUTO_SOLID_GRAPHIC: 'Auto: nền solid/canvas đều + đồ họa nét sắc',
+    AUTO_SOLID_RESCUED_AI_MISSED: 'Auto: nền solid phẳng, tự cứu chi tiết đồ họa AI bỏ sót',
+    AUTO_PHOTO_NON_UNIFORM_BORDER: 'Auto: viền nền tự nhiên/không đối xứng — chọn Ảnh chụp AI',
+    AUTO_PHOTO_STUDIO_SHADOW: 'Auto: phát hiện bóng đổ studio — chọn Ảnh chụp AI',
+    AUTO_PHOTO_PHOTOGRAPHIC: 'Auto: ảnh chụp chuyển sắc/tóc mảnh — chọn Ảnh chụp AI',
+    MANUAL_SOLID_FALLBACK_PHOTO:
+      'Viền nền không đồng nhất — đã tự lùi an toàn về chế độ Ảnh chụp / AI',
     IDLE: 'Chờ xử lý',
     WASM_LOADING: 'Đang nạp lõi quang học Rust/WASM…',
     WASM_READY: 'Lõi Rust/WASM sẵn sàng',

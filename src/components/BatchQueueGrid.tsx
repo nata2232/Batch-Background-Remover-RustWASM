@@ -374,18 +374,50 @@ export function BatchQueueGrid({
                     {item.aiElapsedMs !== null && <span>AI {item.aiElapsedMs}ms</span>}
                     {item.opticalElapsedMs !== null && <span>Opt {item.opticalElapsedMs}ms</span>}
                     <span>{item.savedToOpfs ? 'OPFS' : 'RAM'}</span>
-                    {item.mattingMode === 'solid_graphic' && (
-                      <span className="rounded bg-[var(--accent-primary)]/20 px-1 text-[var(--accent-primary)]">
+                    {item.mattingMode === 'auto' ? (
+                      <span
+                        data-testid={`card-mode-badge-${item.itemId}`}
+                        title={t(item.autoModeReason, locale)}
+                        className="rounded px-1"
+                        style={{
+                          backgroundColor:
+                            item.resolvedMattingMode === 'solid_graphic'
+                              ? 'rgba(59, 130, 246, 0.2)'
+                              : 'rgba(16, 185, 129, 0.16)',
+                          color:
+                            item.resolvedMattingMode === 'solid_graphic'
+                              ? 'var(--accent-primary)'
+                              : 'var(--status-ok)',
+                        }}
+                      >
+                        {item.resolvedMattingMode === 'solid_graphic'
+                          ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
+                          : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
+                      </span>
+                    ) : item.mattingMode === 'solid_graphic' &&
+                      item.resolvedMattingMode === 'solid_graphic' ? (
+                      <span
+                        data-testid={`card-mode-badge-${item.itemId}`}
+                        className="rounded bg-[var(--accent-primary)]/20 px-1 text-[var(--accent-primary)]"
+                      >
                         SOLID
                       </span>
-                    )}
+                    ) : item.autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' ? (
+                      <span
+                        data-testid={`card-mode-badge-${item.itemId}`}
+                        title={t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
+                        className="rounded bg-[var(--status-warn)]/20 px-1 text-[var(--status-warn)]"
+                      >
+                        FALLBACK → AI
+                      </span>
+                    ) : null}
                     {item.basePngBytes > 0 && <span>{formatKiB(item.basePngBytes)}</span>}
                   </div>
                 )}
 
                 {item.status === 'done' &&
                   item.solidBgDetected &&
-                  item.mattingMode === 'photo_ai' && (
+                  item.resolvedMattingMode === 'photo_ai' && (
                     <button
                       type="button"
                       data-testid={`card-recut-solid-${item.itemId}`}

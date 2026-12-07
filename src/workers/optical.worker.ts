@@ -8,11 +8,14 @@ import init, {
   simd128_enabled,
 } from '../../crates/matte-core-wasm/pkg/matte_core_wasm.js';
 import type {
+  AutoModeReasonCode,
   BatchErrorCode,
   BrushToolMode,
   ExportPreset,
+  MattingMode,
   OpticalWorkerRequest,
   OpticalWorkerResponse,
+  ResolvedMattingMode,
   WorkerStatusCode,
 } from '../core/types';
 import { decodeHeicViaLazyWasm } from './imageDecoder';
@@ -224,6 +227,35 @@ function aspectRatioToCode(mode: ExportPreset['aspectRatio']): number {
   return 0;
 }
 
+function mattingModeToCode(mode: MattingMode | undefined): number {
+  if (mode === 'auto') return 2;
+  if (mode === 'solid_graphic') return 1;
+  return 0;
+}
+
+function resolvedModeFromCode(code: number): ResolvedMattingMode {
+  return code === 1 ? 'solid_graphic' : 'photo_ai';
+}
+
+function autoReasonFromCode(code: number): AutoModeReasonCode {
+  switch (code) {
+    case 1:
+      return 'AUTO_SOLID_GRAPHIC';
+    case 2:
+      return 'AUTO_PHOTO_NON_UNIFORM_BORDER';
+    case 3:
+      return 'AUTO_PHOTO_STUDIO_SHADOW';
+    case 4:
+      return 'AUTO_PHOTO_PHOTOGRAPHIC';
+    case 5:
+      return 'AUTO_SOLID_RESCUED_AI_MISSED';
+    case 6:
+      return 'MANUAL_SOLID_FALLBACK_PHOTO';
+    default:
+      return 'MANUAL';
+  }
+}
+
 async function handleProcessMatte(
   req: Extract<OpticalWorkerRequest, { type: 'PROCESS_MATTE' }>,
 ): Promise<void> {
@@ -241,8 +273,8 @@ async function handleProcessMatte(
     const coarseMask = new Float32Array(req.maskBuffer);
 
     postStatus(req.requestId, 'ENCODING_OUTPUT', req.itemId);
-    const modeCode = req.mattingMode === 'solid_graphic' ? 1 : 0;
-    const solidTol = req.solidTolerance ?? 1.0;
+    const modeCode = mattingModeToCode(req.mattingMode);
+    const solidTol = req.solidTolerance ?? 1.35;
     const removeHoles = req.removeInteriorHoles ?? false;
     const wasmOut = process_optical_matte(
       rgba,
@@ -268,6 +300,8 @@ async function handleProcessMatte(
     let thumbH: number;
     let specklesRemoved: number;
     let solidBgDetected: boolean;
+    let resolvedMattingMode: ResolvedMattingMode;
+    let autoModeReason: AutoModeReasonCode;
 
     try {
       basePng = wasmOut.take_base_png();
@@ -281,6 +315,8 @@ async function handleProcessMatte(
       thumbH = wasmOut.thumb_h();
       specklesRemoved = wasmOut.speckles_removed();
       solidBgDetected = wasmOut.solid_bg_detected();
+      resolvedMattingMode = resolvedModeFromCode(wasmOut.resolved_matting_mode());
+      autoModeReason = autoReasonFromCode(wasmOut.auto_reason_code());
     } finally {
       wasmOut.free();
     }
@@ -331,6 +367,8 @@ async function handleProcessMatte(
           maskLz4Bytes: maskLz4.byteLength,
           specklesRemoved,
           solidBgDetected,
+          resolvedMattingMode,
+          autoModeReason,
           savedToOpfs,
           quotaExceeded,
           basePngBuffer,
