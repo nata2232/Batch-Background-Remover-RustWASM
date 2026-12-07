@@ -50,7 +50,19 @@ export type MessageKey =
   | 'INFERENCE_METRICS_PASS2'
   | 'INFERENCE_PASS2_APPLIED'
   | 'INFERENCE_PASS2_SKIPPED'
-  | 'INFERENCE_WARNINGS_TITLE';
+  | 'INFERENCE_WARNINGS_TITLE'
+  | 'OPTICAL_METRICS_TIME'
+  | 'OPTICAL_METRICS_BBOX'
+  | 'OPTICAL_METRICS_STORAGE'
+  | 'OPTICAL_STORED_OPFS'
+  | 'OPTICAL_STORED_MEMORY'
+  | 'BACKDROP_CHECKER'
+  | 'BACKDROP_BLACK'
+  | 'BACKDROP_WHITE'
+  | 'BACKDROP_NEON'
+  | 'EXPORT_DOWNLOAD_PNG'
+  | 'EXPORT_DOWNLOAD_JPG_WHITE'
+  | 'EXPORT_LAST_STATUS';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -71,7 +83,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Ready',
     STATE_FAILED: 'Failed',
     M0_STATUS_NOTE:
-      'Milestone 1 active: Hardware Probe, Resumable OPFS Model Manager, Worker-Only Decoder & 2-Pass AI Inference.',
+      'Milestone 2 active: WebGPU 2-Pass AI + Rust/WASM SIMD Optical Matting, Decontamination & Pure-Rust PNG/JPG.',
     tier1_gpu_fast: 'Tier 1 · GPU Fast',
     tier2_gpu_standard: 'Tier 2 · GPU Standard',
     tier3_cpu_fallback: 'Tier 3 · CPU Fallback',
@@ -97,17 +109,29 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MODEL_RETRYING: 'Connection interrupted — resuming via HTTP Range…',
     MODEL_VERIFYING: 'Verifying SHA-256 digest…',
     MODEL_NOT_LOADED: 'Model not loaded yet',
-    INFERENCE_SECTION_TITLE: '2-Pass AI Segmentation Workbench (M1)',
+    INFERENCE_SECTION_TITLE: 'AI + Rust/WASM Optical Matting Workbench (M2)',
     INFERENCE_PICK_IMAGE: 'Choose test image (JPG / PNG / WebP / AVIF / HEIC)',
-    INFERENCE_DROP_HINT: 'Images stay 100% on your device. Decoded strictly inside Web Worker.',
+    INFERENCE_DROP_HINT: 'Images stay 100% on your device. Decoded strictly inside Web Workers.',
     INFERENCE_PASS2_LABEL: 'Enable Safe Pass 2 (Crop-to-Subject, IoU >= 0.55)',
     INFERENCE_ALPHA_LABEL: 'Preserve existing alpha channel',
-    INFERENCE_METRICS_TIME: 'Inference Time',
+    INFERENCE_METRICS_TIME: 'AI Inference',
     INFERENCE_METRICS_PROVIDER: 'Active Engine',
     INFERENCE_METRICS_PASS2: 'Pass 2 Refine',
     INFERENCE_PASS2_APPLIED: 'Applied',
     INFERENCE_PASS2_SKIPPED: 'Skipped (Pass 1 optimal)',
     INFERENCE_WARNINGS_TITLE: 'Quality / Decode Notices',
+    OPTICAL_METRICS_TIME: 'Rust Optical + PNG',
+    OPTICAL_METRICS_BBOX: 'Clean Alpha BBox',
+    OPTICAL_METRICS_STORAGE: 'Base Output Storage',
+    OPTICAL_STORED_OPFS: 'OPFS Disk',
+    OPTICAL_STORED_MEMORY: 'In-Memory (Incognito)',
+    BACKDROP_CHECKER: 'Checker',
+    BACKDROP_BLACK: 'Black',
+    BACKDROP_WHITE: 'White',
+    BACKDROP_NEON: 'Neon Halo Check',
+    EXPORT_DOWNLOAD_PNG: 'Download Straight-Alpha PNG',
+    EXPORT_DOWNLOAD_JPG_WHITE: 'Download Pure-Rust JPG (White BG)',
+    EXPORT_LAST_STATUS: 'Last export',
     IDLE: 'Idle',
     WASM_LOADING: 'Loading Rust/WASM optical core…',
     WASM_READY: 'Rust/WASM core ready',
@@ -152,7 +176,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     STATE_READY: 'Sẵn sàng',
     STATE_FAILED: 'Lỗi',
     M0_STATUS_NOTE:
-      'Milestone 1 đang hoạt động: Thăm dò phần cứng, Tải model chịu lỗi vào OPFS, Giải mã Worker & Suy luận AI 2-Pass.',
+      'Milestone 2 đang hoạt động: AI WebGPU 2-Pass + Lõi Quang học Rust/WASM SIMD, Khử ám màu nền & Nén PNG/JPG thuần Rust.',
     tier1_gpu_fast: 'Tier 1 · GPU Nhanh',
     tier2_gpu_standard: 'Tier 2 · GPU Tiêu chuẩn',
     tier3_cpu_fallback: 'Tier 3 · CPU Dự phòng',
@@ -178,18 +202,30 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MODEL_RETRYING: 'Đứt kết nối — đang nối tiếp bằng HTTP Range…',
     MODEL_VERIFYING: 'Đang kiểm tra mã băm SHA-256…',
     MODEL_NOT_LOADED: 'Chưa nạp model',
-    INFERENCE_SECTION_TITLE: 'Kiểm thử Suy luận AI 2-Pass (M1)',
+    INFERENCE_SECTION_TITLE: 'Kiểm thử AI + Hậu kỳ Quang học Rust/WASM (M2)',
     INFERENCE_PICK_IMAGE: 'Chọn ảnh kiểm thử (JPG / PNG / WebP / AVIF / HEIC)',
     INFERENCE_DROP_HINT:
-      'Ảnh tuyệt đối không rời khỏi thiết bị. Giải mã hoàn toàn trong Web Worker.',
+      'Ảnh tuyệt đối không rời khỏi thiết bị. Giải mã hoàn toàn trong Web Workers.',
     INFERENCE_PASS2_LABEL: 'Bật Pass 2 an toàn (Crop-to-Subject, kiểm tra IoU >= 0.55)',
     INFERENCE_ALPHA_LABEL: 'Giữ lại kênh alpha gốc (nếu có)',
-    INFERENCE_METRICS_TIME: 'Thời gian suy luận',
+    INFERENCE_METRICS_TIME: 'Suy luận AI',
     INFERENCE_METRICS_PROVIDER: 'Engine thực thi',
     INFERENCE_METRICS_PASS2: 'Tinh chỉnh Pass 2',
     INFERENCE_PASS2_APPLIED: 'Đã áp dụng',
     INFERENCE_PASS2_SKIPPED: 'Bỏ qua (Pass 1 tối ưu)',
     INFERENCE_WARNINGS_TITLE: 'Cảnh báo chất lượng / giải mã',
+    OPTICAL_METRICS_TIME: 'Quang học Rust + PNG',
+    OPTICAL_METRICS_BBOX: 'Khung bao sạch (BBox)',
+    OPTICAL_METRICS_STORAGE: 'Lưu trữ kết quả gốc',
+    OPTICAL_STORED_OPFS: 'Ổ đĩa OPFS',
+    OPTICAL_STORED_MEMORY: 'Bộ nhớ RAM (Ẩn danh)',
+    BACKDROP_CHECKER: 'Caro',
+    BACKDROP_BLACK: 'Đen',
+    BACKDROP_WHITE: 'Trắng',
+    BACKDROP_NEON: 'Neon soi halo',
+    EXPORT_DOWNLOAD_PNG: 'Tải PNG Straight-Alpha',
+    EXPORT_DOWNLOAD_JPG_WHITE: 'Tải JPG thuần Rust (Nền trắng)',
+    EXPORT_LAST_STATUS: 'Lần xuất gần nhất',
     IDLE: 'Chờ xử lý',
     WASM_LOADING: 'Đang nạp lõi quang học Rust/WASM…',
     WASM_READY: 'Lõi Rust/WASM sẵn sàng',

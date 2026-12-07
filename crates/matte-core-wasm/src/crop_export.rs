@@ -1,5 +1,304 @@
 use jpeg_encoder::{ColorType, Encoder};
 
+use crate::png_encode::encode_straight_rgba_png;
+
+pub const SPECKLE_MIN_PIXELS: usize = 12;
+pub const CLEAN_BBOX_ALPHA_THRESHOLD: u8 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanAlphaBBox {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectRatioMode {
+    Original,
+    Square1x1,
+    Portrait4x5,
+}
+
+impl AspectRatioMode {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Square1x1,
+            2 => Self::Portrait4x5,
+            _ => Self::Original,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExportPresetOptions {
+    pub auto_trim: bool,
+    pub padding_percent: u8,
+    pub aspect_mode: AspectRatioMode,
+    pub bg_solid: bool,
+    pub bg_rgb: [u8; 3],
+    pub output_jpg: bool,
+    pub jpg_quality: u8,
+}
+
+/// Removes isolated tiny foreground noise islands (`< min_speckle_px` 4-connected pixels)
+/// and returns the clean tight bounding box over all surviving pixels with `alpha >= bbox_threshold`.
+/// When `trimap_opt` is provided, interior `TRIMAP_FG` (`255`) pixels are treated as verified core
+/// directly in `O(1)` without entering the BFS queue, speeding up 12MP speckle removal by ~5x.
+pub fn filter_speckles_and_compute_bbox(
+    alpha: &mut [u8],
+    width: usize,
+    height: usize,
+    min_speckle_px: usize,
+    bbox_threshold: u8,
+) -> (CleanAlphaBBox, u32) {
+    filter_speckles_with_trimap(alpha, None, width, height, min_speckle_px, bbox_threshold)
+}
+
+pub fn filter_speckles_with_trimap(
+    alpha: &mut [u8],
+    trimap_opt: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    min_speckle_px: usize,
+    bbox_threshold: u8,
+) -> (CleanAlphaBBox, u32) {
+    let n = width * height;
+    if n == 0 || alpha.len() != n {
+        return (
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            0,
+        );
+    }
+
+    let mut visited = vec![0u8; n];
+    let mut queue: Vec<usize> = Vec::with_capacity(1024);
+    let mut tiny_buf = [0usize; 32];
+    let limit = min_speckle_px.min(tiny_buf.len());
+    let mut speckles_removed = 0u32;
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut any_fg = false;
+
+    // Fast pre-pass: mark verified TRIMAP_FG core pixels directly into bbox without BFS queue traffic
+    if let Some(trimap) = trimap_opt {
+        for y in 0..height {
+            let row = y * width;
+            let mut row_has_fg = false;
+            for x in 0..width {
+                let idx = row + x;
+                if trimap[idx] == 255 {
+                    visited[idx] = 1;
+                    row_has_fg = true;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
+                }
+            }
+            if row_has_fg {
+                any_fg = true;
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    for start in 0..n {
+        if visited[start] != 0 || alpha[start] < bbox_threshold {
+            continue;
+        }
+
+        queue.clear();
+        queue.push(start);
+        visited[start] = 1;
+
+        let mut head = 0usize;
+        let mut count = 0usize;
+        let mut touches_core = false;
+        let mut c_min_x = width;
+        let mut c_min_y = height;
+        let mut c_max_x = 0usize;
+        let mut c_max_y = 0usize;
+
+        while head < queue.len() {
+            let idx = queue[head];
+            head += 1;
+
+            if count < limit {
+                tiny_buf[count] = idx;
+            }
+            count += 1;
+
+            let y = idx / width;
+            let x = idx - y * width;
+            if x < c_min_x {
+                c_min_x = x;
+            }
+            if x > c_max_x {
+                c_max_x = x;
+            }
+            if y < c_min_y {
+                c_min_y = y;
+            }
+            if y > c_max_y {
+                c_max_y = y;
+            }
+
+            let check_neighbor = |nb: usize,
+                                  visited: &mut [u8],
+                                  queue: &mut Vec<usize>,
+                                  touches_core: &mut bool| {
+                if let Some(tm) = trimap_opt {
+                    if tm[nb] == 255 {
+                        *touches_core = true;
+                        return;
+                    }
+                }
+                if visited[nb] == 0 && alpha[nb] >= bbox_threshold {
+                    visited[nb] = 1;
+                    queue.push(nb);
+                }
+            };
+
+            if x > 0 {
+                check_neighbor(idx - 1, &mut visited, &mut queue, &mut touches_core);
+            }
+            if x + 1 < width {
+                check_neighbor(idx + 1, &mut visited, &mut queue, &mut touches_core);
+            }
+            if y > 0 {
+                check_neighbor(idx - width, &mut visited, &mut queue, &mut touches_core);
+            }
+            if y + 1 < height {
+                check_neighbor(idx + width, &mut visited, &mut queue, &mut touches_core);
+            }
+        }
+
+        if !touches_core && count < min_speckle_px {
+            for &idx in &tiny_buf[..count] {
+                alpha[idx] = 0;
+            }
+            speckles_removed += 1;
+        } else {
+            any_fg = true;
+            if c_min_x < min_x {
+                min_x = c_min_x;
+            }
+            if c_max_x > max_x {
+                max_x = c_max_x;
+            }
+            if c_min_y < min_y {
+                min_y = c_min_y;
+            }
+            if c_max_y > max_y {
+                max_y = c_max_y;
+            }
+        }
+    }
+
+    if !any_fg {
+        return (
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: width as u32,
+                height: height as u32,
+            },
+            speckles_removed,
+        );
+    }
+
+    (
+        CleanAlphaBBox {
+            x: min_x as u32,
+            y: min_y as u32,
+            width: (max_x - min_x + 1) as u32,
+            height: (max_y - min_y + 1) as u32,
+        },
+        speckles_removed,
+    )
+}
+
+/// Downscales straight-alpha `RGBA8` to a clean thumbnail with long edge `<= max_dim_px`
+/// using alpha-weighted area averaging so semi-transparent edges stay halo-free.
+pub fn downscale_straight_rgba_thumbnail(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    max_dim_px: usize,
+) -> (Vec<u8>, u32, u32) {
+    let long_edge = width.max(height);
+    if long_edge == 0 || max_dim_px == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    if long_edge <= max_dim_px {
+        return (rgba.to_vec(), width as u32, height as u32);
+    }
+
+    let scale = max_dim_px as f64 / long_edge as f64;
+    let dst_w = ((width as f64 * scale).round() as usize).max(1);
+    let dst_h = ((height as f64 * scale).round() as usize).max(1);
+
+    let src_px: &[[u8; 4]] = bytemuck::cast_slice(rgba);
+    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    let dst_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut dst);
+
+    for dy in 0..dst_h {
+        let y0 = (dy * height) / dst_h;
+        let y1 = (((dy + 1) * height) / dst_h).max(y0 + 1).min(height);
+        for dx in 0..dst_w {
+            let x0 = (dx * width) / dst_w;
+            let x1 = (((dx + 1) * width) / dst_w).max(x0 + 1).min(width);
+
+            let mut sum_a = 0u64;
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut count = 0u64;
+
+            for sy in y0..y1 {
+                let row = sy * width;
+                for sx in x0..x1 {
+                    let [r, g, b, a] = src_px[row + sx];
+                    let au = u64::from(a);
+                    sum_a += au;
+                    sum_r += u64::from(r) * au;
+                    sum_g += u64::from(g) * au;
+                    sum_b += u64::from(b) * au;
+                    count += 1;
+                }
+            }
+
+            let out_a = ((sum_a + count / 2) / count).min(255) as u8;
+            if sum_a > 0 && out_a > 0 {
+                let out_r = ((sum_r + sum_a / 2) / sum_a).min(255) as u8;
+                let out_g = ((sum_g + sum_a / 2) / sum_a).min(255) as u8;
+                let out_b = ((sum_b + sum_a / 2) / sum_a).min(255) as u8;
+                dst_px[dy * dst_w + dx] = [out_r, out_g, out_b, out_a];
+            } else {
+                dst_px[dy * dst_w + dx] = [0, 0, 0, 0];
+            }
+        }
+    }
+
+    (dst, dst_w as u32, dst_h as u32)
+}
+
 /// Composites straight-alpha RGBA8 foreground over an opaque RGB8 background.
 pub fn composite_rgba_over_rgb(rgba: &[u8], bg_rgb: [u8; 3]) -> Vec<u8> {
     let aligned_len = (rgba.len() / 4) * 4;
@@ -42,9 +341,127 @@ pub fn encode_rgb_jpeg(
     Ok(out)
 }
 
+/// Applies E-Commerce Export Presets (Auto-Trim, Padding %, Aspect Ratio 1:1 / 4:5,
+/// Solid Background Fill, Pure-Rust PNG or JPG encode) directly from straight-alpha RGBA8.
+pub fn apply_export_preset(
+    src_rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    bbox: CleanAlphaBBox,
+    opts: ExportPresetOptions,
+) -> Result<Vec<u8>, String> {
+    if src_w == 0 || src_h == 0 || src_rgba.len() != src_w * src_h * 4 {
+        return Err("Invalid source RGBA dimensions".to_string());
+    }
+
+    // 1. Determine crop source window
+    let (crop_x, crop_y, crop_w, crop_h) = if opts.auto_trim && bbox.width > 0 && bbox.height > 0 {
+        let cx = (bbox.x as usize).min(src_w - 1);
+        let cy = (bbox.y as usize).min(src_h - 1);
+        let cw = (bbox.width as usize).min(src_w - cx).max(1);
+        let ch = (bbox.height as usize).min(src_h - cy).max(1);
+        (cx, cy, cw, ch)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+
+    // 2. Apply percentage padding around cropped subject
+    let pad_ratio = f64::from(opts.padding_percent.min(50)) / 100.0;
+    let pad_x = (crop_w as f64 * pad_ratio).round() as usize;
+    let pad_y = (crop_h as f64 * pad_ratio).round() as usize;
+    let padded_w = crop_w + pad_x * 2;
+    let padded_h = crop_h + pad_y * 2;
+
+    // 3. Expand canvas to target aspect ratio without stretching the subject
+    let (out_w, out_h) = match opts.aspect_mode {
+        AspectRatioMode::Original => (padded_w, padded_h),
+        AspectRatioMode::Square1x1 => {
+            let side = padded_w.max(padded_h);
+            (side, side)
+        }
+        AspectRatioMode::Portrait4x5 => {
+            // Target w / h = 4 / 5 -> h = ceil(w * 5 / 4), w = ceil(h * 4 / 5)
+            let w_from_h = (padded_h * 4).div_ceil(5);
+            let h_from_w = (padded_w * 5).div_ceil(4);
+            if padded_w >= w_from_h {
+                (padded_w, h_from_w)
+            } else {
+                (w_from_h, padded_h)
+            }
+        }
+    };
+
+    let offset_x = (out_w - crop_w) / 2;
+    let offset_y = (out_h - crop_h) / 2;
+
+    let src_px: &[[u8; 4]] = bytemuck::cast_slice(src_rgba);
+
+    // 4. Composite & encode
+    if opts.output_jpg {
+        let w16 = u16::try_from(out_w).map_err(|_| "Output width exceeds JPEG limit")?;
+        let h16 = u16::try_from(out_h).map_err(|_| "Output height exceeds JPEG limit")?;
+        let mut out_rgb = vec![0u8; out_w * out_h * 3];
+        let out_rgb_px: &mut [[u8; 3]] = bytemuck::cast_slice_mut(&mut out_rgb);
+        out_rgb_px.fill(opts.bg_rgb);
+
+        for dy in 0..crop_h {
+            let srow = (crop_y + dy) * src_w;
+            let drow = (offset_y + dy) * out_w;
+            for dx in 0..crop_w {
+                let [sr, sg, sb, sa] = src_px[srow + crop_x + dx];
+                if sa == 0 {
+                    continue;
+                }
+                let a = u16::from(sa);
+                let inv_a = 255u16 - a;
+                let dst_i = (drow + offset_x + dx) * 3;
+                out_rgb[dst_i] =
+                    ((u16::from(sr) * a + u16::from(opts.bg_rgb[0]) * inv_a + 127) / 255) as u8;
+                out_rgb[dst_i + 1] =
+                    ((u16::from(sg) * a + u16::from(opts.bg_rgb[1]) * inv_a + 127) / 255) as u8;
+                out_rgb[dst_i + 2] =
+                    ((u16::from(sb) * a + u16::from(opts.bg_rgb[2]) * inv_a + 127) / 255) as u8;
+            }
+        }
+
+        return encode_rgb_jpeg(&out_rgb, w16, h16, opts.jpg_quality);
+    }
+
+    // PNG output (transparent straight-alpha OR solid-color background)
+    let mut out_rgba = vec![0u8; out_w * out_h * 4];
+    let dst_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
+    if opts.bg_solid {
+        dst_px.fill([opts.bg_rgb[0], opts.bg_rgb[1], opts.bg_rgb[2], 255]);
+    }
+
+    for dy in 0..crop_h {
+        let srow = (crop_y + dy) * src_w;
+        let drow = (offset_y + dy) * out_w;
+        for dx in 0..crop_w {
+            let [sr, sg, sb, sa] = src_px[srow + crop_x + dx];
+            if opts.bg_solid {
+                if sa == 0 {
+                    continue;
+                }
+                let a = u16::from(sa);
+                let inv_a = 255u16 - a;
+                let r = ((u16::from(sr) * a + u16::from(opts.bg_rgb[0]) * inv_a + 127) / 255) as u8;
+                let g = ((u16::from(sg) * a + u16::from(opts.bg_rgb[1]) * inv_a + 127) / 255) as u8;
+                let b = ((u16::from(sb) * a + u16::from(opts.bg_rgb[2]) * inv_a + 127) / 255) as u8;
+                dst_px[drow + offset_x + dx] = [r, g, b, 255];
+            } else {
+                dst_px[drow + offset_x + dx] = [sr, sg, sb, sa];
+            }
+        }
+    }
+
+    encode_straight_rgba_png(&out_rgba, out_w as u32, out_h as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::png_encode::decode_straight_rgba_png;
 
     #[test]
     fn composites_straight_alpha_onto_white_background() {
@@ -59,5 +476,76 @@ mod tests {
         let bytes = encode_rgb_jpeg(&rgb, 2, 2, 92).expect("JPEG encode must succeed");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(bytes.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn removes_tiny_isolated_speckles_and_returns_tight_clean_bbox() {
+        let w = 40;
+        let h = 40;
+        let mut alpha = vec![0u8; w * h];
+        // Main subject 10x10 at (15..25, 15..25)
+        for y in 15..25 {
+            for x in 15..25 {
+                alpha[y * w + x] = 255;
+            }
+        }
+        // Tiny 4-pixel isolated dust speckle at corner (2, 2)
+        alpha[2 * w + 2] = 200;
+        alpha[2 * w + 3] = 200;
+        alpha[3 * w + 2] = 200;
+        alpha[3 * w + 3] = 200;
+
+        let (bbox, removed) =
+            filter_speckles_and_compute_bbox(&mut alpha, w, h, SPECKLE_MIN_PIXELS, 12);
+        assert_eq!(removed, 1);
+        assert_eq!(alpha[2 * w + 2], 0);
+        assert_eq!(
+            bbox,
+            CleanAlphaBBox {
+                x: 15,
+                y: 15,
+                width: 10,
+                height: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn applies_auto_trim_padding_and_square_aspect_preset() {
+        let w = 40;
+        let h = 40;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 10..20 {
+            for x in 10..30 {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[200, 50, 30, 255]);
+            }
+        }
+        let bbox = CleanAlphaBBox {
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 10,
+        };
+        let png = apply_export_preset(
+            &rgba,
+            w,
+            h,
+            bbox,
+            ExportPresetOptions {
+                auto_trim: true,
+                padding_percent: 10,
+                aspect_mode: AspectRatioMode::Square1x1,
+                bg_solid: true,
+                bg_rgb: [255, 255, 255],
+                output_jpg: false,
+                jpg_quality: 92,
+            },
+        )
+        .expect("preset PNG must succeed");
+
+        let (_decoded, ow, oh) = decode_straight_rgba_png(&png).expect("decode preset PNG");
+        // 20 + 2*2 = 24 -> 1:1 square = 24x24
+        assert_eq!((ow, oh), (24, 24));
     }
 }

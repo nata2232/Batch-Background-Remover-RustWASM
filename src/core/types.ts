@@ -6,6 +6,28 @@ export type ModelId = 'birefnet-lite' | 'cpu-fallback';
 
 export type ExecutionProvider = 'webgpu' | 'wasm';
 
+export type InspectBackdrop = 'checker' | 'black' | 'white' | 'neon';
+
+export type AspectRatioPreset = 'original' | '1:1' | '4:5';
+
+export type ExportFormat = 'png' | 'jpg';
+
+export interface CleanAlphaBBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ExportPreset {
+  autoTrim: boolean;
+  paddingPercent: number;
+  aspectRatio: AspectRatioPreset;
+  backgroundColor: string | null; // null = transparent (PNG only), hex "#FFFFFF" = solid
+  format: ExportFormat;
+  jpgQuality: number;
+}
+
 export type WorkerStatusCode =
   | 'IDLE'
   | 'WASM_LOADING'
@@ -72,20 +94,89 @@ export interface OpticalHealthReport {
   jpgEncoderOk: boolean;
 }
 
-export type OpticalWorkerRequest = {
-  type: 'HEALTH_CHECK';
-  requestId: string;
-};
+export interface OpticalMatteResult {
+  itemId: string;
+  jobId: string;
+  width: number;
+  height: number;
+  bbox: CleanAlphaBBox;
+  thumbWidth: number;
+  thumbHeight: number;
+  thumbPngBuffer: ArrayBuffer;
+  basePngBytes: number;
+  maskLz4Bytes: number;
+  specklesRemoved: number;
+  savedToOpfs: boolean;
+  /** Present only when savedToOpfs === false (Incognito / Low-Quota bounded memory mode). */
+  basePngBuffer?: ArrayBuffer;
+  maskLz4Buffer?: ArrayBuffer;
+  elapsedMs: number;
+}
+
+export interface OpticalExportResult {
+  itemId: string;
+  format: ExportFormat;
+  outputBuffer: ArrayBuffer;
+  elapsedMs: number;
+}
+
+export type OpticalWorkerRequest =
+  | {
+      type: 'HEALTH_CHECK';
+      requestId: string;
+    }
+  | {
+      type: 'PROCESS_MATTE';
+      requestId: string;
+      jobId: string;
+      itemId: string;
+      file: File;
+      targetWidth: number;
+      targetHeight: number;
+      maskBuffer: ArrayBuffer;
+      maskWidth: number;
+      maskHeight: number;
+      thumbMaxPx: number;
+      saveToOpfs: boolean;
+      heicRgbaBuffer?: ArrayBuffer;
+    }
+  | {
+      type: 'EXPORT_ITEM';
+      requestId: string;
+      jobId: string;
+      itemId: string;
+      bbox: CleanAlphaBBox;
+      preset: ExportPreset;
+      /** Used in Incognito when OPFS storage is unavailable. */
+      basePngBuffer?: ArrayBuffer;
+    };
 
 export type OpticalWorkerResponse =
+  | {
+      type: 'STATUS';
+      requestId: string;
+      itemId?: string;
+      code: WorkerStatusCode;
+    }
   | {
       type: 'HEALTH_RESULT';
       requestId: string;
       report: OpticalHealthReport;
     }
   | {
+      type: 'MATTE_RESULT';
+      requestId: string;
+      result: OpticalMatteResult;
+    }
+  | {
+      type: 'EXPORT_RESULT';
+      requestId: string;
+      result: OpticalExportResult;
+    }
+  | {
       type: 'WORKER_ERROR';
       requestId: string;
+      itemId?: string;
       code: BatchErrorCode;
     };
 

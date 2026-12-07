@@ -5,11 +5,14 @@ import { detectInitialLocale, persistLocale, t } from './core/i18n';
 import { InferenceBridge, InferenceWorkerError } from './core/inferenceBridge';
 import { getRuntimeAssetConfig } from './core/modelConfig';
 import { clearCachedModels, loadModelWithResume, ModelManagerError } from './core/modelManager';
-import { checkOpticalWorkerHealth } from './core/opticalBridge';
+import { OpticalBridge, OpticalWorkerError } from './core/opticalBridge';
 import type {
   BatchErrorCode,
+  CleanAlphaBBox,
   ExecutionProvider,
+  ExportPreset,
   HardwareCapabilities,
+  InspectBackdrop,
   Locale,
   ModelDownloadProgress,
   ModelId,
@@ -17,63 +20,47 @@ import type {
   WorkerStatusCode,
 } from './core/types';
 
-interface M1SegmentSummary {
+interface M2CutoutSummary {
+  jobId: string;
+  itemId: string;
   filename: string;
   originalWidth: number;
   originalHeight: number;
   width: number;
   height: number;
-  elapsedMs: number;
+  aiElapsedMs: number;
+  opticalElapsedMs: number;
   activeProvider: ExecutionProvider;
   pass2Applied: boolean;
   pass2IoU: number | null;
   hadExistingAlpha: boolean;
   warnings: BatchErrorCode[];
+  bbox: CleanAlphaBBox;
+  basePngBytes: number;
+  maskLz4Bytes: number;
+  specklesRemoved: number;
+  savedToOpfs: boolean;
+  thumbUrl: string;
 }
 
-const PREVIEW_MAX_PX = 256;
+interface ExportFeedback {
+  filename: string;
+  format: 'png' | 'jpg';
+  bytes: number;
+  elapsedMs: number;
+}
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function renderMaskPreview(
-  canvas: HTMLCanvasElement,
-  mask: Float32Array,
-  maskW: number,
-  maskH: number,
-  aspectW: number,
-  aspectH: number,
-): void {
-  const scale = Math.min(
-    PREVIEW_MAX_PX / Math.max(1, aspectW),
-    PREVIEW_MAX_PX / Math.max(1, aspectH),
-  );
-  const outW = Math.max(1, Math.round(aspectW * scale));
-  const outH = Math.max(1, Math.round(aspectH * scale));
-  canvas.width = outW;
-  canvas.height = outH;
+function formatKiB(bytes: number): string {
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const img = ctx.createImageData(outW, outH);
-  const dst = img.data;
-  for (let y = 0; y < outH; y++) {
-    const sy = Math.min(maskH - 1, Math.floor((y / outH) * maskH));
-    const srcRow = sy * maskW;
-    const dstRow = y * outW;
-    for (let x = 0; x < outW; x++) {
-      const sx = Math.min(maskW - 1, Math.floor((x / outW) * maskW));
-      const v = Math.max(0, Math.min(255, Math.round((mask[srcRow + sx] ?? 0) * 255)));
-      const idx = (dstRow + x) * 4;
-      dst[idx] = v;
-      dst[idx + 1] = v;
-      dst[idx + 2] = v;
-      dst[idx + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
+function replaceExtension(filename: string, ext: 'png' | 'jpg'): string {
+  const base = filename.replace(/\.[^/.]+$/, '') || 'cutout';
+  return `${base}.${ext}`;
 }
 
 export function App() {
@@ -94,27 +81,36 @@ export function App() {
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatusCode>('IDLE');
-  const [isSegmenting, setIsSegmenting] = useState<boolean>(false);
-  const [segmentErrorCode, setSegmentErrorCode] = useState<BatchErrorCode | null>(null);
-  const [segmentSummary, setSegmentSummary] = useState<M1SegmentSummary | null>(null);
+  const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [processErrorCode, setProcessErrorCode] = useState<BatchErrorCode | null>(null);
+  const [cutoutSummary, setCutoutSummary] = useState<M2CutoutSummary | null>(null);
+  const [inspectBackdrop, setInspectBackdrop] = useState<InspectBackdrop>('checker');
+  const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
   const [deviceLost, setDeviceLost] = useState<boolean>(false);
 
-  const bridgeRef = useRef<InferenceBridge | null>(null);
+  const inferenceBridgeRef = useRef<InferenceBridge | null>(null);
+  const opticalBridgeRef = useRef<OpticalBridge | null>(null);
   const sourceFilesRef = useRef<Map<string, File>>(new Map());
-  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const incognitoBasePngRef = useRef<Map<string, ArrayBuffer>>(new Map());
+  const currentThumbUrlRef = useRef<string | null>(null);
+  const sessionJobIdRef = useRef<string>(`m2_${Date.now()}`);
 
   const assetConfig = getRuntimeAssetConfig();
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
 
   useEffect(() => {
     let active = true;
-    const bridge = new InferenceBridge();
-    bridge.setOnDeviceLost(() => {
+    const inferenceBridge = new InferenceBridge();
+    const opticalBridge = new OpticalBridge();
+    inferenceBridge.setOnDeviceLost(() => {
       if (active) setDeviceLost(true);
     });
-    bridgeRef.current = bridge;
+    inferenceBridgeRef.current = inferenceBridge;
+    opticalBridgeRef.current = opticalBridge;
 
-    checkOpticalWorkerHealth()
+    opticalBridge
+      .healthCheck()
       .then((report) => {
         if (active) setHealth(report);
       })
@@ -129,13 +125,19 @@ export function App() {
         setSelectedModel(caps.defaultModel);
       })
       .catch(() => {
-        // Ignore probe failures; badge stays in checking state
+        // Keep badge in checking state if probe throws unexpectedly
       });
 
     return () => {
       active = false;
-      bridge.terminate();
-      bridgeRef.current = null;
+      if (currentThumbUrlRef.current) {
+        URL.revokeObjectURL(currentThumbUrlRef.current);
+        currentThumbUrlRef.current = null;
+      }
+      inferenceBridge.terminate();
+      opticalBridge.terminate();
+      inferenceBridgeRef.current = null;
+      opticalBridgeRef.current = null;
     };
   }, []);
 
@@ -157,7 +159,7 @@ export function App() {
     if (loadedModelId === targetModel && activeProvider) {
       return true;
     }
-    const bridge = bridgeRef.current;
+    const bridge = inferenceBridgeRef.current;
     if (!bridge || !capabilities) return false;
 
     const asset = targetModel === 'birefnet-lite' ? assetConfig.birefnet : assetConfig.cpuFallback;
@@ -211,19 +213,21 @@ export function App() {
   const handleTestFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !capabilities || !bridgeRef.current) return;
+    if (!file || !capabilities || !inferenceBridgeRef.current || !opticalBridgeRef.current) return;
 
-    const itemId = `m1_${Date.now()}`;
+    const jobId = sessionJobIdRef.current;
+    const itemId = `item_${Date.now()}`;
     sourceFilesRef.current.set(itemId, file);
-    setSegmentErrorCode(null);
-    setSegmentSummary(null);
-    setIsSegmenting(true);
+    setProcessErrorCode(null);
+    setExportFeedback(null);
+    setIsProcessing(true);
 
     try {
       const ready = await ensureModelLoaded(selectedModel);
       if (!ready) return;
 
-      const result = await bridgeRef.current.segmentImage({
+      // Stage 1: AI Segmentation in inference.worker.ts
+      const seg = await inferenceBridgeRef.current.segmentImage({
         itemId,
         file,
         maxLongEdgePx: capabilities.maxLongEdgePx,
@@ -232,40 +236,122 @@ export function App() {
         onStatus: (code) => setWorkerStatus(code),
       });
 
-      setActiveProvider(result.activeProvider);
-      setSegmentSummary({
-        filename: file.name,
-        originalWidth: result.originalWidth,
-        originalHeight: result.originalHeight,
-        width: result.width,
-        height: result.height,
-        elapsedMs: Math.round(result.elapsedMs),
-        activeProvider: result.activeProvider,
-        pass2Applied: result.pass2Applied,
-        pass2IoU: result.pass2IoU,
-        hadExistingAlpha: result.hadExistingAlpha,
-        warnings: result.warnings,
+      setActiveProvider(seg.activeProvider);
+
+      // Stage 2: Full-Resolution Rust/WASM SIMD Optical Matting + Straight-Alpha PNG in optical.worker.ts
+      const matte = await opticalBridgeRef.current.processMatte({
+        jobId,
+        itemId,
+        file,
+        targetWidth: seg.width,
+        targetHeight: seg.height,
+        maskBuffer: seg.maskBuffer,
+        maskWidth: seg.maskWidth,
+        maskHeight: seg.maskHeight,
+        thumbMaxPx: 300,
+        saveToOpfs: !capabilities.isLowQuotaIncognito,
+        heicRgbaBuffer: seg.heicRgbaBuffer,
+        onStatus: (code) => setWorkerStatus(code),
       });
 
-      if (maskCanvasRef.current) {
-        renderMaskPreview(
-          maskCanvasRef.current,
-          new Float32Array(result.maskBuffer),
-          result.maskWidth,
-          result.maskHeight,
-          result.width,
-          result.height,
-        );
+      if (!matte.savedToOpfs && matte.basePngBuffer) {
+        incognitoBasePngRef.current.set(itemId, matte.basePngBuffer);
       }
+
+      // Create <= 300px straight-alpha PNG thumbnail URL & revoke prior URL cleanly
+      const thumbBlob = new Blob([matte.thumbPngBuffer], { type: 'image/png' });
+      const thumbUrl = URL.createObjectURL(thumbBlob);
+      if (currentThumbUrlRef.current) {
+        URL.revokeObjectURL(currentThumbUrlRef.current);
+      }
+      currentThumbUrlRef.current = thumbUrl;
+
+      setCutoutSummary({
+        jobId,
+        itemId,
+        filename: file.name,
+        originalWidth: seg.originalWidth,
+        originalHeight: seg.originalHeight,
+        width: seg.width,
+        height: seg.height,
+        aiElapsedMs: Math.round(seg.elapsedMs),
+        opticalElapsedMs: Math.round(matte.elapsedMs),
+        activeProvider: seg.activeProvider,
+        pass2Applied: seg.pass2Applied,
+        pass2IoU: seg.pass2IoU,
+        hadExistingAlpha: seg.hadExistingAlpha,
+        warnings: seg.warnings,
+        bbox: matte.bbox,
+        basePngBytes: matte.basePngBytes,
+        maskLz4Bytes: matte.maskLz4Bytes,
+        specklesRemoved: matte.specklesRemoved,
+        savedToOpfs: matte.savedToOpfs,
+        thumbUrl,
+      });
     } catch (err) {
       const code: BatchErrorCode =
-        err instanceof InferenceWorkerError ? err.code : 'INFERENCE_FAILED';
-      setSegmentErrorCode(code);
+        err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
+          ? err.code
+          : 'INFERENCE_FAILED';
+      setProcessErrorCode(code);
       setWorkerStatus('IDLE');
     } finally {
-      setIsSegmenting(false);
+      setIsProcessing(false);
     }
   };
+
+  const handleExportSingle = async (preset: ExportPreset) => {
+    if (!cutoutSummary || !opticalBridgeRef.current) return;
+    setIsExporting(true);
+    setProcessErrorCode(null);
+
+    try {
+      const exported = await opticalBridgeRef.current.exportItem({
+        jobId: cutoutSummary.jobId,
+        itemId: cutoutSummary.itemId,
+        bbox: cutoutSummary.bbox,
+        preset,
+        basePngBuffer: cutoutSummary.savedToOpfs
+          ? undefined
+          : incognitoBasePngRef.current.get(cutoutSummary.itemId),
+        onStatus: (code) => setWorkerStatus(code),
+      });
+
+      const mime = exported.format === 'jpg' ? 'image/jpeg' : 'image/png';
+      const downloadName = replaceExtension(cutoutSummary.filename, exported.format);
+      const blob = new Blob([exported.outputBuffer], { type: mime });
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = downloadName;
+        a.click();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
+
+      setExportFeedback({
+        filename: downloadName,
+        format: exported.format,
+        bytes: exported.outputBuffer.byteLength,
+        elapsedMs: Math.round(exported.elapsedMs),
+      });
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setProcessErrorCode(code);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const backdropStyle =
+    inspectBackdrop === 'black'
+      ? { backgroundColor: 'var(--inspect-black)' }
+      : inspectBackdrop === 'white'
+        ? { backgroundColor: 'var(--inspect-white)' }
+        : inspectBackdrop === 'neon'
+          ? { backgroundColor: 'var(--inspect-neon)' }
+          : undefined;
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -307,7 +393,7 @@ export function App() {
           locale={locale}
           selectedModel={selectedModel}
           onSelectModel={handleSelectModel}
-          disabled={isLoadingModel || isSegmenting}
+          disabled={isLoadingModel || isProcessing || isExporting}
         />
 
         <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
@@ -319,7 +405,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="load-model-btn"
-                disabled={isLoadingModel || isSegmenting || !capabilities}
+                disabled={isLoadingModel || isProcessing || !capabilities}
                 onClick={() => void ensureModelLoaded(selectedModel)}
                 aria-label={t('MODEL_LOAD_BTN', locale)}
                 className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
@@ -331,7 +417,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="clear-cache-btn"
-                disabled={isLoadingModel || isSegmenting}
+                disabled={isLoadingModel || isProcessing}
                 onClick={() => void handleClearCache()}
                 aria-label={t('MODEL_CLEAR_CACHE_BTN', locale)}
                 className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -409,7 +495,7 @@ export function App() {
                 data-testid="m1-file-input"
                 type="file"
                 accept="image/*,.heic,.heif,.svg"
-                disabled={isLoadingModel || isSegmenting || !capabilities}
+                disabled={isLoadingModel || isProcessing || !capabilities}
                 onChange={(e) => void handleTestFileChange(e)}
                 className="sr-only"
               />
@@ -435,40 +521,84 @@ export function App() {
             </label>
           </div>
 
-          {segmentErrorCode && (
+          {processErrorCode && (
             <div
               data-testid="segment-error"
               role="alert"
               className="mt-4 rounded-lg border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 px-4 py-3 text-xs font-medium text-[var(--status-error)]"
             >
-              {t(segmentErrorCode, locale)}
+              {t(processErrorCode, locale)}
             </div>
           )}
 
-          <div
-            className="mt-5 grid gap-5 sm:grid-cols-[264px_1fr]"
-            style={{ display: segmentSummary ? 'grid' : 'none' }}
-          >
-            <div className="flex items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
-              <canvas
-                ref={maskCanvasRef}
-                data-testid="mask-preview-canvas"
-                className="max-h-[256px] max-w-[256px] rounded"
-              />
-            </div>
-
-            {segmentSummary && (
+          {cutoutSummary && (
+            <div className="mt-5 grid gap-5 lg:grid-cols-[320px_1fr]">
               <div className="space-y-3">
-                <p className="font-mono-metrics text-xs text-[var(--text-primary)]">
-                  {segmentSummary.filename} ({segmentSummary.originalWidth}×
-                  {segmentSummary.originalHeight}
-                  {segmentSummary.width !== segmentSummary.originalWidth
-                    ? ` -> ${segmentSummary.width}×${segmentSummary.height}`
-                    : ''}
-                  )
-                </p>
+                <div
+                  data-testid="cutout-preview-stage"
+                  className={`flex min-h-[240px] items-center justify-center rounded-lg border border-[var(--border-subtle)] p-3 ${
+                    inspectBackdrop === 'checker' ? 'bg-inspect-checker' : ''
+                  }`}
+                  style={backdropStyle}
+                >
+                  <img
+                    data-testid="cutout-preview-img"
+                    src={cutoutSummary.thumbUrl}
+                    alt={cutoutSummary.filename}
+                    className="max-h-[300px] max-w-[300px] object-contain"
+                  />
+                </div>
 
-                <dl className="grid grid-cols-3 gap-3">
+                <fieldset
+                  className="grid grid-cols-4 gap-1.5 border-0 p-0"
+                  aria-label="Inspect backdrop color"
+                >
+                  {(
+                    [
+                      ['checker', 'BACKDROP_CHECKER'],
+                      ['black', 'BACKDROP_BLACK'],
+                      ['white', 'BACKDROP_WHITE'],
+                      ['neon', 'BACKDROP_NEON'],
+                    ] as const
+                  ).map(([id, labelKey]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`backdrop-${id}`}
+                      onClick={() => setInspectBackdrop(id)}
+                      aria-label={t(labelKey, locale)}
+                      className="min-h-[36px] cursor-pointer rounded-md border px-2 text-[11px] font-medium transition"
+                      style={{
+                        borderColor:
+                          inspectBackdrop === id ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor:
+                          inspectBackdrop === id ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {t(labelKey, locale)}
+                    </button>
+                  ))}
+                </fieldset>
+              </div>
+
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-mono-metrics text-xs text-[var(--text-primary)]">
+                    {cutoutSummary.filename} ({cutoutSummary.originalWidth}×
+                    {cutoutSummary.originalHeight}
+                    {cutoutSummary.width !== cutoutSummary.originalWidth
+                      ? ` -> ${cutoutSummary.width}×${cutoutSummary.height}`
+                      : ''}
+                    )
+                  </p>
+                  <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
+                    PNG {formatKiB(cutoutSummary.basePngBytes)} · LZ4{' '}
+                    {formatKiB(cutoutSummary.maskLz4Bytes)}
+                  </span>
+                </div>
+
+                <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                   <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
                     <dt className="text-[11px] text-[var(--text-secondary)]">
                       {t('INFERENCE_METRICS_TIME', locale)}
@@ -477,7 +607,19 @@ export function App() {
                       data-testid="inference-elapsed"
                       className="font-mono-metrics mt-1 text-sm font-semibold text-[var(--status-ok)]"
                     >
-                      {segmentSummary.elapsedMs}ms
+                      {cutoutSummary.aiElapsedMs}ms
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+                    <dt className="text-[11px] text-[var(--text-secondary)]">
+                      {t('OPTICAL_METRICS_TIME', locale)}
+                    </dt>
+                    <dd
+                      data-testid="optical-elapsed"
+                      className="font-mono-metrics mt-1 text-sm font-semibold text-[var(--status-ok)]"
+                    >
+                      {cutoutSummary.opticalElapsedMs}ms
                     </dd>
                   </div>
 
@@ -489,7 +631,39 @@ export function App() {
                       data-testid="inference-provider"
                       className="font-mono-metrics mt-1 text-sm font-semibold uppercase text-[var(--text-primary)]"
                     >
-                      {segmentSummary.activeProvider}
+                      {cutoutSummary.activeProvider}
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+                    <dt className="text-[11px] text-[var(--text-secondary)]">
+                      {t('OPTICAL_METRICS_BBOX', locale)}
+                    </dt>
+                    <dd
+                      data-testid="optical-bbox"
+                      className="font-mono-metrics mt-1 text-xs font-semibold text-[var(--text-primary)]"
+                    >
+                      {cutoutSummary.bbox.width}×{cutoutSummary.bbox.height} @ (
+                      {cutoutSummary.bbox.x},{cutoutSummary.bbox.y})
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+                    <dt className="text-[11px] text-[var(--text-secondary)]">
+                      {t('OPTICAL_METRICS_STORAGE', locale)}
+                    </dt>
+                    <dd
+                      data-testid="optical-storage"
+                      className="font-mono-metrics mt-1 text-xs font-semibold"
+                      style={{
+                        color: cutoutSummary.savedToOpfs
+                          ? 'var(--status-ok)'
+                          : 'var(--status-warn)',
+                      }}
+                    >
+                      {cutoutSummary.savedToOpfs
+                        ? t('OPTICAL_STORED_OPFS', locale)
+                        : t('OPTICAL_STORED_MEMORY', locale)}
                     </dd>
                   </div>
 
@@ -501,14 +675,66 @@ export function App() {
                       data-testid="inference-pass2"
                       className="font-mono-metrics mt-1 text-xs font-semibold text-[var(--text-primary)]"
                     >
-                      {segmentSummary.pass2Applied
-                        ? `${t('INFERENCE_PASS2_APPLIED', locale)} (IoU ${segmentSummary.pass2IoU?.toFixed(2) ?? ''})`
+                      {cutoutSummary.pass2Applied
+                        ? `${t('INFERENCE_PASS2_APPLIED', locale)} (IoU ${cutoutSummary.pass2IoU?.toFixed(2) ?? ''})`
                         : t('INFERENCE_PASS2_SKIPPED', locale)}
                     </dd>
                   </div>
                 </dl>
 
-                {segmentSummary.warnings.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="download-png-btn"
+                    disabled={isExporting}
+                    onClick={() =>
+                      void handleExportSingle({
+                        autoTrim: false,
+                        paddingPercent: 0,
+                        aspectRatio: 'original',
+                        backgroundColor: null,
+                        format: 'png',
+                        jpgQuality: 92,
+                      })
+                    }
+                    aria-label={t('EXPORT_DOWNLOAD_PNG', locale)}
+                    className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                  >
+                    {t('EXPORT_DOWNLOAD_PNG', locale)}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="download-jpg-btn"
+                    disabled={isExporting}
+                    onClick={() =>
+                      void handleExportSingle({
+                        autoTrim: true,
+                        paddingPercent: 10,
+                        aspectRatio: '1:1',
+                        backgroundColor: '#FFFFFF',
+                        format: 'jpg',
+                        jpgQuality: 92,
+                      })
+                    }
+                    aria-label={t('EXPORT_DOWNLOAD_JPG_WHITE', locale)}
+                    className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
+                  >
+                    {t('EXPORT_DOWNLOAD_JPG_WHITE', locale)}
+                  </button>
+                </div>
+
+                {exportFeedback && (
+                  <p
+                    data-testid="export-feedback"
+                    className="font-mono-metrics text-xs text-[var(--status-ok)]"
+                  >
+                    {t('EXPORT_LAST_STATUS', locale)}: {exportFeedback.filename} (
+                    {formatKiB(exportFeedback.bytes)} · {exportFeedback.elapsedMs}ms)
+                  </p>
+                )}
+
+                {cutoutSummary.warnings.length > 0 && (
                   <div
                     data-testid="inference-warnings"
                     className="rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 p-3"
@@ -517,15 +743,15 @@ export function App() {
                       {t('INFERENCE_WARNINGS_TITLE', locale)}
                     </p>
                     <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-[var(--status-warn)]">
-                      {segmentSummary.warnings.map((code) => (
+                      {cutoutSummary.warnings.map((code) => (
                         <li key={code}>{t(code, locale)}</li>
                       ))}
                     </ul>
                   </div>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </section>
 
         <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
