@@ -18,7 +18,8 @@ use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationC
 use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
 use crate::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
 use crate::solid_bg::{
-    analyze_border_background, run_solid_graphic_matte, MattingMode, SolidBgConfig,
+    analyze_border_background, refine_photo_ai_studio_edges_in_place, run_solid_graphic_matte,
+    MattingMode, SolidBgConfig,
 };
 use crate::trimap_band::{
     adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4, decompress_mask_lz4,
@@ -211,6 +212,9 @@ pub fn run_optical_matte_pipeline_with_mode(
                 h,
                 DecontaminationConfig::default(),
             );
+            if solid_bg_detected {
+                refine_photo_ai_studio_edges_in_place(&mut rgba_out, &alpha_out, border_profile);
+            }
             (rgba_out, alpha_out, clean_bbox, removed)
         };
 
