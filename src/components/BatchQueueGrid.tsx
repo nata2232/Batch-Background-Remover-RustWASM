@@ -28,6 +28,7 @@ interface BatchQueueGridProps {
   onDownloadSingle: (itemId: string) => void;
   onInspectItem: (itemId: string) => void;
   onRefineItem: (itemId: string) => void;
+  onQuickSolidRecut: (itemId: string) => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -90,6 +91,7 @@ export function BatchQueueGrid({
   onDownloadSingle,
   onInspectItem,
   onRefineItem,
+  onQuickSolidRecut,
 }: BatchQueueGridProps) {
   if (snapshot.totalCount === 0) {
     return null;
@@ -372,9 +374,29 @@ export function BatchQueueGrid({
                     {item.aiElapsedMs !== null && <span>AI {item.aiElapsedMs}ms</span>}
                     {item.opticalElapsedMs !== null && <span>Opt {item.opticalElapsedMs}ms</span>}
                     <span>{item.savedToOpfs ? 'OPFS' : 'RAM'}</span>
+                    {item.mattingMode === 'solid_graphic' && (
+                      <span className="rounded bg-[var(--accent-primary)]/20 px-1 text-[var(--accent-primary)]">
+                        SOLID
+                      </span>
+                    )}
                     {item.basePngBytes > 0 && <span>{formatKiB(item.basePngBytes)}</span>}
                   </div>
                 )}
+
+                {item.status === 'done' &&
+                  item.solidBgDetected &&
+                  item.mattingMode === 'photo_ai' && (
+                    <button
+                      type="button"
+                      data-testid={`card-recut-solid-${item.itemId}`}
+                      disabled={isExporting}
+                      onClick={() => onQuickSolidRecut(item.itemId)}
+                      aria-label={`${t('MATTING_RECUT_SOLID_BTN', locale)} ${item.filename}`}
+                      className="min-h-[36px] w-full cursor-pointer rounded-md border border-[var(--status-warn)]/50 bg-[var(--status-warn)]/10 px-2 text-[11px] font-semibold text-[var(--status-warn)] transition hover:bg-[var(--status-warn)]/20 disabled:opacity-50"
+                    >
+                      {t('MATTING_RECUT_SOLID_BTN', locale)}
+                    </button>
+                  )}
 
                 {item.errorCode && (
                   <p

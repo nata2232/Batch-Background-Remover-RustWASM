@@ -18,10 +18,17 @@ import type {
   ExportPreset,
   HardwareCapabilities,
   JobCheckpoint,
+  MattingSettings,
   OpticalMatteResult,
   WorkerStatusCode,
 } from './types';
 import { type BatchExportOutcome, type ExportableBatchItem, exportBatchItems } from './zipExporter';
+
+export const DEFAULT_MATTING_SETTINGS: MattingSettings = {
+  mode: 'photo_ai',
+  solidTolerance: 1.0,
+  removeInteriorHoles: false,
+};
 
 export interface BatchRunOptions {
   maxLongEdgePx: number;
@@ -30,6 +37,7 @@ export interface BatchRunOptions {
   isLowQuotaIncognito: boolean;
   incognitoChunkSize: number;
   thumbMaxPx?: number;
+  matting: MattingSettings;
 }
 
 export interface BatchOrchestratorDeps {
@@ -95,6 +103,7 @@ export class BatchOrchestrator {
     isLowQuotaIncognito: false,
     incognitoChunkSize: 10,
     thumbMaxPx: 300,
+    matting: { ...DEFAULT_MATTING_SETTINGS },
   };
 
   private isBoundedMemoryMode = false;
@@ -157,7 +166,11 @@ export class BatchOrchestrator {
 
   configureFromCapabilities(
     caps: HardwareCapabilities,
-    prefs: { enablePass2: boolean; preserveExistingAlpha: boolean },
+    prefs: {
+      enablePass2: boolean;
+      preserveExistingAlpha: boolean;
+      matting?: MattingSettings;
+    },
   ): void {
     this.runOptions = {
       maxLongEdgePx: caps.maxLongEdgePx,
@@ -166,6 +179,7 @@ export class BatchOrchestrator {
       isLowQuotaIncognito: caps.isLowQuotaIncognito,
       incognitoChunkSize: caps.incognitoChunkSize,
       thumbMaxPx: 300,
+      matting: prefs.matting ? { ...prefs.matting } : { ...this.runOptions.matting },
     };
     if (caps.isLowQuotaIncognito) {
       this.isBoundedMemoryMode = true;
@@ -173,12 +187,19 @@ export class BatchOrchestrator {
     this.emit();
   }
 
-  updateProcessingPrefs(prefs: { enablePass2?: boolean; preserveExistingAlpha?: boolean }): void {
+  updateProcessingPrefs(prefs: {
+    enablePass2?: boolean;
+    preserveExistingAlpha?: boolean;
+    matting?: MattingSettings;
+  }): void {
     if (prefs.enablePass2 !== undefined) {
       this.runOptions.enablePass2 = prefs.enablePass2;
     }
     if (prefs.preserveExistingAlpha !== undefined) {
       this.runOptions.preserveExistingAlpha = prefs.preserveExistingAlpha;
+    }
+    if (prefs.matting !== undefined) {
+      this.runOptions.matting = { ...prefs.matting };
     }
   }
 
@@ -331,6 +352,8 @@ export class BatchOrchestrator {
         basePngBytes: 0,
         maskLz4Bytes: 0,
         specklesRemoved: 0,
+        solidBgDetected: false,
+        mattingMode: this.runOptions.matting.mode,
         savedToOpfs: false,
         chunkFlushed: false,
         pass2Applied: false,
@@ -512,6 +535,7 @@ export class BatchOrchestrator {
       this.activeProvider = seg.activeProvider;
 
       // Stage 2: Full-Resolution Optical Matting + Pure-Rust PNG in optical.worker.ts
+      const activeMatting = this.runOptions.matting;
       const matte = await this.deps.opticalBridge.processMatte({
         jobId: this.jobId,
         itemId: item.itemId,
@@ -524,6 +548,9 @@ export class BatchOrchestrator {
         thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
         saveToOpfs: !this.isBoundedMemoryMode,
         heicRgbaBuffer: seg.heicRgbaBuffer,
+        mattingMode: activeMatting.mode,
+        solidTolerance: activeMatting.solidTolerance,
+        removeInteriorHoles: activeMatting.removeInteriorHoles,
         onStatus: (code) => {
           item.workerStatus = code;
           this.activeWorkerStatus = code;
@@ -572,6 +599,8 @@ export class BatchOrchestrator {
       item.basePngBytes = matte.basePngBytes;
       item.maskLz4Bytes = matte.maskLz4Bytes;
       item.specklesRemoved = matte.specklesRemoved;
+      item.solidBgDetected = Boolean(matte.solidBgDetected);
+      item.mattingMode = activeMatting.mode;
       item.savedToOpfs = matte.savedToOpfs;
       item.chunkFlushed = false;
       item.pass2Applied = seg.pass2Applied;
@@ -784,6 +813,9 @@ export class BatchOrchestrator {
         thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
         saveToOpfs: false,
         heicRgbaBuffer: seg.heicRgbaBuffer,
+        mattingMode: item.mattingMode,
+        solidTolerance: this.runOptions.matting.solidTolerance,
+        removeInteriorHoles: this.runOptions.matting.removeInteriorHoles,
       });
       basePngBuffer = matte.basePngBuffer;
       maskLz4Buffer = matte.maskLz4Buffer;
@@ -796,6 +828,119 @@ export class BatchOrchestrator {
       basePngBuffer,
       maskLz4Buffer,
     };
+  }
+
+  /**
+   * Re-runs segmentation + optical matting on a single completed item using updated matting settings
+   * (e.g. switching between `photo_ai` and `solid_graphic`, or tuning Solid-BG tolerance/inner holes)
+   * directly from the retained original `File` ref without re-uploading.
+   */
+  async reprocessItem(itemId: string, matting: MattingSettings): Promise<BatchItemMeta | null> {
+    const item = this.items.find((i) => i.itemId === itemId);
+    const file = this.sourceFiles.get(itemId);
+    if (!item || !file || this.disposed) {
+      return null;
+    }
+
+    const ready = await this.deps.ensureModelReady();
+    if (!ready) {
+      return null;
+    }
+
+    item.status = 'processing';
+    item.workerStatus = 'PASS1_INFERENCE';
+    item.errorCode = null;
+    this.emit();
+
+    try {
+      const seg = await this.deps.inferenceBridge.segmentImage({
+        itemId: item.itemId,
+        file,
+        maxLongEdgePx: this.runOptions.maxLongEdgePx,
+        preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+        enablePass2: this.runOptions.enablePass2,
+        onStatus: (code) => {
+          item.workerStatus = code;
+          this.emit();
+        },
+      });
+
+      this.activeProvider = seg.activeProvider;
+
+      const matte = await this.deps.opticalBridge.processMatte({
+        jobId: this.jobId,
+        itemId: item.itemId,
+        file,
+        targetWidth: seg.width,
+        targetHeight: seg.height,
+        maskBuffer: seg.maskBuffer,
+        maskWidth: seg.maskWidth,
+        maskHeight: seg.maskHeight,
+        thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
+        saveToOpfs: !this.isBoundedMemoryMode,
+        heicRgbaBuffer: seg.heicRgbaBuffer,
+        mattingMode: matting.mode,
+        solidTolerance: matting.solidTolerance,
+        removeInteriorHoles: matting.removeInteriorHoles,
+        onStatus: (code) => {
+          item.workerStatus = code;
+          this.emit();
+        },
+      });
+
+      const prevThumb = this.thumbUrls.get(item.itemId);
+      if (prevThumb) {
+        this.revokeThumbUrl(prevThumb);
+      }
+      const nextThumbUrl = this.createThumbUrl(matte.thumbPngBuffer);
+      this.thumbUrls.set(item.itemId, nextThumbUrl);
+
+      item.status = 'done';
+      item.workerStatus = 'DONE';
+      item.warnings = [...seg.warnings];
+      item.originalWidth = seg.originalWidth;
+      item.originalHeight = seg.originalHeight;
+      item.width = seg.width;
+      item.height = seg.height;
+      item.bbox = matte.bbox;
+      item.thumbUrl = nextThumbUrl;
+      item.basePngBytes = matte.basePngBytes;
+      item.maskLz4Bytes = matte.maskLz4Bytes;
+      item.specklesRemoved = matte.specklesRemoved;
+      item.solidBgDetected = Boolean(matte.solidBgDetected);
+      item.mattingMode = matting.mode;
+      item.savedToOpfs = matte.savedToOpfs;
+      item.chunkFlushed = false;
+      item.pass2Applied = seg.pass2Applied;
+      item.pass2IoU = seg.pass2IoU;
+      item.aiElapsedMs = Math.round(seg.elapsedMs);
+      item.opticalElapsedMs = Math.round(matte.elapsedMs);
+
+      if (!matte.savedToOpfs && matte.basePngBuffer) {
+        this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
+        if (matte.maskLz4Buffer) {
+          this.inMemoryMaskLz4s.set(item.itemId, matte.maskLz4Buffer);
+        }
+        if (!this.pendingIncognitoItemIds.includes(item.itemId)) {
+          this.pendingIncognitoItemIds.push(item.itemId);
+        }
+      }
+
+      await this.persistCheckpoint(false);
+      this.emit();
+      return { ...item, warnings: [...item.warnings] };
+    } catch (err) {
+      const code: BatchErrorCode =
+        err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
+          ? err.code
+          : 'OPTICAL_FAILED';
+      console.error(`[batchOrchestrator][reprocess:${itemId}]`, err);
+      item.status = 'error';
+      item.workerStatus = 'IDLE';
+      item.errorCode = code;
+      this.emit();
+      return null;
+    }
   }
 
   /**
@@ -885,6 +1030,9 @@ export class BatchOrchestrator {
           thumbMaxPx: this.runOptions.thumbMaxPx ?? 300,
           saveToOpfs: false,
           heicRgbaBuffer: seg.heicRgbaBuffer,
+          mattingMode: item.mattingMode,
+          solidTolerance: this.runOptions.matting.solidTolerance,
+          removeInteriorHoles: this.runOptions.matting.removeInteriorHoles,
         });
         basePngBuffer = matte.basePngBuffer;
         bbox = matte.bbox;

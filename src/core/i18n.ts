@@ -141,7 +141,20 @@ export type MessageKey =
   | 'BRUSH_SAVE_BTN'
   | 'BRUSH_SAVING'
   | 'BRUSH_LAST_STROKE_MS'
-  | 'BRUSH_LOADING_SESSION';
+  | 'BRUSH_LOADING_SESSION'
+  | 'MATTING_MODE_LABEL'
+  | 'MATTING_MODE_PHOTO_AI'
+  | 'MATTING_MODE_SOLID_GRAPHIC'
+  | 'MATTING_SOLID_HINT'
+  | 'MATTING_TOLERANCE_LABEL'
+  | 'MATTING_TOLERANCE_TIGHT'
+  | 'MATTING_TOLERANCE_BALANCED'
+  | 'MATTING_TOLERANCE_STRONG'
+  | 'MATTING_REMOVE_INNER_HOLES'
+  | 'MATTING_SOLID_DETECTED_TIP'
+  | 'MATTING_RECUT_SOLID_BTN'
+  | 'MATTING_RECUT_APPLY_BTN'
+  | 'MATTING_RECUTTING';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -295,6 +308,20 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SAVING: 'Saving to OPFS…',
     BRUSH_LAST_STROKE_MS: 'Last ROI stroke',
     BRUSH_LOADING_SESSION: 'Loading original & matte into Rust/WASM session…',
+    MATTING_MODE_LABEL: 'Cutout Mode',
+    MATTING_MODE_PHOTO_AI: 'Photo / AI',
+    MATTING_MODE_SOLID_GRAPHIC: 'Solid / Graphic BG (POD & Logos)',
+    MATTING_SOLID_HINT:
+      'Preserves thin rings, sparkles & sealed white/dark subjects while stripping solid or canvas backgrounds with zero halo.',
+    MATTING_TOLERANCE_LABEL: 'Edge Tolerance',
+    MATTING_TOLERANCE_TIGHT: 'Tight',
+    MATTING_TOLERANCE_BALANCED: 'Balanced',
+    MATTING_TOLERANCE_STRONG: 'Strong',
+    MATTING_REMOVE_INNER_HOLES: 'Remove all enclosed BG holes',
+    MATTING_SOLID_DETECTED_TIP: 'Solid background detected — try Solid / Graphic BG mode',
+    MATTING_RECUT_SOLID_BTN: 'Fix Solid BG',
+    MATTING_RECUT_APPLY_BTN: 'Re-cut Image',
+    MATTING_RECUTTING: 'Re-cutting…',
     IDLE: 'Idle',
     WASM_LOADING: 'Loading Rust/WASM optical core…',
     WASM_READY: 'Rust/WASM core ready',
@@ -473,6 +500,20 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SAVING: 'Đang lưu OPFS…',
     BRUSH_LAST_STROKE_MS: 'Nét cọ ROI gần nhất',
     BRUSH_LOADING_SESSION: 'Đang nạp ảnh gốc & mặt nạ vào phiên Rust/WASM…',
+    MATTING_MODE_LABEL: 'Chế độ tách nền',
+    MATTING_MODE_PHOTO_AI: 'Ảnh chụp / AI',
+    MATTING_MODE_SOLID_GRAPHIC: 'Nền Solid / Đồ họa (POD & Logo)',
+    MATTING_SOLID_HINT:
+      'Giữ trọn vòng mảnh, sao nhỏ & chủ thể trắng/đen có viền kín, đồng thời xóa triệt để nền phẳng/canvas không bị viền halo.',
+    MATTING_TOLERANCE_LABEL: 'Độ nhạy màu nền',
+    MATTING_TOLERANCE_TIGHT: 'Chặt',
+    MATTING_TOLERANCE_BALANCED: 'Cân bằng',
+    MATTING_TOLERANCE_STRONG: 'Mạnh',
+    MATTING_REMOVE_INNER_HOLES: 'Xóa mọi lỗ nền kín bên trong',
+    MATTING_SOLID_DETECTED_TIP: 'Phát hiện nền phẳng/canvas — nên thử chế độ Nền Solid / Đồ họa',
+    MATTING_RECUT_SOLID_BTN: 'Tách nền Solid',
+    MATTING_RECUT_APPLY_BTN: 'Tách lại ảnh',
+    MATTING_RECUTTING: 'Đang tách lại…',
     IDLE: 'Chờ xử lý',
     WASM_LOADING: 'Đang nạp lõi quang học Rust/WASM…',
     WASM_READY: 'Lõi Rust/WASM sẵn sàng',

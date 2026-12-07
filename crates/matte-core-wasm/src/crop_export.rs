@@ -234,6 +234,72 @@ pub fn filter_speckles_with_trimap(
     )
 }
 
+/// Computes the tight clean alpha bounding box without removing tiny foreground elements
+/// (used by Solid / Graphic BG mode so intentional small stars, sparkles & dots are preserved).
+pub fn compute_clean_bbox(
+    alpha: &[u8],
+    width: usize,
+    height: usize,
+    bbox_threshold: u8,
+) -> CleanAlphaBBox {
+    let n = width * height;
+    if n == 0 || alpha.len() != n {
+        return CleanAlphaBBox {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut any_fg = false;
+
+    for y in 0..height {
+        let row = &alpha[y * width..(y + 1) * width];
+        let mut row_hit = false;
+        for (x, &a) in row.iter().enumerate() {
+            if a >= bbox_threshold {
+                row_hit = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+            }
+        }
+        if row_hit {
+            any_fg = true;
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+    }
+
+    if !any_fg {
+        return CleanAlphaBBox {
+            x: 0,
+            y: 0,
+            width: width as u32,
+            height: height as u32,
+        };
+    }
+
+    CleanAlphaBBox {
+        x: min_x as u32,
+        y: min_y as u32,
+        width: (max_x - min_x + 1) as u32,
+        height: (max_y - min_y + 1) as u32,
+    }
+}
+
 /// Downscales straight-alpha `RGBA8` to a clean thumbnail with long edge `<= max_dim_px`
 /// using alpha-weighted area averaging so semi-transparent edges stay halo-free.
 pub fn downscale_straight_rgba_thumbnail(

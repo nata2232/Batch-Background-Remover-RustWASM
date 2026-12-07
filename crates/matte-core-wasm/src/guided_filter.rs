@@ -12,7 +12,7 @@ impl Default for GuidedFilterConfig {
     fn default() -> Self {
         Self {
             radius: 8,
-            eps: 1e-4,
+            eps: 2.5e-4,
             subsample: 2,
         }
     }
@@ -33,7 +33,7 @@ impl GuidedFilterConfig {
         let radius = (trimap_radius / 2).clamp(4, 16);
         Self {
             radius,
-            eps: 1e-4,
+            eps: 2.5e-4,
             subsample,
         }
     }

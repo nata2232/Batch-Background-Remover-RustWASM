@@ -241,6 +241,9 @@ async function handleProcessMatte(
     const coarseMask = new Float32Array(req.maskBuffer);
 
     postStatus(req.requestId, 'ENCODING_OUTPUT', req.itemId);
+    const modeCode = req.mattingMode === 'solid_graphic' ? 1 : 0;
+    const solidTol = req.solidTolerance ?? 1.0;
+    const removeHoles = req.removeInteriorHoles ?? false;
     const wasmOut = process_optical_matte(
       rgba,
       req.targetWidth,
@@ -249,6 +252,9 @@ async function handleProcessMatte(
       req.maskWidth,
       req.maskHeight,
       req.thumbMaxPx,
+      modeCode,
+      solidTol,
+      removeHoles,
     );
 
     let basePng: Uint8Array;
@@ -261,6 +267,7 @@ async function handleProcessMatte(
     let thumbW: number;
     let thumbH: number;
     let specklesRemoved: number;
+    let solidBgDetected: boolean;
 
     try {
       basePng = wasmOut.take_base_png();
@@ -273,6 +280,7 @@ async function handleProcessMatte(
       thumbW = wasmOut.thumb_w();
       thumbH = wasmOut.thumb_h();
       specklesRemoved = wasmOut.speckles_removed();
+      solidBgDetected = wasmOut.solid_bg_detected();
     } finally {
       wasmOut.free();
     }
@@ -322,6 +330,7 @@ async function handleProcessMatte(
           basePngBytes: basePng.byteLength,
           maskLz4Bytes: maskLz4.byteLength,
           specklesRemoved,
+          solidBgDetected,
           savedToOpfs,
           quotaExceeded,
           basePngBuffer,

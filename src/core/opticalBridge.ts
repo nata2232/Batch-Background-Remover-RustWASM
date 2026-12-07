@@ -112,6 +112,9 @@ export class OpticalBridge {
     thumbMaxPx?: number;
     saveToOpfs: boolean;
     heicRgbaBuffer?: ArrayBuffer;
+    mattingMode?: 'photo_ai' | 'solid_graphic';
+    solidTolerance?: number;
+    removeInteriorHoles?: boolean;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<OpticalMatteResult> {
     const worker = this.ensureWorker();
@@ -143,6 +146,9 @@ export class OpticalBridge {
         thumbMaxPx: params.thumbMaxPx ?? 300,
         saveToOpfs: params.saveToOpfs,
         heicRgbaBuffer: params.heicRgbaBuffer,
+        mattingMode: params.mattingMode,
+        solidTolerance: params.solidTolerance,
+        removeInteriorHoles: params.removeInteriorHoles,
       };
       worker.postMessage(req, transferables);
     });

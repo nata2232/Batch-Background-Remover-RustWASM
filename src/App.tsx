@@ -6,7 +6,7 @@ import { CompareViewport } from './components/CompareViewport';
 import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
 import { RecoveryBanner } from './components/RecoveryBanner';
-import { BatchOrchestrator } from './core/batchOrchestrator';
+import { BatchOrchestrator, DEFAULT_MATTING_SETTINGS } from './core/batchOrchestrator';
 import { probeHardware } from './core/hardwareProbe';
 import { detectInitialLocale, persistLocale, t } from './core/i18n';
 import { InferenceBridge, InferenceWorkerError } from './core/inferenceBridge';
@@ -25,6 +25,8 @@ import type {
   HardwareCapabilities,
   InspectBackdrop,
   Locale,
+  MattingMode,
+  MattingSettings,
   ModelDownloadProgress,
   ModelId,
   OpticalHealthReport,
@@ -48,7 +50,10 @@ interface CompareModalState {
   height: number;
   originalUrl: string | null;
   cutoutUrl: string | null;
+  solidBgDetected: boolean;
+  mattingMode: MattingMode;
   isLoading: boolean;
+  isReprocessing: boolean;
 }
 
 interface BrushModalState {
@@ -82,6 +87,7 @@ export function App() {
 
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
+  const [mattingSettings, setMattingSettings] = useState<MattingSettings>(DEFAULT_MATTING_SETTINGS);
   const [inspectBackdrop, setInspectBackdrop] = useState<InspectBackdrop>('checker');
   const [exportPreset, setExportPreset] = useState<ExportPreset>(DEFAULT_TRANSPARENT_PNG_PRESET);
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -103,6 +109,7 @@ export function App() {
   const activeProviderRef = useRef<ExecutionProvider | null>(null);
   const enablePass2Ref = useRef<boolean>(true);
   const preserveAlphaRef = useRef<boolean>(true);
+  const mattingSettingsRef = useRef<MattingSettings>(DEFAULT_MATTING_SETTINGS);
   const compareUrlsRef = useRef<string[]>([]);
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
@@ -210,6 +217,7 @@ export function App() {
         orchestrator.configureFromCapabilities(caps, {
           enablePass2: enablePass2Ref.current,
           preserveExistingAlpha: preserveAlphaRef.current,
+          matting: mattingSettingsRef.current,
         });
       })
       .catch(() => {
@@ -279,6 +287,12 @@ export function App() {
     preserveAlphaRef.current = next;
     setPreserveExistingAlpha(next);
     orchestratorRef.current?.updateProcessingPrefs({ preserveExistingAlpha: next });
+  };
+
+  const handleChangeMattingSettings = (next: MattingSettings) => {
+    mattingSettingsRef.current = next;
+    setMattingSettings(next);
+    orchestratorRef.current?.updateProcessingPrefs({ matting: next });
   };
 
   const handleFilesSelected = (files: File[]) => {
@@ -425,7 +439,10 @@ export function App() {
       height: existing.height ?? 0,
       originalUrl: null,
       cutoutUrl: null,
+      solidBgDetected: existing.solidBgDetected,
+      mattingMode: existing.mattingMode,
       isLoading: true,
+      isReprocessing: false,
     });
 
     try {
@@ -455,13 +472,89 @@ export function App() {
         height: prepared.item.height ?? 0,
         originalUrl,
         cutoutUrl,
+        solidBgDetected: prepared.item.solidBgDetected,
+        mattingMode: prepared.item.mattingMode,
         isLoading: false,
+        isReprocessing: false,
       });
     } catch (err) {
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
       handleCloseCompare();
     }
+  };
+
+  const handleReprocessInCompare = async (itemId: string, nextSettings: MattingSettings) => {
+    const orch = orchestratorRef.current;
+    const opticalBridge = opticalBridgeRef.current;
+    if (!orch || !opticalBridge) return;
+
+    setCompareModal((prev) =>
+      prev && prev.itemId === itemId ? { ...prev, isReprocessing: true } : prev,
+    );
+    setExportErrorCode(null);
+
+    try {
+      const updated = await orch.reprocessItem(itemId, nextSettings);
+      if (!updated) {
+        setCompareModal((prev) =>
+          prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
+        );
+        return;
+      }
+
+      const prepared = await orch.prepareItemForEditing(itemId);
+      const exported = await opticalBridge.exportItem({
+        jobId: prepared.jobId,
+        itemId: prepared.item.itemId,
+        bbox: prepared.item.bbox ?? {
+          x: 0,
+          y: 0,
+          width: prepared.item.width ?? 1,
+          height: prepared.item.height ?? 1,
+        },
+        preset: DEFAULT_TRANSPARENT_PNG_PRESET,
+        basePngBuffer: prepared.basePngBuffer,
+      });
+
+      const nextCutoutUrl = URL.createObjectURL(
+        new Blob([exported.outputBuffer], { type: 'image/png' }),
+      );
+      const prevCutout = compareUrlsRef.current[0];
+      if (prevCutout) {
+        URL.revokeObjectURL(prevCutout);
+      }
+      compareUrlsRef.current[0] = nextCutoutUrl;
+
+      setCompareModal((prev) =>
+        prev && prev.itemId === itemId
+          ? {
+              ...prev,
+              cutoutUrl: nextCutoutUrl,
+              solidBgDetected: updated.solidBgDetected,
+              mattingMode: updated.mattingMode,
+              isReprocessing: false,
+            }
+          : prev,
+      );
+    } catch (err) {
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+      setCompareModal((prev) =>
+        prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
+      );
+    }
+  };
+
+  const handleQuickSolidRecut = async (itemId: string) => {
+    const orch = orchestratorRef.current;
+    if (!orch) return;
+    setExportErrorCode(null);
+    await orch.reprocessItem(itemId, {
+      mode: 'solid_graphic',
+      solidTolerance: mattingSettingsRef.current.solidTolerance,
+      removeInteriorHoles: mattingSettingsRef.current.removeInteriorHoles,
+    });
   };
 
   const handleCloseBrush = useCallback(() => {
@@ -710,8 +803,10 @@ export function App() {
           currentTotalCount={batchSnapshot?.totalCount ?? 0}
           enablePass2={enablePass2}
           preserveExistingAlpha={preserveExistingAlpha}
+          mattingSettings={mattingSettings}
           onTogglePass2={handleTogglePass2}
           onTogglePreserveAlpha={handleTogglePreserveAlpha}
+          onChangeMattingSettings={handleChangeMattingSettings}
           onFilesSelected={handleFilesSelected}
         />
 
@@ -751,6 +846,7 @@ export function App() {
             onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
             onInspectItem={(itemId) => void handleOpenCompare(itemId)}
             onRefineItem={(itemId) => void handleOpenBrush(itemId)}
+            onQuickSolidRecut={(itemId) => void handleQuickSolidRecut(itemId)}
           />
         )}
 
@@ -856,11 +952,17 @@ export function App() {
           originalUrl={compareModal.originalUrl}
           cutoutUrl={compareModal.cutoutUrl}
           isLoading={compareModal.isLoading}
+          isReprocessing={compareModal.isReprocessing}
           isDownloading={exportingItemId === compareModal.itemId}
+          solidBgDetected={compareModal.solidBgDetected}
+          currentMattingMode={compareModal.mattingMode}
+          defaultSolidTolerance={mattingSettings.solidTolerance}
+          defaultRemoveInteriorHoles={mattingSettings.removeInteriorHoles}
           initialBackdrop={inspectBackdrop}
           onClose={handleCloseCompare}
           onOpenBrush={() => void handleOpenBrush(compareModal.itemId)}
           onDownload={() => void handleDownloadSingle(compareModal.itemId)}
+          onReprocess={(settings) => void handleReprocessInCompare(compareModal.itemId, settings)}
         />
       )}
 

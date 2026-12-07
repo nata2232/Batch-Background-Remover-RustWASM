@@ -1,6 +1,6 @@
 import { type PointerEvent, useEffect, useRef, useState, type WheelEvent } from 'react';
 import { t } from '../core/i18n';
-import type { InspectBackdrop, Locale } from '../core/types';
+import type { InspectBackdrop, Locale, MattingMode, MattingSettings } from '../core/types';
 
 interface CompareViewportProps {
   locale: Locale;
@@ -10,11 +10,17 @@ interface CompareViewportProps {
   originalUrl: string | null;
   cutoutUrl: string | null;
   isLoading: boolean;
+  isReprocessing: boolean;
   isDownloading: boolean;
+  solidBgDetected: boolean;
+  currentMattingMode: MattingMode;
+  defaultSolidTolerance: number;
+  defaultRemoveInteriorHoles: boolean;
   initialBackdrop: InspectBackdrop;
   onClose: () => void;
   onOpenBrush: () => void;
   onDownload: () => void;
+  onReprocess: (settings: MattingSettings) => void;
 }
 
 export function CompareViewport({
@@ -25,17 +31,30 @@ export function CompareViewport({
   originalUrl,
   cutoutUrl,
   isLoading,
+  isReprocessing,
   isDownloading,
+  solidBgDetected,
+  currentMattingMode,
+  defaultSolidTolerance,
+  defaultRemoveInteriorHoles,
   initialBackdrop,
   onClose,
   onOpenBrush,
   onDownload,
+  onReprocess,
 }: CompareViewportProps) {
   const [backdrop, setBackdrop] = useState<InspectBackdrop>(initialBackdrop);
   const [splitPercent, setSplitPercent] = useState<number>(50);
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [draftMode, setDraftMode] = useState<MattingMode>(currentMattingMode);
+  const [draftTolerance, setDraftTolerance] = useState<number>(defaultSolidTolerance);
+  const [draftRemoveHoles, setDraftRemoveHoles] = useState<boolean>(defaultRemoveInteriorHoles);
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+
+  useEffect(() => {
+    setDraftMode(currentMattingMode);
+  }, [currentMattingMode]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -211,6 +230,142 @@ export function CompareViewport({
               {t('COMPARE_ZOOM_RESET', locale)}
             </button>
           </div>
+        </div>
+
+        {/* Instant Cutout Mode & Solid-BG Re-cut Strip */}
+        <div
+          data-testid="compare-matting-bar"
+          className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+              {t('MATTING_MODE_LABEL', locale)}:
+            </span>
+            <button
+              type="button"
+              data-testid="compare-mode-photo"
+              disabled={isReprocessing || isLoading}
+              onClick={() => {
+                setDraftMode('photo_ai');
+                if (currentMattingMode !== 'photo_ai') {
+                  onReprocess({
+                    mode: 'photo_ai',
+                    solidTolerance: draftTolerance,
+                    removeInteriorHoles: draftRemoveHoles,
+                  });
+                }
+              }}
+              aria-label={t('MATTING_MODE_PHOTO_AI', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              style={{
+                borderColor:
+                  draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                backgroundColor:
+                  draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {t('MATTING_MODE_PHOTO_AI', locale)}
+            </button>
+
+            <button
+              type="button"
+              data-testid="compare-mode-solid"
+              disabled={isReprocessing || isLoading}
+              onClick={() => {
+                setDraftMode('solid_graphic');
+                if (currentMattingMode !== 'solid_graphic') {
+                  onReprocess({
+                    mode: 'solid_graphic',
+                    solidTolerance: draftTolerance,
+                    removeInteriorHoles: draftRemoveHoles,
+                  });
+                }
+              }}
+              aria-label={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              style={{
+                borderColor:
+                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                backgroundColor:
+                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+            </button>
+
+            {solidBgDetected && currentMattingMode === 'photo_ai' && !isReprocessing && (
+              <span
+                data-testid="compare-solid-tip"
+                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1 text-[11px] text-[var(--status-warn)]"
+              >
+                {t('MATTING_SOLID_DETECTED_TIP', locale)}
+              </span>
+            )}
+          </div>
+
+          {draftMode === 'solid_graphic' && (
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  [0.75, 'MATTING_TOLERANCE_TIGHT'],
+                  [1.0, 'MATTING_TOLERANCE_BALANCED'],
+                  [1.35, 'MATTING_TOLERANCE_STRONG'],
+                ] as const
+              ).map(([val, key]) => {
+                const active = Math.abs(draftTolerance - val) < 0.05;
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={isReprocessing || isLoading}
+                    onClick={() => {
+                      setDraftTolerance(val);
+                      onReprocess({
+                        mode: 'solid_graphic',
+                        solidTolerance: val,
+                        removeInteriorHoles: draftRemoveHoles,
+                      });
+                    }}
+                    aria-label={t(key, locale)}
+                    className="min-h-[36px] cursor-pointer rounded-md border px-2 text-[11px] font-semibold transition disabled:opacity-50"
+                    style={{
+                      borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      backgroundColor: active ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {t(key, locale)}
+                  </button>
+                );
+              })}
+
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  disabled={isReprocessing || isLoading}
+                  checked={draftRemoveHoles}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setDraftRemoveHoles(next);
+                    onReprocess({
+                      mode: 'solid_graphic',
+                      solidTolerance: draftTolerance,
+                      removeInteriorHoles: next,
+                    });
+                  }}
+                />
+                {t('MATTING_REMOVE_INNER_HOLES', locale)}
+              </label>
+
+              {isReprocessing && (
+                <span className="font-mono-metrics text-[11px] text-[var(--accent-primary)]">
+                  {t('MATTING_RECUTTING', locale)}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Main Interactive Stage */}

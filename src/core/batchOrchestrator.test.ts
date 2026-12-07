@@ -440,6 +440,23 @@ describe('BatchOrchestrator', () => {
       height: 310,
     });
 
+    // Instant 1-click Solid / Graphic BG reprocess re-uses retained File ref and updates mattingMode
+    const reprocessed = await orchestrator.reprocessItem(item.itemId, {
+      mode: 'solid_graphic',
+      solidTolerance: 1.35,
+      removeInteriorHoles: true,
+    });
+    expect(reprocessed?.mattingMode).toBe('solid_graphic');
+    expect(opticalBridge.processMatte).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        itemId: item.itemId,
+        mattingMode: 'solid_graphic',
+        solidTolerance: 1.35,
+        removeInteriorHoles: true,
+      }),
+    );
+    expect(revokedUrls).toContain('blob:thumb-2');
+
     orchestrator.dispose();
   });
 });
