@@ -3,6 +3,7 @@ import init, {
   type BrushPatchOutput,
   BrushSession,
   core_version,
+  decode_png_rgba,
   export_from_base_png,
   type InitOutput,
   type OpticalMatteOutput,
@@ -243,6 +244,20 @@ async function readOpfsFileSync(jobId: string, filename: string): Promise<Uint8A
   return new Uint8Array(await file.arrayBuffer());
 }
 
+function isPngSignature(header: Uint8Array): boolean {
+  return (
+    header.byteLength >= 8 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47 &&
+    header[4] === 0x0d &&
+    header[5] === 0x0a &&
+    header[6] === 0x1a &&
+    header[7] === 0x0a
+  );
+}
+
 async function decodeFullResRgba(
   file: File,
   targetWidth: number,
@@ -252,6 +267,19 @@ async function decodeFullResRgba(
 ): Promise<Uint8Array> {
   if (heicRgbaBuffer) {
     return new Uint8Array(heicRgbaBuffer);
+  }
+
+  // Fast lossless pure-Rust PNG decode when dimensions match target (no resize needed):
+  // bypasses premultiplied OffscreenCanvas 2D readback & Brave/Firefox canvas fingerprinting noise!
+  try {
+    const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    if (isPngSignature(head)) {
+      const pngBytes = new Uint8Array(await file.arrayBuffer());
+      return decode_png_rgba(pngBytes, targetWidth, targetHeight);
+    }
+  } catch (pngErr) {
+    // Dimension mismatch (downscaled PNG), APNG, or unusual PNG falls back seamlessly to native decode
+    console.debug('[optical.worker][pure-rust-png-fallback]', pngErr);
   }
 
   let bitmap: ImageBitmap | null = null;

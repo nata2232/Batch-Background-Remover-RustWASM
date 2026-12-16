@@ -6,14 +6,18 @@ import { CompareViewport } from './components/CompareViewport';
 import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
 import { RecoveryBanner } from './components/RecoveryBanner';
-import { BatchOrchestrator, DEFAULT_MATTING_SETTINGS } from './core/batchOrchestrator';
+import { BatchOrchestrator } from './core/batchOrchestrator';
 import { brushBufferStore } from './core/brushBufferStore';
 import { probeHardware } from './core/hardwareProbe';
 import { detectInitialLocale, persistLocale, t } from './core/i18n';
-import { InferenceBridge, InferenceWorkerError } from './core/inferenceBridge';
+import { InferenceBridge } from './core/inferenceBridge';
+import { loadInitialMattingSettings, persistMattingSettings } from './core/mattingStorage';
 import { getRuntimeAssetConfig } from './core/modelConfig';
-import { clearCachedModels, loadModelWithResume, ModelManagerError } from './core/modelManager';
-import { purgeJobSession, scanAndCleanBatchSessions } from './core/opfsSession';
+import {
+  purgeJobSession,
+  requestPersistentStorage,
+  scanAndCleanBatchSessions,
+} from './core/opfsSession';
 import { OpticalBridge, OpticalWorkerError } from './core/opticalBridge';
 import type {
   AutoModeReasonCode,
@@ -21,56 +25,20 @@ import type {
   BatchSnapshot,
   BrushPatchResult,
   BrushToolMode,
-  ExecutionProvider,
   ExportPreset,
   HardwareCapabilities,
   InspectBackdrop,
   Locale,
   MattingMode,
   MattingSettings,
-  ModelDownloadProgress,
-  ModelId,
   OpticalHealthReport,
   RecoverableBatchSession,
   ResolvedMattingMode,
 } from './core/types';
 import { DEFAULT_TRANSPARENT_PNG_PRESET, exportBatchItems } from './core/zipExporter';
+import { useModelLoader } from './hooks/useModelLoader';
 
 const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
-const MATTING_SETTINGS_STORAGE_KEY = 'bg_remover_matting_v1';
-
-function loadInitialMattingSettings(): MattingSettings {
-  try {
-    const raw = globalThis.localStorage?.getItem(MATTING_SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_MATTING_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<MattingSettings>;
-    const mode: MattingMode =
-      parsed.mode === 'auto' || parsed.mode === 'photo_ai' || parsed.mode === 'solid_graphic'
-        ? parsed.mode
-        : DEFAULT_MATTING_SETTINGS.mode;
-    const solidTolerance =
-      typeof parsed.solidTolerance === 'number' &&
-      parsed.solidTolerance >= 0.7 &&
-      parsed.solidTolerance <= 2.0
-        ? parsed.solidTolerance
-        : DEFAULT_MATTING_SETTINGS.solidTolerance;
-    const removeInteriorHoles =
-      typeof parsed.removeInteriorHoles === 'boolean'
-        ? parsed.removeInteriorHoles
-        : DEFAULT_MATTING_SETTINGS.removeInteriorHoles;
-    return { mode, solidTolerance, removeInteriorHoles };
-  } catch {
-    return DEFAULT_MATTING_SETTINGS;
-  }
-}
-
-function persistMattingSettings(settings: MattingSettings): void {
-  try {
-    globalThis.localStorage?.setItem(MATTING_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // Incognito / restricted storage safely ignored
-  }
-}
 
 interface LastExportSummary {
   filename: string;
@@ -113,15 +81,6 @@ export function App() {
   const [health, setHealth] = useState<OpticalHealthReport | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
   const [capabilities, setCapabilities] = useState<HardwareCapabilities | null>(null);
-  const [selectedModel, setSelectedModel] = useState<ModelId>('birefnet-lite');
-
-  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgress | null>(null);
-  const [loadedModelId, setLoadedModelId] = useState<ModelId | null>(null);
-  const [activeProvider, setActiveProvider] = useState<ExecutionProvider | null>(null);
-  const [lastModelLoadMs, setLastModelLoadMs] = useState<number | null>(null);
-  const [lastModelFromCache, setLastModelFromCache] = useState<boolean>(false);
-  const [modelErrorCode, setModelErrorCode] = useState<BatchErrorCode | null>(null);
-  const [isLoadingModel, setIsLoadingModel] = useState<boolean>(false);
 
   const [enablePass2, setEnablePass2] = useState<boolean>(true);
   const [preserveExistingAlpha, setPreserveExistingAlpha] = useState<boolean>(true);
@@ -144,9 +103,6 @@ export function App() {
   const opticalBridgeRef = useRef<OpticalBridge | null>(null);
   const orchestratorRef = useRef<BatchOrchestrator | null>(null);
   const capabilitiesRef = useRef<HardwareCapabilities | null>(null);
-  const selectedModelRef = useRef<ModelId>('birefnet-lite');
-  const loadedModelIdRef = useRef<ModelId | null>(null);
-  const activeProviderRef = useRef<ExecutionProvider | null>(null);
   const enablePass2Ref = useRef<boolean>(true);
   const preserveAlphaRef = useRef<boolean>(true);
   const mattingSettingsRef = useRef<MattingSettings>(mattingSettings);
@@ -155,64 +111,34 @@ export function App() {
   const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
 
+  const {
+    selectedModel,
+    selectedModelRef,
+    downloadProgress,
+    loadedModelId,
+    activeProvider,
+    lastModelLoadMs,
+    lastModelFromCache,
+    modelErrorCode,
+    isLoadingModel,
+    ensureModelLoaded,
+    syncDefaultModel,
+    syncActiveProvider,
+    resetLoadedState,
+    handleSelectModel,
+    handleClearCache,
+  } = useModelLoader({
+    assetConfig,
+    inferenceBridgeRef,
+    capabilitiesRef,
+  });
+
   const revokeCompareUrls = useCallback(() => {
     for (const url of compareUrlsRef.current) {
       URL.revokeObjectURL(url);
     }
     compareUrlsRef.current = [];
   }, []);
-
-  const ensureModelLoaded = useCallback(
-    async (targetModel: ModelId, forceReload = false): Promise<boolean> => {
-      if (!forceReload && loadedModelIdRef.current === targetModel && activeProviderRef.current) {
-        return true;
-      }
-      const bridge = inferenceBridgeRef.current;
-      const caps = capabilitiesRef.current;
-      if (!bridge || !caps) return false;
-
-      const asset =
-        targetModel === 'birefnet-lite'
-          ? RUNTIME_ASSET_CONFIG.birefnet
-          : RUNTIME_ASSET_CONFIG.cpuFallback;
-      setIsLoadingModel(true);
-      setModelErrorCode(null);
-
-      try {
-        const loaded = await loadModelWithResume(asset, {
-          useOpfsCache: !caps.isLowQuotaIncognito,
-          onProgress: (p) => setDownloadProgress(p),
-        });
-
-        const sessionInfo = await bridge.initModel({
-          modelId: targetModel,
-          modelBytes: loaded.bytes,
-          ortWasmBaseUrl: RUNTIME_ASSET_CONFIG.ortWasmBaseUrl,
-          preferredProvider: caps.preferredProvider,
-          crossOriginIsolated: caps.crossOriginIsolated,
-          threads: caps.hardwareConcurrency,
-        });
-
-        loadedModelIdRef.current = sessionInfo.modelId;
-        activeProviderRef.current = sessionInfo.activeProvider;
-        setLoadedModelId(sessionInfo.modelId);
-        setActiveProvider(sessionInfo.activeProvider);
-        setLastModelLoadMs(Math.round(loaded.elapsedMs));
-        setLastModelFromCache(loaded.fromCache);
-        return true;
-      } catch (err) {
-        const code: BatchErrorCode =
-          err instanceof ModelManagerError || err instanceof InferenceWorkerError
-            ? err.code
-            : 'MODEL_DOWNLOAD_FAILED';
-        setModelErrorCode(code);
-        return false;
-      } finally {
-        setIsLoadingModel(false);
-      }
-    },
-    [],
-  );
 
   useEffect(() => {
     let active = true;
@@ -232,8 +158,7 @@ export function App() {
       if (active) {
         setBatchSnapshot(snap);
         if (snap.activeProvider) {
-          activeProviderRef.current = snap.activeProvider;
-          setActiveProvider(snap.activeProvider);
+          syncActiveProvider(snap.activeProvider);
         }
       }
     });
@@ -251,17 +176,19 @@ export function App() {
       .then((caps) => {
         if (!active) return;
         capabilitiesRef.current = caps;
-        selectedModelRef.current = caps.defaultModel;
+        syncDefaultModel(caps.defaultModel);
         setCapabilities(caps);
-        setSelectedModel(caps.defaultModel);
         orchestrator.configureFromCapabilities(caps, {
           enablePass2: enablePass2Ref.current,
           preserveExistingAlpha: preserveAlphaRef.current,
           matting: mattingSettingsRef.current,
         });
+        if (!caps.isLowQuotaIncognito) {
+          void requestPersistentStorage();
+        }
       })
-      .catch(() => {
-        // Keep badge in checking state if probe fails unexpectedly
+      .catch((err) => {
+        console.warn('[App][hardware-probe]', err);
       });
 
     // Multi-tab safe OPFS startup scan & GC (skips locked tabs, surfaces < 2h interrupted jobs)
@@ -271,8 +198,8 @@ export function App() {
           setRecoverableSessions(scan.recoverable);
         }
       })
-      .catch(() => {
-        // Non-fatal in Incognito or OPFS-restricted browsers
+      .catch((err) => {
+        console.warn('[App][opfs-scan]', err);
       });
 
     return () => {
@@ -287,35 +214,18 @@ export function App() {
       inferenceBridgeRef.current = null;
       opticalBridgeRef.current = null;
     };
-  }, [ensureModelLoaded, revokeCompareUrls]);
+  }, [
+    ensureModelLoaded,
+    revokeCompareUrls,
+    selectedModelRef,
+    syncActiveProvider,
+    syncDefaultModel,
+  ]);
 
   const handleToggleLocale = () => {
     const next: Locale = locale === 'en' ? 'vi' : 'en';
     setLocale(next);
     persistLocale(next);
-  };
-
-  const handleSelectModel = (model: ModelId) => {
-    selectedModelRef.current = model;
-    setSelectedModel(model);
-    if (loadedModelIdRef.current !== model) {
-      loadedModelIdRef.current = null;
-      activeProviderRef.current = null;
-      setLoadedModelId(null);
-      setActiveProvider(null);
-    }
-  };
-
-  const handleClearCache = async () => {
-    await clearCachedModels();
-    loadedModelIdRef.current = null;
-    activeProviderRef.current = null;
-    setLoadedModelId(null);
-    setActiveProvider(null);
-    setDownloadProgress(null);
-    setLastModelLoadMs(null);
-    setLastModelFromCache(false);
-    setModelErrorCode(null);
   };
 
   const handleTogglePass2 = (next: boolean) => {
@@ -413,10 +323,7 @@ export function App() {
     if (!orch || !bridge) return;
     await orch.recoverFromDeviceLost(async () => {
       bridge.terminate();
-      loadedModelIdRef.current = null;
-      activeProviderRef.current = null;
-      setLoadedModelId(null);
-      setActiveProvider(null);
+      resetLoadedState();
       return ensureModelLoaded(selectedModelRef.current, true);
     });
   };

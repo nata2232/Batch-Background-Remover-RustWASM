@@ -59,9 +59,14 @@ export function extractModelPrefix(filename: string): string {
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  // Digest existing ArrayBuffer directly when view spans the whole buffer (-97 MiB peak copy!)
+  const bufferToHash =
+    data.buffer instanceof ArrayBuffer &&
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength
+      ? data.buffer
+      : data.slice().buffer;
+  const digest = await crypto.subtle.digest('SHA-256', bufferToHash);
   const bytes = new Uint8Array(digest);
   let hex = '';
   for (const byte of bytes) {
@@ -278,12 +283,16 @@ export async function loadModelWithResume(
           valid = actualSha === asset.sha256;
         }
         if (valid) {
-          const out = new Uint8Array(cached.byteLength);
-          out.set(cached);
+          const outBuffer =
+            cached.buffer instanceof ArrayBuffer &&
+            cached.byteOffset === 0 &&
+            cached.byteLength === cached.buffer.byteLength
+              ? cached.buffer
+              : cached.slice().buffer;
           emitProgress({
             stage: 'ready',
-            loadedBytes: out.byteLength,
-            totalBytes: out.byteLength,
+            loadedBytes: cached.byteLength,
+            totalBytes: cached.byteLength,
             percent: 100,
             fromCache: true,
             attempt: 0,
@@ -291,7 +300,7 @@ export async function loadModelWithResume(
           return {
             modelId: asset.id,
             filename,
-            bytes: out.buffer,
+            bytes: outBuffer,
             fromCache: true,
             elapsedMs: performance.now() - startedAt,
             networkBytes: 0,
@@ -371,6 +380,10 @@ export async function loadModelWithResume(
         networkBytes += buf.byteLength;
       } else {
         const reader = response.body.getReader();
+        const PART_CHECKPOINT_STEP_BYTES = 16 * 1024 * 1024;
+        const PROGRESS_THROTTLE_MS = 120;
+        let lastCheckpointBytes = receivedLen;
+        let lastProgressAt = 0;
         try {
           while (true) {
             const { done, value } = await reader.read();
@@ -379,22 +392,39 @@ export async function loadModelWithResume(
               chunks.push(value);
               receivedLen += value.byteLength;
               networkBytes += value.byteLength;
-              emitProgress({
-                stage: 'downloading',
-                loadedBytes: receivedLen,
-                totalBytes,
-                percent:
-                  totalBytes > 0 ? Math.min(99, Math.round((receivedLen / totalBytes) * 100)) : 0,
-                fromCache: false,
-                attempt,
-              });
+              const now = performance.now();
+              if (now - lastProgressAt >= PROGRESS_THROTTLE_MS) {
+                lastProgressAt = now;
+                emitProgress({
+                  stage: 'downloading',
+                  loadedBytes: receivedLen,
+                  totalBytes,
+                  percent:
+                    totalBytes > 0 ? Math.min(99, Math.round((receivedLen / totalBytes) * 100)) : 0,
+                  fromCache: false,
+                  attempt,
+                });
+              }
+              // Persist incremental `.part` checkpoints every 16 MiB so closing a tab mid-download
+              // still resumes cleanly via HTTP Range on next visit.
+              if (store && receivedLen - lastCheckpointBytes >= PART_CHECKPOINT_STEP_BYTES) {
+                lastCheckpointBytes = receivedLen;
+                const snapshot = concatUint8Arrays(chunks, receivedLen);
+                chunks.length = 0;
+                chunks.push(snapshot);
+                await store.writePartial(filename, snapshot).catch((cpErr) => {
+                  console.warn(`[modelManager][part-checkpoint:${filename}]`, cpErr);
+                });
+              }
             }
           }
         } catch (streamErr) {
           // Persist partial bytes received so next attempt resumes cleanly via Range
           partialBytes = concatUint8Arrays(chunks, receivedLen);
           if (store && partialBytes.byteLength > 0) {
-            await store.writePartial(filename, partialBytes).catch(() => {});
+            await store.writePartial(filename, partialBytes).catch((partErr) => {
+              console.warn(`[modelManager][part-save:${filename}]`, partErr);
+            });
           }
           throw streamErr;
         } finally {
@@ -405,7 +435,9 @@ export async function loadModelWithResume(
       partialBytes = concatUint8Arrays(chunks, receivedLen);
       if (totalBytes > 0 && partialBytes.byteLength < totalBytes) {
         if (store) {
-          await store.writePartial(filename, partialBytes).catch(() => {});
+          await store.writePartial(filename, partialBytes).catch((partErr) => {
+            console.warn(`[modelManager][part-incomplete:${filename}]`, partErr);
+          });
         }
         throw new Error(
           `Incomplete stream (${partialBytes.byteLength}/${totalBytes} bytes received)`,
@@ -426,7 +458,9 @@ export async function loadModelWithResume(
         if (actualSha !== asset.sha256) {
           partialBytes = new Uint8Array(0);
           if (store) {
-            await store.deleteEntry(`${filename}.part`).catch(() => {});
+            await store.deleteEntry(`${filename}.part`).catch((delErr) => {
+              console.warn(`[modelManager][part-delete:${filename}]`, delErr);
+            });
           }
           throw new ModelManagerError(
             'MODEL_DOWNLOAD_FAILED',
@@ -436,24 +470,34 @@ export async function loadModelWithResume(
       }
 
       // Persist verified model to OPFS (or keep in session memory cache for Incognito)
+      let storedInSessionCache = false;
       if (store) {
         try {
           await store.commitComplete(filename, partialBytes, extractModelPrefix(filename));
         } catch (persistErr) {
           console.warn('[modelManager][opfs-commit]', persistErr);
           sessionMemoryCache.set(filename, partialBytes);
+          storedInSessionCache = true;
         }
       } else {
         sessionMemoryCache.set(filename, partialBytes);
+        storedInSessionCache = true;
       }
 
-      const out = new Uint8Array(partialBytes.byteLength);
-      out.set(partialBytes);
+      // Avoid duplicating 97 MiB when OPFS persisted cleanly; only copy when sessionMemoryCache retains it
+      const outBuffer = storedInSessionCache
+        ? partialBytes.slice().buffer
+        : partialBytes.buffer instanceof ArrayBuffer &&
+            partialBytes.byteOffset === 0 &&
+            partialBytes.byteLength === partialBytes.buffer.byteLength
+          ? partialBytes.buffer
+          : partialBytes.slice().buffer;
+      const outByteLength = partialBytes.byteLength;
 
       emitProgress({
         stage: 'ready',
-        loadedBytes: out.byteLength,
-        totalBytes: out.byteLength,
+        loadedBytes: outByteLength,
+        totalBytes: outByteLength,
         percent: 100,
         fromCache: false,
         attempt,
@@ -462,7 +506,7 @@ export async function loadModelWithResume(
       return {
         modelId: asset.id,
         filename,
-        bytes: out.buffer,
+        bytes: outBuffer,
         fromCache: false,
         elapsedMs: performance.now() - startedAt,
         networkBytes,

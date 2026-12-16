@@ -1,0 +1,685 @@
+//! Wall-stopped Narrow-Band Multi-Source BFS, Deep-Core & Medial-Axis Ridge RGB Propagation
+//! (`BandCoreMap` in-place), Exact 2-Color Core-Guided Unmixing (`B -> F_core`), JPEG DCT Gibbs
+//! dark ringing suppression, and Outer Boundary Halo-Dust Cleanup.
+
+use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32, UnmixContext};
+use super::{
+    band_step_of, is_band_or_wall, SolidPresetParams, STATE_BAND_MAX, STATE_BG, STATE_FG,
+    STATE_WALL_BASE,
+};
+
+const UNMIX_RECOVER_ALPHA_MIN: f32 = 0.05;
+const SOLID_WALL_ALPHA_THRESH: f32 = 0.92;
+const TWO_COLOR_RESIDUAL_MAX_SQ: f32 = 44.0 * 44.0;
+const TWO_COLOR_VEC_MIN_SQ: f32 = 20.0 * 20.0;
+
+/// Compact open-addressed power-of-two map storing discovered `F_core` RGB strictly for
+/// narrow-band pixels (`band_nodes`, typically 1–5% of image area), eliminating the full-frame
+/// 144 MB `out_rgba` duplicate buffer at 36 MP while preserving O(1) lookup speed.
+struct BandCoreMap {
+    keys: Vec<u32>,
+    vals: Vec<[u8; 3]>,
+    mask: usize,
+}
+
+impl BandCoreMap {
+    const EMPTY: u32 = u32::MAX;
+
+    fn with_expected_len(expected_nodes: usize) -> Self {
+        let cap = expected_nodes
+            .saturating_mul(2)
+            .max(64)
+            .next_power_of_two();
+        Self {
+            keys: vec![Self::EMPTY; cap],
+            vals: vec![[0, 0, 0]; cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_slot(&self, key: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B1) as usize) & self.mask
+    }
+
+    #[inline(always)]
+    fn contains(&self, key: u32) -> bool {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return true;
+            }
+            if k == Self::EMPTY {
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, key: u32) -> Option<[u8; 3]> {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return Some(self.vals[slot]);
+            }
+            if k == Self::EMPTY {
+                return None;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert_if_absent(&mut self, key: u32, rgb: [u8; 3]) -> bool {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return false;
+            }
+            if k == Self::EMPTY {
+                self.keys[slot] = key;
+                self.vals[slot] = rgb;
+                return true;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CoreNode {
+    idx: u32,
+    rgb: [u8; 3],
+    step: u8,
+}
+
+#[inline(always)]
+fn seed_band_pixel(
+    ni: usize,
+    state: &mut [u8],
+    band_queue: &mut Vec<u32>,
+    band_nodes: &mut Vec<u32>,
+) {
+    if state[ni] != STATE_FG {
+        return;
+    }
+    state[ni] = 1;
+    band_queue.push(ni as u32);
+    band_nodes.push(ni as u32);
+}
+
+#[inline(always)]
+fn is_solid_wall_pixel(px: [u8; 4], unmix: &UnmixContext, bg_i32: [i32; 3]) -> bool {
+    let d2 = rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32);
+    if d2 >= 130 * 130 {
+        if unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
+            || rgb_chroma_u8(px[0], px[1], px[2]) >= 60
+        {
+            return true;
+        }
+    } else if px[0] <= 18
+        && px[1] <= 18
+        && px[2] <= 22
+        && unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
+    {
+        return true;
+    }
+    false
+}
+
+#[inline(always)]
+fn deep_fg_seed_rgb(
+    ni: usize,
+    state: &[u8],
+    pixels: &[[u8; 4]],
+    bg_i32: [i32; 3],
+) -> Option<[u8; 3]> {
+    if state[ni] != STATE_FG {
+        return None;
+    }
+    let p = pixels[ni];
+    if rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32) >= 400 {
+        Some([p[0], p[1], p[2]])
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn seed_phase4c_medial_ridge(
+    band_nodes: &[u32],
+    width: usize,
+    height: usize,
+    state: &[u8],
+    pixels: &[[u8; 4]],
+    band_cores: &mut BandCoreMap,
+    bg_i32: [i32; 3],
+    unmix: &UnmixContext,
+    enforce_chroma_guard: bool,
+    pastel_chroma_u8: u8,
+    pastel_dist_sq: i32,
+    cq: &mut Vec<CoreNode>,
+) {
+    for &idx_u32 in band_nodes {
+        let idx = idx_u32 as usize;
+        let cur_step = band_step_of(state[idx]);
+        if cur_step < 2 || band_cores.contains(idx_u32) {
+            continue;
+        }
+        let p = pixels[idx];
+        let d2 = rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32);
+        let distinct_chroma =
+            enforce_chroma_guard && rgb_chroma_u8(p[0], p[1], p[2]) > pastel_chroma_u8;
+        let strong_neutral_contrast =
+            d2 >= pastel_dist_sq && unmix.alpha_unmix_u8(p[0], p[1], p[2]) >= 0.30;
+        if !(strong_neutral_contrast || (distinct_chroma && d2 >= 400)) {
+            continue;
+        }
+
+        let y = idx / width;
+        let x = idx - y * width;
+        let mut max_nb_d2 = d2;
+        let mut nb_allows_ridge = |ni: usize| -> bool {
+            let nst = state[ni];
+            if nst == STATE_FG || nst >= STATE_WALL_BASE {
+                return false;
+            }
+            if nst != STATE_BG {
+                if nst > cur_step {
+                    return false;
+                }
+                let np = pixels[ni];
+                let nd2 = rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32);
+                if nd2 > max_nb_d2 {
+                    max_nb_d2 = nd2;
+                }
+            }
+            true
+        };
+        let is_local_ridge = (y == 0 || nb_allows_ridge(idx - width))
+            && (y + 1 >= height || nb_allows_ridge(idx + width))
+            && (x == 0 || nb_allows_ridge(idx - 1))
+            && (x + 1 >= width || nb_allows_ridge(idx + 1));
+
+        if is_local_ridge && d2 * 10 >= max_nb_d2 * 7 {
+            let rgb = [p[0], p[1], p[2]];
+            band_cores.insert_if_absent(idx_u32, rgb);
+            cq.push(CoreNode {
+                idx: idx_u32,
+                rgb,
+                step: 1,
+            });
+        }
+    }
+}
+
+/// Runs Phases 3–6 (Narrow-Band BFS, Deep-Core & Ridge RGB Discovery, In-Place 2-Color
+/// Core-Guided Unmixing, and Outer Boundary Halo-Dust Cleanup) directly on `rgba`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_narrow_band_unmix_in_place(
+    rgba: &mut [u8],
+    coarse_alpha: &[u8],
+    width: usize,
+    height: usize,
+    state: &mut [u8],
+    bg_spans: Vec<(u32, u32, u32, u8)>,
+    interior_bg_pixels: Vec<u32>,
+    bg: [f32; 3],
+    bg_i32: [i32; 3],
+    unmix: UnmixContext,
+    preset: SolidPresetParams,
+    scale: f32,
+    tight_bg_tol: f32,
+    enforce_chroma_guard: bool,
+    pastel_chroma_u8: u8,
+) -> Vec<u8> {
+    let n = width * height;
+    if n == 0 || rgba.len() != n * 4 || coarse_alpha.len() != n || state.len() != n {
+        return coarse_alpha.to_vec();
+    }
+    let state = &mut state[..n];
+    let coarse_alpha = &coarse_alpha[..n];
+    let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba);
+
+    let mut band_queue: Vec<u32> = Vec::with_capacity((width + height) * 8);
+    let mut band_nodes: Vec<u32> = Vec::with_capacity((width + height) * 16);
+
+    // Phase 3: Seed Wall-Stopped Narrow-Band Multi-Source BFS from BG span perimeters & interior holes
+    for &(y_u32, xl_u32, xr_u32, flags) in &bg_spans {
+        let y = y_u32 as usize;
+        let xl = xl_u32 as usize;
+        let xr = xr_u32 as usize;
+        let row = y * width;
+
+        if (flags & 1) != 0 {
+            seed_band_pixel(row + xl - 1, state, &mut band_queue, &mut band_nodes);
+        }
+        if (flags & 2) != 0 {
+            seed_band_pixel(row + xr + 1, state, &mut band_queue, &mut band_nodes);
+        }
+        if (flags & 4) != 0 {
+            let up_row = row - width;
+            for x in xl..=xr {
+                if state[up_row + x] == STATE_FG {
+                    seed_band_pixel(up_row + x, state, &mut band_queue, &mut band_nodes);
+                }
+            }
+        }
+        if (flags & 8) != 0 {
+            let dn_row = row + width;
+            for x in xl..=xr {
+                if state[dn_row + x] == STATE_FG {
+                    seed_band_pixel(dn_row + x, state, &mut band_queue, &mut band_nodes);
+                }
+            }
+        }
+    }
+    drop(bg_spans);
+
+    for &h_idx in &interior_bg_pixels {
+        let idx = h_idx as usize;
+        let y = idx / width;
+        let x = idx - y * width;
+        if y > 0 {
+            seed_band_pixel(idx - width, state, &mut band_queue, &mut band_nodes);
+        }
+        if y + 1 < height {
+            seed_band_pixel(idx + width, state, &mut band_queue, &mut band_nodes);
+        }
+        if x > 0 {
+            seed_band_pixel(idx - 1, state, &mut band_queue, &mut band_nodes);
+        }
+        if x + 1 < width {
+            seed_band_pixel(idx + 1, state, &mut band_queue, &mut band_nodes);
+        }
+    }
+    drop(interior_bg_pixels);
+
+    let band_px = ((4.5 * scale).ceil() as u8)
+        .saturating_add(preset.choke_steps)
+        .min(STATE_BAND_MAX);
+
+    let mut b_head = 0usize;
+    while b_head < band_queue.len() {
+        let idx = band_queue[b_head] as usize;
+        b_head += 1;
+        let cur_step = state[idx];
+        let nd = cur_step + 1;
+        if nd > band_px {
+            continue;
+        }
+        let cur_px = pixels[idx];
+        if cur_step >= 2 && is_solid_wall_pixel(cur_px, &unmix, bg_i32) {
+            state[idx] = STATE_WALL_BASE + cur_step;
+            continue;
+        }
+
+        let y = idx / width;
+        let x = idx - y * width;
+
+        let mut try_visit = |ni: usize| {
+            if state[ni] == STATE_FG {
+                let px = pixels[ni];
+                if nd >= 2 && is_solid_wall_pixel(px, &unmix, bg_i32) {
+                    state[ni] = STATE_WALL_BASE + nd;
+                    band_nodes.push(ni as u32);
+                } else {
+                    state[ni] = nd;
+                    band_queue.push(ni as u32);
+                    band_nodes.push(ni as u32);
+                }
+            }
+        };
+
+        if y > 0 {
+            try_visit(idx - width);
+        }
+        if y + 1 < height {
+            try_visit(idx + width);
+        }
+        if x > 0 {
+            try_visit(idx - 1);
+        }
+        if x + 1 < width {
+            try_visit(idx + 1);
+        }
+    }
+    drop(band_queue);
+
+    // Phase 4: Compact `BandCoreMap` for narrow-band `F_core` discovery (avoids 144 MB copy!)
+    let mut band_cores = BandCoreMap::with_expected_len(band_nodes.len());
+    let max_core_prop = band_px.saturating_add(3);
+    let mut cq: Vec<CoreNode> = Vec::with_capacity(band_nodes.len().max(1024));
+
+    // Phase 4a: Seed from deep interior `STATE_FG` pixels distinct from BG (`dist >= 20`)
+    for &idx_u32 in &band_nodes {
+        if band_cores.contains(idx_u32) {
+            continue;
+        }
+        let idx = idx_u32 as usize;
+        let y = idx / width;
+        let x = idx - y * width;
+
+        let seed_opt = (y > 0)
+            .then(|| deep_fg_seed_rgb(idx - width, state, pixels, bg_i32))
+            .flatten()
+            .or_else(|| {
+                (y + 1 < height)
+                    .then(|| deep_fg_seed_rgb(idx + width, state, pixels, bg_i32))
+                    .flatten()
+            })
+            .or_else(|| {
+                (x > 0)
+                    .then(|| deep_fg_seed_rgb(idx - 1, state, pixels, bg_i32))
+                    .flatten()
+            })
+            .or_else(|| {
+                (x + 1 < width)
+                    .then(|| deep_fg_seed_rgb(idx + 1, state, pixels, bg_i32))
+                    .flatten()
+            });
+
+        if let Some(rgb) = seed_opt {
+            band_cores.insert_if_absent(idx_u32, rgb);
+            cq.push(CoreNode {
+                idx: idx_u32,
+                rgb,
+                step: 1,
+            });
+        }
+    }
+
+    // Phase 4b: Seed from solid ink walls (`STATE_WALL`) for thin strokes with no `STATE_FG` core
+    for &idx_u32 in &band_nodes {
+        let idx = idx_u32 as usize;
+        if state[idx] >= STATE_WALL_BASE && !band_cores.contains(idx_u32) {
+            let p = pixels[idx];
+            let rgb = [p[0], p[1], p[2]];
+            band_cores.insert_if_absent(idx_u32, rgb);
+            cq.push(CoreNode {
+                idx: idx_u32,
+                rgb,
+                step: 1,
+            });
+        }
+    }
+
+    let mut c_head = 0usize;
+    while c_head < cq.len() {
+        let node = cq[c_head];
+        c_head += 1;
+        if node.step >= max_core_prop {
+            continue;
+        }
+        let idx = node.idx as usize;
+        let y = idx / width;
+        let x = idx - y * width;
+        let next_step = node.step + 1;
+
+        let mut expand = |ni: usize| {
+            let ni_u32 = ni as u32;
+            if is_band_or_wall(state[ni]) && band_cores.insert_if_absent(ni_u32, node.rgb) {
+                cq.push(CoreNode {
+                    idx: ni_u32,
+                    rgb: node.rgb,
+                    step: next_step,
+                });
+            }
+        };
+
+        if y > 0 {
+            expand(idx - width);
+        }
+        if y + 1 < height {
+            expand(idx + width);
+        }
+        if x > 0 {
+            expand(idx - 1);
+        }
+        if x + 1 < width {
+            expand(idx + 1);
+        }
+    }
+
+    // Phase 4c: Thin Pastel / Un-outlined Soft-Color Medial-Axis Ridge Fallback
+    let pastel_dist_sq = ((tight_bg_tol * 1.6).max(26.0)).powi(2) as i32;
+    let pastel_start = cq.len();
+    seed_phase4c_medial_ridge(
+        &band_nodes,
+        width,
+        height,
+        state,
+        pixels,
+        &mut band_cores,
+        bg_i32,
+        &unmix,
+        enforce_chroma_guard,
+        pastel_chroma_u8,
+        pastel_dist_sq,
+        &mut cq,
+    );
+    let mut p_head = pastel_start;
+    while p_head < cq.len() {
+        let node = cq[p_head];
+        p_head += 1;
+        if node.step >= max_core_prop {
+            continue;
+        }
+        let idx = node.idx as usize;
+        let y = idx / width;
+        let x = idx - y * width;
+        let next_step = node.step + 1;
+
+        let mut expand = |ni: usize| {
+            let ni_u32 = ni as u32;
+            if is_band_or_wall(state[ni]) && band_cores.insert_if_absent(ni_u32, node.rgb) {
+                cq.push(CoreNode {
+                    idx: ni_u32,
+                    rgb: node.rgb,
+                    step: next_step,
+                });
+            }
+        };
+
+        if y > 0 {
+            expand(idx - width);
+        }
+        if y + 1 < height {
+            expand(idx + width);
+        }
+        if x > 0 {
+            expand(idx - 1);
+        }
+        if x + 1 < width {
+            expand(idx + 1);
+        }
+    }
+    drop(cq);
+
+    // Phase 5: In-place Finalization + Exact 2-Color Core-Guided Alpha Projection (`B -> F_core`)
+    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(rgba);
+    let mut out_alpha = vec![0u8; n];
+
+    for y in 0..height {
+        let row = y * width;
+        let row_st = &state[row..row + width];
+        let mut x = 0usize;
+        while x < width {
+            if row_st[x] == STATE_BG {
+                let x0 = x;
+                x += 1;
+                while x + 8 <= width && row_st[x..x + 8] == [STATE_BG; 8] {
+                    x += 8;
+                }
+                while x < width && row_st[x] == STATE_BG {
+                    x += 1;
+                }
+                out_px[row + x0..row + x].fill([0, 0, 0, 0]);
+            } else if row_st[x] == STATE_FG {
+                let x0 = x;
+                x += 1;
+                while x + 8 <= width && row_st[x..x + 8] == [STATE_FG; 8] {
+                    x += 8;
+                }
+                while x < width && row_st[x] == STATE_FG {
+                    x += 1;
+                }
+                out_alpha[row + x0..row + x].fill(255);
+                for px in &mut out_px[row + x0..row + x] {
+                    px[3] = 255;
+                }
+            } else {
+                x += 1;
+            }
+        }
+    }
+
+    let choke_f = f32::from(preset.choke_steps);
+    let inner_start = (2.5 * scale).max(choke_f + 2.0);
+    let inner_span = (f32::from(band_px) - inner_start).max(1.0);
+
+    for &idx_u32 in &band_nodes {
+        let i = idx_u32 as usize;
+        let [sr, sg, sb, _] = out_px[i];
+        let core_opt = band_cores.get(idx_u32);
+        let d_f = f32::from(band_step_of(state[i]));
+        let ai_a = coarse_alpha[i];
+
+        let eff_low_clip = (preset.low_clip + if ai_a < 80 { 0.05 } else { 0.0 }).min(0.42);
+        let inv_clip_span = 1.0 / (1.0 - eff_low_clip).max(1e-4);
+
+        let mut used_two_color = false;
+        let mut raw_alpha = 0.0f32;
+        let mut pure_core_rgb = [sr, sg, sb];
+
+        if let Some(core_rgb) = core_opt {
+            let fr = f32::from(core_rgb[0]);
+            let fg = f32::from(core_rgb[1]);
+            let fb = f32::from(core_rgb[2]);
+            let vr = fr - bg[0];
+            let vg = fg - bg[1];
+            let vb = fb - bg[2];
+            let v_len_sq = vr * vr + vg * vg + vb * vb;
+
+            if v_len_sq >= TWO_COLOR_VEC_MIN_SQ {
+                let dr = f32::from(sr) - bg[0];
+                let dg = f32::from(sg) - bg[1];
+                let db = f32::from(sb) - bg[2];
+                let dot_pv = dr * vr + dg * vg + db * vb;
+                let t = (dot_pv / v_len_sq).clamp(0.0, 1.0);
+
+                let rr = dr - t * vr;
+                let rg = dg - t * vg;
+                let rb = db - t * vb;
+                let res_sq = rr * rr + rg * rg + rb * rb;
+
+                let res_limit_sq = if dot_pv > 0.0 && d_f <= 2.0 {
+                    if t < 0.25 {
+                        (v_len_sq * 0.08).clamp(TWO_COLOR_RESIDUAL_MAX_SQ, 4900.0)
+                    } else {
+                        (v_len_sq * 0.05).clamp(TWO_COLOR_RESIDUAL_MAX_SQ, 3600.0)
+                    }
+                } else {
+                    TWO_COLOR_RESIDUAL_MAX_SQ
+                };
+
+                if res_sq <= res_limit_sq {
+                    used_two_color = true;
+                    raw_alpha = t;
+                    pure_core_rgb = core_rgb;
+                } else if d_f <= 2.0 && dot_pv < 0.0 {
+                    let p_len_sq = dr * dr + dg * dg + db * db;
+                    let gibbs_cap_sq = if v_len_sq >= 210.0 * 210.0 {
+                        (v_len_sq * 0.09).min(5200.0)
+                    } else {
+                        (v_len_sq * 0.045).min(3850.0)
+                    };
+                    if p_len_sq <= gibbs_cap_sq {
+                        used_two_color = true;
+                        raw_alpha = 0.0;
+                    }
+                }
+            }
+        }
+
+        if !used_two_color {
+            raw_alpha = unmix.alpha_unmix_u8(sr, sg, sb);
+        }
+
+        let a_clipped = ((raw_alpha - eff_low_clip) * inv_clip_span).clamp(0.0, 1.0);
+        let mut a_val = a_clipped.powf(preset.gamma);
+
+        if preset.choke_steps > 0 && raw_alpha < 0.80 {
+            let choke_att = ((d_f - choke_f * 0.65) / (choke_f * 0.85 + 1.0)).clamp(0.0, 1.0);
+            a_val *= choke_att;
+        }
+
+        if d_f > inner_start && ((!used_two_color && raw_alpha > 0.32) || raw_alpha > 0.50) {
+            let release_w = ((d_f - inner_start) / inner_span).clamp(0.0, 1.0);
+            a_val = a_val * (1.0 - release_w) + release_w;
+        }
+
+        let a_u8 = (a_val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        out_alpha[i] = a_u8;
+
+        if a_u8 == 0 {
+            out_px[i] = [0, 0, 0, 0];
+        } else if used_two_color {
+            if raw_alpha < 0.96 || a_u8 < 252 {
+                out_px[i] = [pure_core_rgb[0], pure_core_rgb[1], pure_core_rgb[2], a_u8];
+            } else {
+                out_px[i] = [sr, sg, sb, a_u8];
+            }
+        } else if a_u8 == 255 {
+            out_px[i] = [sr, sg, sb, 255];
+        } else {
+            let a_f = f32::from(a_u8) / 255.0;
+            let inv_a = 1.0 - a_f;
+            let inv_denom = 1.0 / a_f.max(UNMIX_RECOVER_ALPHA_MIN);
+            let ur = ((f32::from(sr) - inv_a * bg[0]) * inv_denom)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let ug = ((f32::from(sg) - inv_a * bg[1]) * inv_denom)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let ub = ((f32::from(sb) - inv_a * bg[2]) * inv_denom)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            out_px[i] = [ur, ug, ub, a_u8];
+        }
+    }
+    drop(band_cores);
+
+    // Phase 6: Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (`band_nodes` ONLY, < 1ms)
+    for &idx_u32 in &band_nodes {
+        let i = idx_u32 as usize;
+        let a = out_alpha[i];
+        if a == 0 || a >= 110 {
+            continue;
+        }
+        let y = i / width;
+        let x = i - y * width;
+        let touches_zero = (y > 0 && out_alpha[i - width] == 0)
+            || (y + 1 < height && out_alpha[i + width] == 0)
+            || (x > 0 && out_alpha[i - 1] == 0)
+            || (x + 1 < width && out_alpha[i + 1] == 0);
+        if !touches_zero {
+            continue;
+        }
+        let has_solid_neighbor = (y > 0 && out_alpha[i - width] >= 165)
+            || (y + 1 < height && out_alpha[i + width] >= 165)
+            || (x > 0 && out_alpha[i - 1] >= 165)
+            || (x + 1 < width && out_alpha[i + 1] >= 165);
+        if !has_solid_neighbor {
+            out_alpha[i] = 0;
+            out_px[i] = [0, 0, 0, 0];
+        }
+    }
+
+    out_alpha
+}

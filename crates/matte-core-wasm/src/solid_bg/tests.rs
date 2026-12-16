@@ -1,0 +1,611 @@
+use super::*;
+
+#[test]
+fn detects_uniform_solid_and_textured_canvas_but_rejects_busy_photo() {
+    let w = 64usize;
+    let h = 64usize;
+
+    let mut solid = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if (16..48).contains(&x) && (16..48).contains(&y) {
+                solid[i..i + 4].copy_from_slice(&[240, 120, 30, 255]);
+            } else {
+                solid[i..i + 4].copy_from_slice(&[39, 50, 66, 255]);
+            }
+        }
+    }
+    let prof_solid = analyze_border_background(&solid, w, h);
+    assert!(prof_solid.is_uniform_bg);
+    assert!((prof_solid.bg_rgb[0] - 39.0).abs() <= 1.0);
+
+    let mut canvas = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let weave: i16 = if (x + y) % 2 == 0 { 5 } else { -5 };
+            let v = (235i16 + weave) as u8;
+            canvas[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let prof_canvas = analyze_border_background(&canvas, w, h);
+    assert!(prof_canvas.is_uniform_bg);
+
+    let mut photo = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            photo[i..i + 4].copy_from_slice(&[
+                ((x * 4) % 255) as u8,
+                ((y * 4) % 255) as u8,
+                (((x + y) * 3) % 255) as u8,
+                255,
+            ]);
+        }
+    }
+    let prof_photo = analyze_border_background(&photo, w, h);
+    assert!(!prof_photo.is_uniform_bg);
+}
+
+#[test]
+fn preserves_sealed_white_subject_on_offwhite_canvas_and_cuts_outer_blob_plus_ai_letter_hole() {
+    let w = 80usize;
+    let h = 80usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let n = if (x + y) % 2 == 0 { 238u8 } else { 232u8 };
+            rgba[i..i + 4].copy_from_slice(&[n, n, n, 255]);
+        }
+    }
+
+    for y in 10..70 {
+        for x in 10..55 {
+            coarse_ai[y * w + x] = 255;
+        }
+    }
+
+    // Draw sealed white duck (x=20..44, y=20..60) with solid 3px pure-black outline
+    for y in 20..60 {
+        for x in 20..44 {
+            let i = (y * w + x) * 4;
+            let on_outline = !(23..41).contains(&x) || !(23..57).contains(&y);
+            if on_outline {
+                rgba[i..i + 4].copy_from_slice(&[4, 4, 4, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[236, 236, 236, 255]);
+            }
+        }
+    }
+
+    // Draw letter 'O' (x=60..74, y=20..36) with black stroke & canvas counter where AI says alpha=0
+    for y in 20..36 {
+        for x in 60..74 {
+            let i = (y * w + x) * 4;
+            let on_ring = !(63..71).contains(&x) || !(23..33).contains(&y);
+            if on_ring {
+                rgba[i..i + 4].copy_from_slice(&[4, 4, 4, 255]);
+                coarse_ai[y * w + x] = 255;
+            } else {
+                coarse_ai[y * w + x] = 0;
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+
+    let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig::default(),
+    );
+
+    assert_eq!(out_alpha[14 * w + 14], 0);
+    assert_eq!(out_alpha[40 * w + 32], 255);
+    assert!(out_alpha[21 * w + 67] >= 240);
+    assert_eq!(out_alpha[28 * w + 67], 0);
+}
+
+#[test]
+fn protects_cream_duck_wing_and_unoutlined_pastel_even_on_tight_with_ai_miss_and_inner_holes_on() {
+    // Exact regression test for the straw-hat duck screenshot:
+    // - Background: pure white [255, 255, 255]
+    // - Sealed cream right wing: [236, 223, 204] inside black outline, where AI mistakenly gave alpha = 0!
+    // - Trapped pure-white gap between hat & leaf: [253, 253, 252] inside black outline (AI = 255)
+    // - Un-outlined thin pastel cream/yellow shape: [242, 230, 198] directly touching white BG (AI = 0)
+    let w = 96usize;
+    let h = 96usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+
+    // 1. Sealed cream duck wing at x=12..34, y=20..50 (AI mistakenly says 0!)
+    for y in 20..50 {
+        for x in 12..34 {
+            let i = (y * w + x) * 4;
+            let outline = !(15..31).contains(&x) || !(23..47).contains(&y);
+            if outline {
+                rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[236, 223, 204, 255]);
+            }
+        }
+    }
+
+    // 2. Trapped pure-white gap at x=42..64, y=20..42 (AI mistakenly says 255!)
+    for y in 20..42 {
+        for x in 42..64 {
+            let i = (y * w + x) * 4;
+            coarse_ai[y * w + x] = 255;
+            let outline = !(45..61).contains(&x) || !(23..39).contains(&y);
+            if outline {
+                rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[253, 253, 252, 255]);
+            }
+        }
+    }
+
+    // 3. Un-outlined thin pastel ribbon directly on white BG at x=70..84, y=20..50 (AI says 0!)
+    for y in 20..50 {
+        for x in 70..84 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[242, 230, 198, 255]);
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+
+    // Run with MOST aggressive settings: Tight (`1.7`) + `remove_all_interior_holes = true`!
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.7,
+            remove_all_interior_holes: true,
+        },
+    );
+
+    // 1. Cream duck wing MUST remain 100% solid opaque with exact original cream RGB!
+    let wing_idx = 35 * w + 23;
+    assert_eq!(out_alpha[wing_idx], 255, "cream wing must NEVER be erased!");
+    assert_eq!(&out_rgba[wing_idx * 4..wing_idx * 4 + 3], &[236, 223, 204]);
+
+    // 2. Trapped pure-white gap MUST be 100% erased when `remove_all_interior_holes = true`!
+    assert_eq!(out_alpha[31 * w + 53], 0, "trapped white gap must be erased!");
+
+    // 3. Un-outlined thin pastel shape center MUST remain 100% solid opaque!
+    let pastel_idx = 35 * w + 77;
+    assert_eq!(out_alpha[pastel_idx], 255, "un-outlined pastel fill must stay opaque!");
+}
+
+#[test]
+fn two_color_projection_eliminates_forensic_s_edge_gray_rim_to_pure_black() {
+    // Reproduces the exact forensic vertical slice captured on letter 'S':
+    // BG [255,255,255] -> [190] -> [122] -> [45] -> [12] -> pure ink core [0,0,0]
+    let w = 64usize;
+    let h = 64usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let coarse_ai = vec![255u8; w * h];
+
+    for y in 16..48 {
+        rgba[(y * w + 20) * 4..(y * w + 20) * 4 + 4].copy_from_slice(&[190, 192, 195, 255]);
+        rgba[(y * w + 21) * 4..(y * w + 21) * 4 + 4].copy_from_slice(&[118, 123, 127, 255]);
+        rgba[(y * w + 22) * 4..(y * w + 22) * 4 + 4].copy_from_slice(&[41, 45, 48, 255]);
+        rgba[(y * w + 23) * 4..(y * w + 23) * 4 + 4].copy_from_slice(&[11, 12, 14, 255]);
+        for x in 24..44 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35, // Strong preset
+            remove_all_interior_holes: false,
+        },
+    );
+
+    for x in 20..24 {
+        let idx = 32 * w + x;
+        let px = &out_rgba[idx * 4..idx * 4 + 4];
+        if out_alpha[idx] > 0 {
+            assert!(
+                px[0] <= 3 && px[1] <= 3 && px[2] <= 3,
+                "x={x} still had gray RGB crust {:?} (alpha={})",
+                px,
+                out_alpha[idx]
+            );
+        }
+    }
+    assert_eq!(out_alpha[32 * w + 32], 255);
+}
+
+#[test]
+fn rescues_thin_stars_and_ripples_on_pure_black_bg_while_preserving_sealed_black_eye() {
+    let w = 64usize;
+    let h = 64usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+
+    let px_slice: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut rgba);
+    px_slice.fill([2, 2, 2, 255]);
+
+    for y in 20..44 {
+        for x in 20..44 {
+            let i = (y * w + x) * 4;
+            coarse_ai[y * w + x] = 255;
+            if (30..34).contains(&x) && (28..32).contains(&y) {
+                rgba[i..i + 4].copy_from_slice(&[2, 2, 2, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+            }
+        }
+    }
+
+    // Tiny 4-pixel white star at (10..12, 10..12) that AI completely missed (coarse_ai = 0)
+    for y in 10..12 {
+        for x in 10..12 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[245, 245, 245, 255]);
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+
+    let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig::default(),
+    );
+
+    assert!(out_alpha[10 * w + 10] > 200);
+    assert_eq!(out_alpha[30 * w + 32], 255);
+    assert_eq!(out_alpha[5 * w + 5], 0);
+}
+
+#[test]
+fn eliminates_dark_bg_gibbs_dots_and_vivid_beak_fringe_while_sealing_inner_groove() {
+    // 1) Dark Navy BG (`[38,50,66]`): thin 5px cyan arc `[11,160,216]` with 1px dark-blue
+    //    fringe `[0,58,92]` + bright cream block `[246,243,188]` with 1px JPEG Gibbs dark
+    //    undershoot `[19,23,22]` -> fringe & Gibbs dots must vanish (`alpha == 0`) while vivid
+    //    cyan arc & cream core remain solid (`255`).
+    let w = 64usize;
+    let h = 64usize;
+    let mut navy = vec![0u8; w * h * 4];
+    let coarse_ai = vec![255u8; w * h];
+    for i in 0..w * h {
+        navy[i * 4..i * 4 + 4].copy_from_slice(&[38, 50, 66, 255]);
+    }
+    // Thin 5px cyan bar (y = 14..19) with 1px dark-blue fringe at y = 13
+    for x in 12..52 {
+        let f = (13 * w + x) * 4;
+        navy[f..f + 4].copy_from_slice(&[0, 58, 92, 255]);
+        for y in 14..19 {
+            let c = (y * w + x) * 4;
+            navy[c..c + 4].copy_from_slice(&[11, 160, 216, 255]);
+        }
+    }
+    // Cream letter block (y = 32..48) with 1px JPEG Gibbs dark undershoot `[19,23,22]` at y = 31
+    for x in 16..48 {
+        let g = (31 * w + x) * 4;
+        navy[g..g + 4].copy_from_slice(&[19, 23, 22, 255]);
+        for y in 32..48 {
+            let c = (y * w + x) * 4;
+            navy[c..c + 4].copy_from_slice(&[246, 243, 188, 255]);
+        }
+    }
+    let prof_navy = analyze_border_background(&navy, w, h);
+    assert!(prof_navy.is_uniform_bg);
+    let (_out_n, alpha_n) = run_solid_graphic_matte(
+        &navy,
+        &coarse_ai,
+        w,
+        h,
+        prof_navy,
+        SolidBgConfig {
+            tolerance: 1.35, // Strong
+            remove_all_interior_holes: false,
+        },
+    );
+    assert_eq!(alpha_n[13 * w + 30], 0, "dark-blue fringe on cyan arc must be erased");
+    assert_eq!(alpha_n[16 * w + 30], 255, "vivid cyan arc core must stay solid");
+    assert_eq!(alpha_n[31 * w + 30], 0, "1px JPEG Gibbs dark dot on cream edge must be erased");
+    assert_eq!(alpha_n[40 * w + 30], 255, "cream letter core must stay solid");
+
+    // 2) Pure Black BG (`[2,2,2]`): thin 3px orange lower beak `[225,125,45]` sealing a 2px
+    //    interior black mouth groove `[0,0,0]` + outer dark-brown fringe `[49,17,0]` + 1px
+    //    anti-aliased pinch `[17,0,0]` opening into an exterior black mouth gap `[7,0,0]`.
+    let mut blk = vec![0u8; w * h * 4];
+    for i in 0..w * h {
+        blk[i * 4..i * 4 + 4].copy_from_slice(&[2, 2, 2, 255]);
+    }
+    // Closed orange box (x=14..50, y=14..34) with 3px orange walls enclosing black groove (x=17..47, y=17..31)
+    for y in 14..34 {
+        for x in 14..50 {
+            let is_wall = !(17..47).contains(&x) || !(17..31).contains(&y);
+            let px = if is_wall { [225, 125, 45, 255] } else { [0, 0, 0, 255] };
+            let i = (y * w + x) * 4;
+            blk[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    // Outer dark-brown fringe pixel right under orange lip (y=34)
+    for x in 20..44 {
+        let i = (34 * w + x) * 4;
+        blk[i..i + 4].copy_from_slice(&[49, 17, 0, 255]);
+    }
+    // Separate open mouth pocket (x=24..36, y=46..52) with 1px `[17,0,0]` chroma pinch on its left wall
+    for y in 45..53 {
+        for x in 22..38 {
+            let is_wall = y == 45 || y == 52 || x == 37 || x == 22;
+            let px = if x == 22 && y == 48 {
+                [17, 0, 0, 255] // 1px orange-on-black pinch (chroma=17)
+            } else if is_wall {
+                [225, 125, 45, 255]
+            } else {
+                [7, 0, 0, 255] // open black mouth cavity
+            };
+            let i = (y * w + x) * 4;
+            blk[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    let prof_blk = analyze_border_background(&blk, w, h);
+    assert!(prof_blk.is_uniform_bg);
+    let (_out_b, alpha_b) = run_solid_graphic_matte(
+        &blk,
+        &coarse_ai,
+        w,
+        h,
+        prof_blk,
+        SolidBgConfig {
+            tolerance: 1.35, // Strong
+            remove_all_interior_holes: false,
+        },
+    );
+    assert_eq!(alpha_b[24 * w + 30], 255, "3px orange beak must seal interior black mouth groove");
+    assert!(alpha_b[34 * w + 30] <= 25, "dark-brown outer beak fringe must be suppressed, got {}", alpha_b[34 * w + 30]);
+    assert_eq!(alpha_b[48 * w + 30], 0, "open black mouth behind [17,0,0] pinch must be erased");
+}
+
+#[test]
+fn auto_classifier_routes_pod_graphics_to_solid_and_photos_with_shadows_or_vignette_to_photo_ai()
+{
+    let w = 128usize;
+    let h = 128usize;
+
+    // Case 1: Clean POD graphic with flat yellow/black typography even if AI missed ALL text (`coarse = 0`)
+    let mut pod = vec![255u8; w * h * 4];
+    for y in 20..108 {
+        for x in 20..108 {
+            let i = (y * w + x) * 4;
+            let border = !(24..104).contains(&x) || !(24..104).contains(&y);
+            let px = if border { [0, 0, 0, 255] } else { [255, 210, 0, 255] };
+            pod[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    // Add a 1px dark accidental screenshot crop line on top and left edges to test inset resilience
+    for x in 0..w {
+        pod[x * 4..x * 4 + 4].copy_from_slice(&[40, 40, 40, 255]);
+    }
+    for y in 0..h {
+        let i = y * w * 4;
+        pod[i..i + 4].copy_from_slice(&[35, 35, 35, 255]);
+    }
+    let zero_ai = vec![0u8; w * h];
+    let prof_pod = analyze_border_background(&pod, w, h);
+    assert!(prof_pod.is_uniform_bg, "inset border must ignore 1px dirty crop frame");
+    assert_eq!(prof_pod.sides_matching_bg, 4);
+    let (mode_pod, reason_pod) =
+        classify_auto_matting_mode(&pod, &zero_ai, w, h, prof_pod);
+    assert_eq!(mode_pod, MattingMode::SolidGraphic);
+    assert_eq!(reason_pod, AutoModeReason::AutoSolidGraphic);
+
+    // Case 2: E-commerce studio product photo on pure #FFFFFF with soft gray cast shadow + photographic shading
+    let mut studio = vec![255u8; w * h * 4];
+    let mut ai_studio = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let dx = (x as f32 - 64.0) / 28.0;
+            let dy = (y as f32 - 58.0) / 30.0;
+            if dx * dx + dy * dy <= 1.0 {
+                // Continuous photographic 3D shading + micro-texture (grad in 8..30)
+                let wave = ((x * 7 + y * 13) % 19) as f32 - 9.0;
+                let r = (140.0 + 40.0 * dx + wave).clamp(0.0, 255.0) as u8;
+                let g = (105.0 + 35.0 * dy - wave * 0.8).clamp(0.0, 255.0) as u8;
+                let b = (95.0 + 30.0 * (dx + dy) + wave * 0.6).clamp(0.0, 255.0) as u8;
+                studio[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                ai_studio[y * w + x] = 255;
+            } else {
+                // Smooth low-chroma floor drop shadow right beneath product (y=82..106)
+                let sx = (x as f32 - 64.0) / 36.0;
+                let sy = (y as f32 - 94.0) / 12.0;
+                let sd = (sx * sx + sy * sy).sqrt();
+                if sd < 1.0 {
+                    let shade = (255.0 - (1.0 - sd) * 58.0).round() as u8;
+                    studio[i..i + 4].copy_from_slice(&[shade, shade, shade, 255]);
+                }
+            }
+        }
+    }
+    let prof_studio = analyze_border_background(&studio, w, h);
+    assert!(prof_studio.is_uniform_bg);
+    let (mode_studio, reason_studio) =
+        classify_auto_matting_mode(&studio, &ai_studio, w, h, prof_studio);
+    assert_eq!(mode_studio, MattingMode::PhotoAi);
+    assert_eq!(reason_studio, AutoModeReason::AutoPhotoStudioShadow);
+
+    // Case 3: Studio portrait on white paper with lighting vignette & torso touching bottom edge
+    let mut portrait = vec![0u8; w * h * 4];
+    let mut ai_port = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let vign = (248.0 - 32.0 * (y as f32 / h as f32)).round() as u8;
+            portrait[i..i + 4].copy_from_slice(&[vign, vign.saturating_sub(2), vign.saturating_sub(4), 255]);
+            let in_torso = y >= 72 && (24..104).contains(&x);
+            let in_head = ((x as f32 - 64.0).powi(2) + (y as f32 - 48.0).powi(2)) <= 22.0 * 22.0;
+            if in_torso || in_head {
+                let wave = ((x * 11 + y * 5) % 21) as u8;
+                portrait[i..i + 4].copy_from_slice(&[170 + wave, 125 + wave, 100 + wave, 255]);
+                ai_port[y * w + x] = 255;
+            }
+        }
+    }
+    let prof_port = analyze_border_background(&portrait, w, h);
+    let (mode_port, _reason_port) =
+        classify_auto_matting_mode(&portrait, &ai_port, w, h, prof_port);
+    assert_eq!(mode_port, MattingMode::PhotoAi);
+}
+
+#[test]
+fn protects_ai_uncertain_white_shoe_toe_and_shaded_sock_while_cutting_letter_counter() {
+    let w = 96usize;
+    let h = 96usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let mut coarse_ai = vec![255u8; w * h];
+
+    // 1) Letter O (x=10..34, y=10..34): black ring enclosing white counter (x=16..28, y=16..28)
+    //    with confident AI background (`mean_ai = 3`) -> MUST BE CUT (`0`).
+    for y in 10..34 {
+        for x in 10..34 {
+            let inside = (16..28).contains(&x) && (16..28).contains(&y);
+            let i = (y * w + x) * 4;
+            if inside {
+                coarse_ai[y * w + x] = 3;
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+
+    // 2) White shoe toe cap (x=48..84, y=10..38): black outline enclosing white toe (x=54..78, y=16..32)
+    //    where BiRefNet is uncertain (`mean_ai = 20`) -> MUST STAY OPAQUE (`255`).
+    for y in 10..38 {
+        for x in 48..84 {
+            let inside = (54..78).contains(&x) && (16..32).contains(&y);
+            let i = (y * w + x) * 4;
+            if inside {
+                coarse_ai[y * w + x] = 20;
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+
+    // 3) Shaded white sock highlight (x=48..84, y=50..82): cool-gray shaded sock `[195,200,208]`
+    //    with small pure-white specular highlight (x=60..70, y=60..66) even if AI says `1` -> MUST STAY OPAQUE (`255`).
+    for y in 50..82 {
+        for x in 48..84 {
+            let i = (y * w + x) * 4;
+            let outer_ring = !(52..80).contains(&x) || !(54..78).contains(&y);
+            let highlight = (60..70).contains(&x) && (60..66).contains(&y);
+            if outer_ring {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else if highlight {
+                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                coarse_ai[y * w + x] = 1;
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[195, 200, 208, 255]);
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+    assert_eq!(out_alpha[22 * w + 22], 0, "confident AI letter O counter must be cut");
+    assert_eq!(out_alpha[24 * w + 66], 255, "uncertain AI white shoe toe cap must be preserved");
+    assert_eq!(out_alpha[63 * w + 65], 255, "shaded white sock highlight must be preserved");
+}
+
+#[test]
+#[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
+fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
+    let w = 3840usize;
+    let h = 4352usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let coarse_ai = vec![255u8; w * h];
+
+    for y in 600..3750 {
+        let row = y * w;
+        for x in 500..3340 {
+            let i = (row + x) * 4;
+            let border_dist = (x - 500).min(3339 - x).min(y - 600).min(3749 - y);
+            if border_dist < 6 {
+                let g = (230 - border_dist * 30) as u8;
+                rgba[i..i + 4].copy_from_slice(&[g, g, g, 255]);
+            } else if border_dist < 30 {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[92, 155, 78, 255]);
+            }
+        }
+    }
+
+    let cfg = SolidBgConfig {
+        tolerance: 1.35, // Strong
+        remove_all_interior_holes: false,
+    };
+    let mut work_cold = rgba.clone();
+    let t_cold = std::time::Instant::now();
+    let profile = analyze_border_background(&work_cold, w, h);
+    let _warmup = run_solid_graphic_matte_in_place(&mut work_cold, &coarse_ai, w, h, profile, cfg);
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    drop(work_cold);
+
+    let mut out_rgba = rgba;
+    let t_warm = std::time::Instant::now();
+    let profile = analyze_border_background(&out_rgba, w, h);
+    let out_alpha = run_solid_graphic_matte_in_place(&mut out_rgba, &coarse_ai, w, h, profile, cfg);
+    let elapsed = t_warm.elapsed();
+    println!(
+        "[4K Zero-Halo v4 Bench] 3840x4352 (16.7 MP) Strong preset: warm={:.2} ms (cold={:.2} ms) | bg_alpha={}, crust_rgb={:?}, core_alpha={}",
+        elapsed.as_secs_f64() * 1000.0,
+        cold_ms,
+        out_alpha[100 * w + 100],
+        &out_rgba[(2000 * w + 503) * 4..(2000 * w + 503) * 4 + 4],
+        out_alpha[2000 * w + 515],
+    );
+    assert_eq!(out_alpha[100 * w + 100], 0);
+    assert_eq!(out_alpha[2000 * w + 515], 255);
+    let ci = (2000 * w + 503) * 4;
+    if out_alpha[2000 * w + 503] > 0 {
+        assert!(out_rgba[ci] <= 3 && out_rgba[ci + 1] <= 3 && out_rgba[ci + 2] <= 3);
+    }
+    assert!(
+        elapsed.as_secs_f64() * 1000.0 < 80.0,
+        "3840x4352 Zero-Halo v4 solid_bg took {:?}, exceeding 80ms target",
+        elapsed
+    );
+}

@@ -374,3 +374,23 @@ export async function purgeJobSession(
   await adapter.deleteJobDir(jobId);
   return true;
 }
+
+/**
+ * Requests persistent browser storage (`navigator.storage.persist()`) so OPFS cached models
+ * and in-progress batch outputs are protected from best-effort eviction when supported.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  try {
+    const storage = globalThis.navigator?.storage;
+    if (!storage || typeof storage.persist !== 'function') {
+      return false;
+    }
+    if (typeof storage.persisted === 'function' && (await storage.persisted())) {
+      return true;
+    }
+    return await storage.persist();
+  } catch (err) {
+    console.warn('[opfsSession][storage-persist]', err);
+    return false;
+  }
+}

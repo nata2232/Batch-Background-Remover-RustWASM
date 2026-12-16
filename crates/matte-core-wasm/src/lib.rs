@@ -2,6 +2,7 @@ pub mod brush_refine;
 pub mod crop_export;
 pub mod decontamination;
 pub mod guided_filter;
+pub mod pipeline;
 pub mod png_encode;
 pub mod solid_bg;
 pub mod trimap_band;
@@ -10,21 +11,13 @@ use wasm_bindgen::prelude::*;
 
 use crate::brush_refine::{BrushMode, BrushRoiPatch, BrushSessionCore};
 use crate::crop_export::{
-    apply_export_preset, compute_clean_bbox, downscale_straight_rgba_thumbnail,
-    filter_speckles_with_trimap, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions,
-    CLEAN_BBOX_ALPHA_THRESHOLD, SPECKLE_MIN_PIXELS,
+    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions,
 };
-use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationConfig};
-use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
-use crate::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
-use crate::solid_bg::{
-    analyze_border_background, classify_auto_matting_mode, refine_photo_ai_studio_edges_in_place,
-    run_solid_graphic_matte_in_place, AutoModeReason, MattingMode, SolidBgConfig,
+use crate::pipeline::{
+    open_brush_session_core, run_encoder_self_test, run_pipeline_in_place, PipelineMatteResult,
 };
-use crate::trimap_band::{
-    adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4, decompress_mask_lz4,
-    upsample_mask_bilinear_u8,
-};
+use crate::png_encode::{decode_input_png_to_rgba, decode_straight_rgba_png};
+use crate::solid_bg::{MattingMode, SolidBgConfig};
 
 #[wasm_bindgen]
 pub fn core_version() -> String {
@@ -40,28 +33,21 @@ pub fn simd128_enabled() -> bool {
 /// and pure-Rust JPG encoders. Returns bitmask: bit 0 = PNG ok, bit 1 = JPG ok.
 #[wasm_bindgen]
 pub fn self_test_encoders() -> u8 {
-    let rgba: [u8; 16] = [
-        200, 100, 50, 128, 255, 255, 255, 255, 10, 20, 30, 0, 0, 128, 255, 200,
-    ];
-    let mut flags = 0u8;
-
-    if let Ok(png_bytes) = encode_straight_rgba_png(&rgba, 2, 2) {
-        if png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-            flags |= 1;
-        }
-    }
-
-    let rgb = crop_export::composite_rgba_over_rgb(&rgba, [255, 255, 255]);
-    if let Ok(jpg_bytes) = crop_export::encode_rgb_jpeg(&rgb, 2, 2, 92) {
-        if jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            flags |= 2;
-        }
-    }
-
-    flags
+    run_encoder_self_test()
 }
 
-/// Full Milestone 2 optical post-processing result returned across WASM boundary.
+/// Decodes a user-uploaded PNG directly to straight-alpha RGBA8 without premultiplication loss.
+#[wasm_bindgen]
+pub fn decode_png_rgba(
+    png_bytes: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<Vec<u8>, JsValue> {
+    decode_input_png_to_rgba(png_bytes, expected_width, expected_height)
+        .map_err(|err| JsValue::from_str(&err))
+}
+
+/// Full optical post-processing result returned across the WASM boundary.
 #[wasm_bindgen]
 pub struct OpticalMatteOutput {
     base_png: Vec<u8>,
@@ -74,6 +60,23 @@ pub struct OpticalMatteOutput {
     solid_bg_detected: bool,
     resolved_matting_mode: u8,
     auto_reason_code: u8,
+}
+
+impl From<PipelineMatteResult> for OpticalMatteOutput {
+    fn from(res: PipelineMatteResult) -> Self {
+        Self {
+            base_png: res.base_png,
+            mask_lz4: res.mask_lz4,
+            thumb_png: res.thumb_png,
+            bbox: res.bbox,
+            thumb_w: res.thumb_w,
+            thumb_h: res.thumb_h,
+            speckles_removed: res.speckles_removed,
+            solid_bg_detected: res.solid_bg_detected,
+            resolved_matting_mode: res.resolved_matting_mode,
+            auto_reason_code: res.auto_reason_code,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -133,8 +136,7 @@ impl OpticalMatteOutput {
     }
 }
 
-/// Executes the complete full-resolution optical matting pipeline inside Rust/WASM
-/// with default `MattingMode::PhotoAi` (natural photos).
+/// Convenience Rust API wrapper (default `PhotoAi`).
 pub fn run_optical_matte_pipeline(
     rgba_in: &[u8],
     width: u32,
@@ -157,7 +159,7 @@ pub fn run_optical_matte_pipeline(
     )
 }
 
-/// Executes the full-resolution optical matting pipeline with selectable mode (copying `rgba_in`).
+/// Convenience Rust API wrapper accepting borrowed `rgba_in`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_optical_matte_pipeline_with_mode(
     rgba_in: &[u8],
@@ -170,7 +172,7 @@ pub fn run_optical_matte_pipeline_with_mode(
     mode: MattingMode,
     solid_cfg: SolidBgConfig,
 ) -> Result<OpticalMatteOutput, String> {
-    run_optical_matte_pipeline_in_place(
+    run_pipeline_in_place(
         rgba_in.to_vec(),
         width,
         height,
@@ -181,140 +183,7 @@ pub fn run_optical_matte_pipeline_with_mode(
         mode,
         solid_cfg,
     )
-}
-
-/// Executes the full-resolution optical matting pipeline **in-place** on owned `rgba_buf`,
-/// eliminating the redundant full-frame RGBA clone (`-144 MB` peak RAM at 36 MP in both
-/// `PhotoAi` and `SolidGraphic` modes).
-#[allow(clippy::too_many_arguments)]
-pub fn run_optical_matte_pipeline_in_place(
-    mut rgba_buf: Vec<u8>,
-    width: u32,
-    height: u32,
-    coarse_mask: &[f32],
-    mask_w: u32,
-    mask_h: u32,
-    thumb_max_px: u32,
-    mode: MattingMode,
-    solid_cfg: SolidBgConfig,
-) -> Result<OpticalMatteOutput, String> {
-    let w = width as usize;
-    let h = height as usize;
-    let mw = mask_w as usize;
-    let mh = mask_h as usize;
-
-    let expected_rgba = w
-        .checked_mul(h)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "Image dimensions overflow".to_string())?;
-    let expected_mask = mw
-        .checked_mul(mh)
-        .ok_or_else(|| "Mask dimensions overflow".to_string())?;
-
-    if w == 0 || h == 0 || rgba_buf.len() != expected_rgba {
-        return Err("Invalid RGBA buffer size for optical matting".to_string());
-    }
-    if mw == 0 || mh == 0 || coarse_mask.len() != expected_mask {
-        return Err("Invalid coarse mask buffer size for optical matting".to_string());
-    }
-
-    // Sub-millisecond border uniformity probe (also powers UI "Solid BG detected" recommendation)
-    let border_profile = analyze_border_background(&rgba_buf, w, h);
-    let solid_bg_detected = border_profile.is_uniform_bg;
-    let coarse_u8 = upsample_mask_bilinear_u8(coarse_mask, mw, mh, w, h);
-
-    let (resolved_mode, auto_reason) = match mode {
-        MattingMode::Auto => {
-            classify_auto_matting_mode(&rgba_buf, &coarse_u8, w, h, border_profile)
-        }
-        MattingMode::SolidGraphic => {
-            if solid_bg_detected {
-                (MattingMode::SolidGraphic, AutoModeReason::Manual)
-            } else {
-                (
-                    MattingMode::PhotoAi,
-                    AutoModeReason::ManualSolidFallbackPhoto,
-                )
-            }
-        }
-        MattingMode::PhotoAi => (MattingMode::PhotoAi, AutoModeReason::Manual),
-    };
-
-    let effective_solid_cfg = if mode == MattingMode::Auto {
-        SolidBgConfig {
-            tolerance: solid_cfg.tolerance.max(1.35),
-            remove_all_interior_holes: solid_cfg.remove_all_interior_holes,
-        }
-    } else {
-        solid_cfg
-    };
-
-    let (refined_alpha, bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
-        let alpha_out = run_solid_graphic_matte_in_place(
-            &mut rgba_buf,
-            &coarse_u8,
-            w,
-            h,
-            border_profile,
-            effective_solid_cfg,
-        );
-        drop(coarse_u8);
-        let clean_bbox = compute_clean_bbox(&alpha_out, w, h, CLEAN_BBOX_ALPHA_THRESHOLD);
-        (alpha_out, clean_bbox, 0u32)
-    } else {
-        let trimap_radius = adaptive_trimap_radius(width, height);
-        let trimap = build_trimap_from_coarse_mask(coarse_mask, mw, mh, w, h);
-
-        let gf_cfg = GuidedFilterConfig::for_dimensions(w, h, trimap_radius);
-        let mut alpha_out = trimap_guided_filter(&rgba_buf, &coarse_u8, &trimap, w, h, gf_cfg);
-        drop(coarse_u8);
-
-        let (clean_bbox, removed) = filter_speckles_with_trimap(
-            &mut alpha_out,
-            Some(&trimap),
-            w,
-            h,
-            SPECKLE_MIN_PIXELS,
-            CLEAN_BBOX_ALPHA_THRESHOLD,
-        );
-        drop(trimap);
-
-        decontaminate_foreground_in_place(
-            &mut rgba_buf,
-            &alpha_out,
-            w,
-            h,
-            DecontaminationConfig::default(),
-        );
-        if solid_bg_detected {
-            refine_photo_ai_studio_edges_in_place(&mut rgba_buf, &alpha_out, border_profile);
-        }
-        (alpha_out, clean_bbox, removed)
-    };
-
-    let mask_lz4 = compress_mask_lz4(&refined_alpha);
-    drop(refined_alpha);
-
-    let (thumb_rgba, thumb_w, thumb_h) =
-        downscale_straight_rgba_thumbnail(&rgba_buf, w, h, (thumb_max_px as usize).clamp(32, 300));
-    let thumb_png = encode_straight_rgba_png(&thumb_rgba, thumb_w, thumb_h)?;
-    drop(thumb_rgba);
-
-    let base_png = encode_straight_rgba_png(&rgba_buf, width, height)?;
-    drop(rgba_buf);
-
-    Ok(OpticalMatteOutput {
-        base_png,
-        mask_lz4,
-        thumb_png,
-        bbox,
-        thumb_w,
-        thumb_h,
-        speckles_removed,
-        solid_bg_detected,
-        resolved_matting_mode: resolved_mode.to_resolved_code(),
-        auto_reason_code: auto_reason.to_code(),
-    })
+    .map(OpticalMatteOutput::from)
 }
 
 #[wasm_bindgen]
@@ -331,7 +200,7 @@ pub fn process_optical_matte(
     solid_tolerance: f32,
     remove_interior_holes: bool,
 ) -> Result<OpticalMatteOutput, JsValue> {
-    run_optical_matte_pipeline_in_place(
+    run_pipeline_in_place(
         rgba_in,
         width,
         height,
@@ -345,6 +214,7 @@ pub fn process_optical_matte(
             remove_all_interior_holes: remove_interior_holes,
         },
     )
+    .map(OpticalMatteOutput::from)
     .map_err(|err| JsValue::from_str(&err))
 }
 
@@ -447,37 +317,12 @@ impl BrushSession {
     /// and optional `.mask.lz4` (falls back to `.base.png` alpha channel if empty).
     #[wasm_bindgen(constructor)]
     pub fn new(
-        orig_rgba: &[u8],
+        orig_rgba: Vec<u8>,
         base_png: &[u8],
         mask_lz4: &[u8],
     ) -> Result<BrushSession, JsValue> {
-        let (work_rgba, w, h) =
-            decode_straight_rgba_png(base_png).map_err(|e| JsValue::from_str(&e))?;
-        let width = w as usize;
-        let height = h as usize;
-        let n = width * height;
-
-        if orig_rgba.len() != n * 4 {
-            return Err(JsValue::from_str(
-                "Original RGBA dimensions do not match base PNG",
-            ));
-        }
-
-        let alpha = if !mask_lz4.is_empty() {
-            match decompress_mask_lz4(mask_lz4) {
-                Ok(restored) if restored.len() == n => restored,
-                _ => {
-                    let px: &[[u8; 4]] = bytemuck::cast_slice(&work_rgba);
-                    px.iter().map(|p| p[3]).collect()
-                }
-            }
-        } else {
-            let px: &[[u8; 4]] = bytemuck::cast_slice(&work_rgba);
-            px.iter().map(|p| p[3]).collect()
-        };
-
-        let core = BrushSessionCore::new(orig_rgba.to_vec(), work_rgba, alpha, width, height)
-            .map_err(|e| JsValue::from_str(&e))?;
+        let core =
+            open_brush_session_core(orig_rgba, base_png, mask_lz4).map_err(|e| JsValue::from_str(&e))?;
         Ok(Self { core })
     }
 
@@ -536,6 +381,17 @@ impl BrushSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crop_export::{
+        downscale_straight_rgba_thumbnail, filter_speckles_with_trimap,
+        CLEAN_BBOX_ALPHA_THRESHOLD, SPECKLE_MIN_PIXELS,
+    };
+    use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationConfig};
+    use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
+    use crate::png_encode::encode_straight_rgba_png;
+    use crate::trimap_band::{
+        adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4,
+        upsample_mask_bilinear_u8,
+    };
 
     #[test]
     fn self_test_passes_both_encoders() {
@@ -579,9 +435,7 @@ mod tests {
 
         let restored_mask = trimap_band::decompress_mask_lz4(&mask_lz4).expect("lz4 valid");
         assert_eq!(restored_mask.len(), w * h);
-        // White center must remain hard-locked at 255
         assert_eq!(restored_mask[45 * w + 60], 255);
-        // Green backdrop corner must remain hard-locked at 0
         assert_eq!(restored_mask[0], 0);
     }
 
@@ -638,7 +492,13 @@ mod tests {
             CLEAN_BBOX_ALPHA_THRESHOLD,
         );
         let t4 = Instant::now();
-        decontaminate_foreground_in_place(&mut rgba, &refined, w, h, DecontaminationConfig::default());
+        decontaminate_foreground_in_place(
+            &mut rgba,
+            &refined,
+            w,
+            h,
+            DecontaminationConfig::default(),
+        );
         let t5 = Instant::now();
         let _lz4 = compress_mask_lz4(&refined);
         let _png = encode_straight_rgba_png(&rgba, w as u32, h as u32).expect("png");
@@ -648,15 +508,15 @@ mod tests {
         let t7 = Instant::now();
 
         println!(
-            "12MP (4000x3000) breakdown:\n  upsample: {:?}\n  trimap: {:?}\n  guided_filter: {:?}\n  speckle+bbox: {:?}\n  decontamination: {:?}\n  lz4+png: {:?}\n  thumb: {:?}\n  TOTAL: {:?}",
-            t1 - t0,
-            t2 - t1,
-            t3 - t2,
-            t4 - t3,
-            t5 - t4,
-            t6 - t5,
-            t7 - t6,
-            t7 - t0,
+            "12MP breakdown: upsample={:.1}ms, trimap={:.1}ms, guided={:.1}ms, speckle={:.1}ms, decontam={:.1}ms, lz4+png={:.1}ms, thumb={:.1}ms, total={:.1}ms",
+            (t1 - t0).as_secs_f64() * 1000.0,
+            (t2 - t1).as_secs_f64() * 1000.0,
+            (t3 - t2).as_secs_f64() * 1000.0,
+            (t4 - t3).as_secs_f64() * 1000.0,
+            (t5 - t4).as_secs_f64() * 1000.0,
+            (t6 - t5).as_secs_f64() * 1000.0,
+            (t7 - t6).as_secs_f64() * 1000.0,
+            (t7 - t0).as_secs_f64() * 1000.0
         );
     }
 }
