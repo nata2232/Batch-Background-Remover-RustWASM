@@ -1,3 +1,4 @@
+import type { WorkerLike } from './inferenceBridge';
 import type {
   BatchErrorCode,
   BrushPatchResult,
@@ -16,6 +17,17 @@ import type {
   WorkerStatusCode,
 } from './types';
 
+export const DEFAULT_OPTICAL_HEALTH_TIMEOUT_MS = 30_000;
+export const DEFAULT_OPTICAL_REQUEST_TIMEOUT_MS = 120_000;
+export const DEFAULT_OPTICAL_ZIP_TIMEOUT_MS = 300_000;
+
+/**
+ * Reclaim monotonic WASM linear memory by recycling the optical worker periodically
+ * or whenever its heap crosses the soft budget (only while idle and no brush session is active).
+ */
+export const OPTICAL_RECYCLE_EVERY_N_ITEMS = 20;
+export const OPTICAL_RECYCLE_HEAP_THRESHOLD_BYTES = 256 * 1024 * 1024; // 256 MiB
+
 export class OpticalWorkerError extends Error {
   readonly code: BatchErrorCode;
 
@@ -26,23 +38,96 @@ export class OpticalWorkerError extends Error {
   }
 }
 
+export interface OpticalBridgeOptions {
+  workerFactory?: () => WorkerLike;
+  healthTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  zipTimeoutMs?: number;
+  recycleEveryNItems?: number;
+  recycleHeapThresholdBytes?: number;
+}
+
 interface PendingOpticalRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   onStatus?: (code: WorkerStatusCode) => void;
+  timerId: ReturnType<typeof setTimeout> | null;
 }
 
 export class OpticalBridge {
-  private worker: Worker | null = null;
+  private worker: WorkerLike | null = null;
   private reqCounter = 0;
+  private completedMatteCount = 0;
+  private brushSessionOpen = false;
   private readonly pending = new Map<string, PendingOpticalRequest<unknown>>();
+  private readonly workerFactory: () => WorkerLike;
+  private readonly healthTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly zipTimeoutMs: number;
+  private readonly recycleEveryNItems: number;
+  private readonly recycleHeapThresholdBytes: number;
 
-  private ensureWorker(): Worker {
+  constructor(options: OpticalBridgeOptions = {}) {
+    this.workerFactory =
+      options.workerFactory ??
+      (() =>
+        new Worker(new URL('../workers/optical.worker.ts', import.meta.url), {
+          type: 'module',
+        }));
+    this.healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_OPTICAL_HEALTH_TIMEOUT_MS;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_OPTICAL_REQUEST_TIMEOUT_MS;
+    this.zipTimeoutMs = options.zipTimeoutMs ?? DEFAULT_OPTICAL_ZIP_TIMEOUT_MS;
+    this.recycleEveryNItems = options.recycleEveryNItems ?? OPTICAL_RECYCLE_EVERY_N_ITEMS;
+    this.recycleHeapThresholdBytes =
+      options.recycleHeapThresholdBytes ?? OPTICAL_RECYCLE_HEAP_THRESHOLD_BYTES;
+  }
+
+  private clearTimer(entry: PendingOpticalRequest<unknown>): void {
+    if (entry.timerId !== null) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+  }
+
+  private dropWorkerInstance(): void {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch (err) {
+        console.warn('[opticalBridge][terminate]', err);
+      }
+      this.worker = null;
+    }
+    this.completedMatteCount = 0;
+    this.brushSessionOpen = false;
+  }
+
+  private failAndRecycleWorker(code: BatchErrorCode): void {
+    this.dropWorkerInstance();
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      this.clearTimer(entry);
+      entry.reject(new OpticalWorkerError(code));
+    }
+  }
+
+  /**
+   * Gracefully terminates the idle optical worker so the OS reclaims WASM linear memory.
+   * No-op while requests are in-flight or a brush session is open.
+   */
+  recycleWorkerIfIdle(): boolean {
+    if (!this.worker || this.pending.size > 0 || this.brushSessionOpen) {
+      return false;
+    }
+    this.dropWorkerInstance();
+    return true;
+  }
+
+  private ensureWorker(): WorkerLike {
     if (!this.worker) {
-      this.worker = new Worker(new URL('../workers/optical.worker.ts', import.meta.url), {
-        type: 'module',
-      });
-      this.worker.onmessage = (event: MessageEvent<OpticalWorkerResponse>) => {
+      const worker = this.workerFactory();
+      this.worker = worker;
+      worker.onmessage = (event: MessageEvent<OpticalWorkerResponse>) => {
         const msg = event.data;
         const entry = this.pending.get(msg.requestId);
         if (!entry) return;
@@ -53,30 +138,45 @@ export class OpticalBridge {
         }
 
         this.pending.delete(msg.requestId);
+        this.clearTimer(entry);
         if (msg.type === 'HEALTH_RESULT') {
           entry.resolve(msg.report);
         } else if (msg.type === 'MATTE_RESULT') {
+          this.completedMatteCount += 1;
+          const heapBytes = msg.result.wasmHeapBytes ?? 0;
           entry.resolve(msg.result);
+          const hitCountLimit =
+            this.recycleEveryNItems > 0 && this.completedMatteCount >= this.recycleEveryNItems;
+          const hitHeapLimit =
+            this.recycleHeapThresholdBytes > 0 && heapBytes >= this.recycleHeapThresholdBytes;
+          if (hitCountLimit || hitHeapLimit) {
+            this.recycleWorkerIfIdle();
+          }
         } else if (msg.type === 'EXPORT_RESULT') {
           entry.resolve(msg.result);
         } else if (msg.type === 'ZIP_RESULT') {
           entry.resolve(msg.result);
         } else if (msg.type === 'BRUSH_OPENED') {
+          this.brushSessionOpen = true;
           entry.resolve(msg.result);
         } else if (msg.type === 'BRUSH_PATCH') {
           entry.resolve(msg.result);
         } else if (msg.type === 'BRUSH_CLOSED') {
+          this.brushSessionOpen = false;
           entry.resolve(undefined);
         } else if (msg.type === 'WORKER_ERROR') {
+          const shouldRecycle = Boolean(msg.fatalWasmTrap);
           entry.reject(new OpticalWorkerError(msg.code));
+          if (shouldRecycle) {
+            console.warn('[opticalBridge][wasm-trap] Recycling optical worker after WASM trap');
+            this.failAndRecycleWorker(msg.code);
+          }
         }
       };
 
-      this.worker.onerror = () => {
-        for (const [id, entry] of this.pending.entries()) {
-          this.pending.delete(id);
-          entry.reject(new OpticalWorkerError('OPTICAL_FAILED'));
-        }
+      worker.onerror = (errEvent) => {
+        console.error('[opticalBridge][worker-crash]', errEvent);
+        this.failAndRecycleWorker('OPTICAL_FAILED');
       };
     }
     return this.worker;
@@ -87,15 +187,43 @@ export class OpticalBridge {
     return `${prefix}_${Date.now()}_${this.reqCounter}`;
   }
 
-  healthCheck(): Promise<OpticalHealthReport> {
+  private registerRequest<T>(
+    requestId: string,
+    timeoutMs: number,
+    onStatus: ((code: WorkerStatusCode) => void) | undefined,
+    send: (worker: WorkerLike) => void,
+  ): Promise<T> {
     const worker = this.ensureWorker();
-    const requestId = this.nextRequestId('health');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
+    return new Promise<T>((resolve, reject) => {
+      const entry: PendingOpticalRequest<unknown> = {
         resolve: resolve as (value: unknown) => void,
         reject,
-      });
+        onStatus,
+        timerId: null,
+      };
+      if (timeoutMs > 0) {
+        entry.timerId = setTimeout(() => {
+          if (!this.pending.has(requestId)) return;
+          console.error(`[opticalBridge][timeout] Request ${requestId} exceeded ${timeoutMs}ms`);
+          this.failAndRecycleWorker('OPTICAL_FAILED');
+        }, timeoutMs);
+      }
+      this.pending.set(requestId, entry);
+      try {
+        send(worker);
+      } catch (postErr) {
+        this.pending.delete(requestId);
+        this.clearTimer(entry);
+        console.error(`[opticalBridge][postMessage:${requestId}]`, postErr);
+        this.failAndRecycleWorker('OPTICAL_FAILED');
+        reject(new OpticalWorkerError('OPTICAL_FAILED'));
+      }
+    });
+  }
+
+  healthCheck(): Promise<OpticalHealthReport> {
+    const requestId = this.nextRequestId('health');
+    return this.registerRequest(requestId, this.healthTimeoutMs, undefined, (worker) => {
       const req: OpticalWorkerRequest = { type: 'HEALTH_CHECK', requestId };
       worker.postMessage(req);
     });
@@ -118,16 +246,8 @@ export class OpticalBridge {
     removeInteriorHoles?: boolean;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<OpticalMatteResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('matte');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
-
+    return this.registerRequest(requestId, this.requestTimeoutMs, params.onStatus, (worker) => {
       const transferables: Transferable[] = [params.maskBuffer];
       if (params.heicRgbaBuffer) {
         transferables.push(params.heicRgbaBuffer);
@@ -163,16 +283,8 @@ export class OpticalBridge {
     basePngBuffer?: ArrayBuffer;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<OpticalExportResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('export');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
-
+    return this.registerRequest(requestId, this.requestTimeoutMs, params.onStatus, (worker) => {
       const transferables: Transferable[] = [];
       let baseCopy: ArrayBuffer | undefined;
       if (params.basePngBuffer) {
@@ -200,16 +312,8 @@ export class OpticalBridge {
     preset: ExportPreset;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<OpticalBuildZipResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('zip');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
-
+    return this.registerRequest(requestId, this.zipTimeoutMs, params.onStatus, (worker) => {
       const req: OpticalWorkerRequest = {
         type: 'BUILD_ZIP',
         requestId,
@@ -231,16 +335,8 @@ export class OpticalBridge {
     maskLz4Buffer?: ArrayBuffer;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<BrushSessionOpenedResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('brush_open');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
-
+    return this.registerRequest(requestId, this.requestTimeoutMs, params.onStatus, (worker) => {
       const transferables: Transferable[] = [];
       let baseCopy: ArrayBuffer | undefined;
       let maskCopy: ArrayBuffer | undefined;
@@ -274,15 +370,8 @@ export class OpticalBridge {
     mode: BrushToolMode;
     hardness: number;
   }): Promise<BrushPatchResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('brush_stroke');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      });
-
+    return this.registerRequest(requestId, this.requestTimeoutMs, undefined, (worker) => {
       const req: OpticalWorkerRequest = {
         type: 'APPLY_BRUSH_STROKE',
         requestId,
@@ -296,14 +385,8 @@ export class OpticalBridge {
   }
 
   undoBrushStroke(): Promise<BrushPatchResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('brush_undo');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      });
+    return this.registerRequest(requestId, this.requestTimeoutMs, undefined, (worker) => {
       worker.postMessage({ type: 'UNDO_BRUSH_STROKE', requestId } satisfies OpticalWorkerRequest);
     });
   }
@@ -315,16 +398,9 @@ export class OpticalBridge {
     saveToOpfs: boolean;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<OpticalMatteResult> {
-    const worker = this.ensureWorker();
+    this.brushSessionOpen = false;
     const requestId = this.nextRequestId('brush_commit');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
-
+    return this.registerRequest(requestId, this.requestTimeoutMs, params.onStatus, (worker) => {
       const req: OpticalWorkerRequest = {
         type: 'COMMIT_BRUSH_SESSION',
         requestId,
@@ -338,28 +414,16 @@ export class OpticalBridge {
   }
 
   closeBrushSession(): Promise<void> {
+    this.brushSessionOpen = false;
     if (!this.worker) return Promise.resolve();
-    const worker = this.worker;
     const requestId = this.nextRequestId('brush_close');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      });
+    return this.registerRequest(requestId, this.healthTimeoutMs, undefined, (worker) => {
       worker.postMessage({ type: 'CLOSE_BRUSH_SESSION', requestId } satisfies OpticalWorkerRequest);
     });
   }
 
   terminate(): void {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      entry.reject(new OpticalWorkerError('OPTICAL_FAILED'));
-    }
+    this.failAndRecycleWorker('OPTICAL_FAILED');
   }
 }
 

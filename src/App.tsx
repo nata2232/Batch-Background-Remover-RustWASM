@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BatchDropzone } from './components/BatchDropzone';
 import { BatchQueueGrid } from './components/BatchQueueGrid';
-import { BrushRefineModal } from './components/BrushRefineModal';
+import { BrushRefineModal, type BrushSessionMeta } from './components/BrushRefineModal';
 import { CompareViewport } from './components/CompareViewport';
 import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
 import { RecoveryBanner } from './components/RecoveryBanner';
 import { BatchOrchestrator, DEFAULT_MATTING_SETTINGS } from './core/batchOrchestrator';
+import { brushBufferStore } from './core/brushBufferStore';
 import { probeHardware } from './core/hardwareProbe';
 import { detectInitialLocale, persistLocale, t } from './core/i18n';
 import { InferenceBridge, InferenceWorkerError } from './core/inferenceBridge';
@@ -19,7 +20,6 @@ import type {
   BatchErrorCode,
   BatchSnapshot,
   BrushPatchResult,
-  BrushSessionOpenedResult,
   BrushToolMode,
   ExecutionProvider,
   ExportPreset,
@@ -99,7 +99,7 @@ interface BrushModalState {
   itemId: string;
   filename: string;
   savedToOpfs: boolean;
-  sessionData: BrushSessionOpenedResult | null;
+  sessionMeta: BrushSessionMeta | null;
   isLoading: boolean;
   isSaving: boolean;
 }
@@ -278,6 +278,7 @@ export function App() {
     return () => {
       active = false;
       revokeCompareUrls();
+      brushBufferStore.clear();
       unsubscribe();
       orchestrator.dispose();
       inferenceBridge.terminate();
@@ -605,7 +606,10 @@ export function App() {
   };
 
   const handleCloseBrush = useCallback(() => {
-    void opticalBridgeRef.current?.closeBrushSession().catch(() => {});
+    brushBufferStore.clear();
+    void opticalBridgeRef.current?.closeBrushSession().catch((err) => {
+      console.warn('[App][close-brush]', err);
+    });
     setBrushModal(null);
   }, []);
 
@@ -620,13 +624,14 @@ export function App() {
     // Close CompareViewport cleanly if transitioning from Compare -> Brush
     handleCloseCompare();
     setExportErrorCode(null);
+    brushBufferStore.clear();
 
     setBrushModal({
       jobId: orch.getSnapshot().jobId,
       itemId,
       filename: existing.filename,
       savedToOpfs: existing.savedToOpfs,
-      sessionData: null,
+      sessionMeta: null,
       isLoading: true,
       isSaving: false,
     });
@@ -643,12 +648,23 @@ export function App() {
         maskLz4Buffer: prepared.maskLz4Buffer,
       });
 
+      const bufferToken = brushBufferStore.storeInitialBuffers({
+        width: opened.width,
+        height: opened.height,
+        origRgbaBuffer: opened.origRgbaBuffer,
+        workRgbaBuffer: opened.workRgbaBuffer,
+      });
+
       setBrushModal({
         jobId: prepared.jobId,
         itemId: prepared.item.itemId,
         filename: prepared.item.filename,
         savedToOpfs: prepared.item.savedToOpfs,
-        sessionData: opened,
+        sessionMeta: {
+          width: opened.width,
+          height: opened.height,
+          bufferToken,
+        },
         isLoading: false,
         isSaving: false,
       });
@@ -986,7 +1002,17 @@ export function App() {
             </div>
           </dl>
 
-          <p className="mt-6 text-xs text-[var(--text-secondary)]">{t('M0_STATUS_NOTE', locale)}</p>
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <p>{t('M0_STATUS_NOTE', locale)}</p>
+            <a
+              href="/THIRD_PARTY_NOTICES.txt"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+            >
+              {t('THIRD_PARTY_LICENSES_LINK', locale)}
+            </a>
+          </div>
         </section>
       </main>
 
@@ -1020,7 +1046,7 @@ export function App() {
           locale={locale}
           filename={brushModal.filename}
           initialBackdrop={inspectBackdrop}
-          sessionData={brushModal.sessionData}
+          sessionMeta={brushModal.sessionMeta}
           isLoading={brushModal.isLoading}
           isSaving={brushModal.isSaving}
           onApplyStroke={handleApplyBrushStroke}

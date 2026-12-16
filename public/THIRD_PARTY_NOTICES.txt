@@ -1,0 +1,41 @@
+Batch Background Remover — Third-Party Open-Source & LGPL-3.0 Notices
+=====================================================================
+
+Original application source code (UI, Web Workers, crates/matte-core-wasm):
+License: MIT License
+
+1. OPTIONAL DYNAMICALLY LOADED LGPL-3.0 COMPONENT
+-------------------------------------------------
+Package: libheif-js (v1.23.7) — GNU Lesser General Public License v3.0 (LGPL-3.0)
+Includes: libheif (LGPL-3.0) and libde265 (LGPL-3.0)
+
+Usage & Dynamic Isolation:
+- Bundled as an isolated dynamic ES module chunk (dist/assets/libheif-bundle-*.js).
+- Loaded lazily inside a Web Worker ONLY when a .heic/.heif file cannot be
+  decoded natively by the browser (e.g., Chrome on Windows/Linux/Android).
+- NOT statically linked into crates/matte-core-wasm or the core app bundle.
+- You may replace or relink libheif-js independently via package.json + `npm run build`
+  or by substituting the isolated libheif-bundle chunk.
+
+Upstream Source Code:
+- libheif-js: https://github.com/catdad-experiments/libheif-js
+- libheif:    https://github.com/strukturag/libheif
+- libde265:   https://github.com/strukturag/libde265
+- LGPL-3.0:   https://www.gnu.org/licenses/lgpl-3.0.txt
+
+2. AI MODEL WEIGHTS (PERMISSIVE COMMERCIAL LICENSES)
+----------------------------------------------------
+- BiRefNet-lite (ONNX): MIT License (https://github.com/ZhengPeng7/BiRefNet)
+- U-2-Netp / u2netp (ONNX): Apache-2.0 License (https://github.com/xuebinqin/U-2-Net)
+
+3. PERMISSIVE FRONTEND & RUST LIBRARIES
+---------------------------------------
+- onnxruntime-web (MIT): https://github.com/microsoft/onnxruntime
+- client-zip (MIT): https://github.com/Touffy/client-zip
+- react / react-dom (MIT): https://github.com/facebook/react
+- tailwindcss (MIT): https://github.com/tailwindlabs/tailwindcss
+- wasm-bindgen (MIT OR Apache-2.0): https://github.com/rustwasm/wasm-bindgen
+- bytemuck (Zlib OR Apache-2.0 OR MIT): https://github.com/Lokathor/bytemuck
+- png (MIT OR Apache-2.0): https://github.com/image-rs/image-png
+- jpeg-encoder (MIT OR Apache-2.0): https://github.com/vstrokelius/jpeg-encoder
+- lz4_flex (MIT): https://github.com/PSeitz/lz4_flex

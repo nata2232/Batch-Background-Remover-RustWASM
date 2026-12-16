@@ -1,5 +1,9 @@
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder, FilterType};
 
+/// Hard pixel-count ceiling when decoding untrusted/OPFS PNG bytes inside WASM32
+/// (`8000x8000 = 64 MP`, `256 MB` RGBA) to prevent OOM traps from corrupted headers.
+pub const MAX_DECODED_PNG_PIXELS: usize = 64_000_000;
+
 /// Encodes straight-alpha RGBA8 pixels directly to PNG without any premultiplication loss.
 pub fn encode_straight_rgba_png(
     rgba: &[u8],
@@ -40,7 +44,22 @@ pub fn decode_straight_rgba_png(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32),
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("PNG header decode failed: {err}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let header_info = reader.info();
+    let pixel_count = (header_info.width as usize)
+        .checked_mul(header_info.height as usize)
+        .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+    if pixel_count == 0 || pixel_count > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "PNG dimensions exceed safety limit ({}x{})",
+            header_info.width, header_info.height
+        ));
+    }
+    let out_size = reader.output_buffer_size();
+    let max_bytes = MAX_DECODED_PNG_PIXELS.saturating_mul(8);
+    if out_size == 0 || out_size > max_bytes {
+        return Err("PNG output buffer size exceeds safety limit".to_string());
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|err| format!("PNG frame decode failed: {err}"))?;

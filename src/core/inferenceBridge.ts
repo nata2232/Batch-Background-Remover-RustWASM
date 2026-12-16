@@ -8,6 +8,9 @@ import type {
   WorkerStatusCode,
 } from './types';
 
+export const DEFAULT_INFERENCE_INIT_TIMEOUT_MS = 120_000;
+export const DEFAULT_INFERENCE_SEGMENT_TIMEOUT_MS = 180_000;
+
 export class InferenceWorkerError extends Error {
   readonly code: BatchErrorCode;
 
@@ -18,28 +21,78 @@ export class InferenceWorkerError extends Error {
   }
 }
 
+export interface WorkerLike {
+  onmessage: ((event: MessageEvent) => void) | null;
+  onerror: ((event: ErrorEvent) => void) | null;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+}
+
+export interface InferenceBridgeOptions {
+  workerFactory?: () => WorkerLike;
+  initTimeoutMs?: number;
+  segmentTimeoutMs?: number;
+}
+
 interface PendingRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   onStatus?: (code: WorkerStatusCode) => void;
+  timerId: ReturnType<typeof setTimeout> | null;
 }
 
 export class InferenceBridge {
-  private worker: Worker | null = null;
+  private worker: WorkerLike | null = null;
   private reqCounter = 0;
   private readonly pending = new Map<string, PendingRequest<unknown>>();
   private onDeviceLostCallback: (() => void) | null = null;
+  private readonly workerFactory: () => WorkerLike;
+  private readonly initTimeoutMs: number;
+  private readonly segmentTimeoutMs: number;
+
+  constructor(options: InferenceBridgeOptions = {}) {
+    this.workerFactory =
+      options.workerFactory ??
+      (() =>
+        new Worker(new URL('../workers/inference.worker.ts', import.meta.url), {
+          type: 'module',
+        }));
+    this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INFERENCE_INIT_TIMEOUT_MS;
+    this.segmentTimeoutMs = options.segmentTimeoutMs ?? DEFAULT_INFERENCE_SEGMENT_TIMEOUT_MS;
+  }
 
   setOnDeviceLost(cb: (() => void) | null): void {
     this.onDeviceLostCallback = cb;
   }
 
-  private ensureWorker(): Worker {
+  private clearTimer(entry: PendingRequest<unknown>): void {
+    if (entry.timerId !== null) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+  }
+
+  private failAndRecycleWorker(code: BatchErrorCode): void {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch (err) {
+        console.warn('[inferenceBridge][terminate]', err);
+      }
+      this.worker = null;
+    }
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      this.clearTimer(entry);
+      entry.reject(new InferenceWorkerError(code));
+    }
+  }
+
+  private ensureWorker(): WorkerLike {
     if (!this.worker) {
-      this.worker = new Worker(new URL('../workers/inference.worker.ts', import.meta.url), {
-        type: 'module',
-      });
-      this.worker.onmessage = (event: MessageEvent<InferenceWorkerResponse>) => {
+      const worker = this.workerFactory();
+      this.worker = worker;
+      worker.onmessage = (event: MessageEvent<InferenceWorkerResponse>) => {
         const msg = event.data;
         if (msg.type === 'DEVICE_LOST') {
           this.onDeviceLostCallback?.();
@@ -54,6 +107,7 @@ export class InferenceBridge {
         }
 
         this.pending.delete(msg.requestId);
+        this.clearTimer(entry);
         if (msg.type === 'MODEL_READY') {
           entry.resolve({ modelId: msg.modelId, activeProvider: msg.activeProvider });
         } else if (msg.type === 'SEGMENT_RESULT') {
@@ -63,11 +117,9 @@ export class InferenceBridge {
         }
       };
 
-      this.worker.onerror = () => {
-        for (const [id, entry] of this.pending.entries()) {
-          this.pending.delete(id);
-          entry.reject(new InferenceWorkerError('INFERENCE_FAILED'));
-        }
+      worker.onerror = (errEvent) => {
+        console.error('[inferenceBridge][worker-crash]', errEvent);
+        this.failAndRecycleWorker('INFERENCE_FAILED');
       };
     }
     return this.worker;
@@ -76,6 +128,40 @@ export class InferenceBridge {
   private nextRequestId(prefix: string): string {
     this.reqCounter += 1;
     return `${prefix}_${Date.now()}_${this.reqCounter}`;
+  }
+
+  private registerRequest<T>(
+    requestId: string,
+    timeoutMs: number,
+    onStatus: ((code: WorkerStatusCode) => void) | undefined,
+    send: (worker: WorkerLike) => void,
+  ): Promise<T> {
+    const worker = this.ensureWorker();
+    return new Promise<T>((resolve, reject) => {
+      const entry: PendingRequest<unknown> = {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        onStatus,
+        timerId: null,
+      };
+      if (timeoutMs > 0) {
+        entry.timerId = setTimeout(() => {
+          if (!this.pending.has(requestId)) return;
+          console.error(`[inferenceBridge][timeout] Request ${requestId} exceeded ${timeoutMs}ms`);
+          this.failAndRecycleWorker('INFERENCE_FAILED');
+        }, timeoutMs);
+      }
+      this.pending.set(requestId, entry);
+      try {
+        send(worker);
+      } catch (postErr) {
+        this.pending.delete(requestId);
+        this.clearTimer(entry);
+        console.error(`[inferenceBridge][postMessage:${requestId}]`, postErr);
+        this.failAndRecycleWorker('INFERENCE_FAILED');
+        reject(new InferenceWorkerError('INFERENCE_FAILED'));
+      }
+    });
   }
 
   initModel(params: {
@@ -87,15 +173,8 @@ export class InferenceBridge {
     threads: number;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<{ modelId: ModelId; activeProvider: ExecutionProvider }> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('init');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
+    return this.registerRequest(requestId, this.initTimeoutMs, params.onStatus, (worker) => {
       const req: InferenceWorkerRequest = {
         type: 'INIT_MODEL',
         requestId,
@@ -119,15 +198,8 @@ export class InferenceBridge {
     enablePass2: boolean;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<InferenceSegmentResult> {
-    const worker = this.ensureWorker();
     const requestId = this.nextRequestId('seg');
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        onStatus: params.onStatus,
-      });
+    return this.registerRequest(requestId, this.segmentTimeoutMs, params.onStatus, (worker) => {
       const req: InferenceWorkerRequest = {
         type: 'SEGMENT_IMAGE',
         requestId,
@@ -142,13 +214,6 @@ export class InferenceBridge {
   }
 
   terminate(): void {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      entry.reject(new InferenceWorkerError('INFERENCE_FAILED'));
-    }
+    this.failAndRecycleWorker('INFERENCE_FAILED');
   }
 }

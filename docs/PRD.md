@@ -3,8 +3,8 @@
 ## 1. Mục tiêu Sản phẩm & Ràng buộc Không thương lượng
 - **100% Client-Side Privacy**: Toàn bộ giải mã, suy luận AI, hậu kỳ quang học và đóng gói ZIP diễn ra cục bộ trên trình duyệt; không upload ảnh người dùng lên máy chủ.
 - **Chất lượng Thương mại**: Suy luận `1024x1024` qua WebGPU kết hợp hậu kỳ quang học độ phân giải gốc (tối đa `6000px` Desktop / `4096px` Mobile) bằng Rust/WASM `+simd128`; nén Straight-Alpha PNG (`png`) và JPG (`jpeg-encoder`) trực tiếp trong Rust, không qua Canvas 2D.
-- **Bộ nhớ Phẳng $O(1)$ RAM**: Xử lý liên tiếp 50–100 ảnh 4K và xuất file `.zip` dung lượng lớn không tăng RAM tuyến tính, không sập tab trên Chrome, Safari và Firefox.
-- **Chi phí \$0/tháng & Sạch Bản quyền**: Triển khai trên Cloudflare Workers Static Assets (`< 25 MiB/file`) + Cloudflare R2 Custom Domain + CDN Cache; chỉ dùng model và thư viện giấy phép **MIT / Apache-2.0 / BSD**.
+- **Bộ nhớ Phẳng $O(1)$ RAM theo quy mô lô**: Xử lý liên tiếp 50–100 ảnh 4K và xuất file `.zip` dung lượng lớn không tăng RAM tuyến tính theo số ảnh (đỉnh RAM giới hạn theo 1 ảnh đang xử lý, kết hợp xử lý in-place và tự recycle `optical.worker` để thu hồi WASM linear memory).
+- **Chi phí \$0/tháng & Minh bạch Bản quyền**: Triển khai trên Cloudflare Workers Static Assets (`< 25 MiB/file`) + Cloudflare R2 Custom Domain + CDN Cache; mã nguồn lõi và trọng số AI dùng giấy phép **MIT / Apache-2.0 / BSD**; riêng bộ giải mã dự phòng `.heic`/`.heif` tải lười (`libheif-js`, **LGPL-3.0**) được cách ly thành dynamic chunk độc lập kèm thông báo giấy phép và liên kết mã nguồn đầy đủ (`THIRD_PARTY_NOTICES.md`, `/THIRD_PARTY_NOTICES.txt`).
 - **Global SEO & i18n Nhẹ**: HTML gốc cố định Tiếng Anh (`<html lang="en">`, `<title>`, `<meta description>`, JSON-LD `WebApplication`) cho bot tìm kiếm; giao diện mặc định Tiếng Anh kèm chuyển đổi Tiếng Việt client-side qua từ điển tĩnh (`src/core/i18n.ts`).
 
 ## 2. Các Tính năng MVP Cốt lõi

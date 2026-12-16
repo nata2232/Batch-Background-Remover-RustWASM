@@ -1,8 +1,11 @@
 import { makeZip } from 'client-zip';
 import init, {
+  type BrushPatchOutput,
   BrushSession,
   core_version,
   export_from_base_png,
+  type InitOutput,
+  type OpticalMatteOutput,
   process_optical_matte,
   self_test_encoders,
   simd128_enabled,
@@ -34,8 +37,25 @@ type OpfsFileHandleWithSync = FileSystemFileHandle & {
   createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
 };
 
-let wasmInitPromise: Promise<unknown> | null = null;
+let wasmInitPromise: Promise<InitOutput> | null = null;
+let wasmMemory: WebAssembly.Memory | null = null;
 let activeBrushSession: BrushSession | null = null;
+
+function getWasmHeapBytes(): number {
+  return wasmMemory ? wasmMemory.buffer.byteLength : 0;
+}
+
+function isFatalWasmTrap(err: unknown): boolean {
+  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /unreachable|out of bounds|memory access|table index is out of bounds/i.test(
+      err.message,
+    );
+  }
+  return false;
+}
 
 function disposeBrushSession(): void {
   if (activeBrushSession) {
@@ -64,9 +84,11 @@ function isValidWasmBinary(bytes: Uint8Array): boolean {
   );
 }
 
-async function initWasmWithCacheRecovery(): Promise<unknown> {
+async function initWasmWithCacheRecovery(): Promise<InitOutput> {
   try {
-    return await init({ module_or_path: matteCoreWasmUrl });
+    const out = await init({ module_or_path: matteCoreWasmUrl });
+    wasmMemory = out.memory;
+    return out;
   } catch (firstErr) {
     // Self-heal if browser disk cache ever stored a corrupted/HTML response under an immutable
     // `.wasm` URL: `{ cache: 'reload' }` bypasses and overwrites the poisoned disk cache entry.
@@ -82,7 +104,9 @@ async function initWasmWithCacheRecovery(): Promise<unknown> {
         .join(' ');
       throw new Error(`Invalid WASM magic bytes after cache reload: ${hex}`);
     }
-    return await init({ module_or_path: bytes });
+    const out = await init({ module_or_path: bytes });
+    wasmMemory = out.memory;
+    return out;
   }
 }
 
@@ -90,6 +114,7 @@ async function ensureWasmInitialized(): Promise<void> {
   if (!wasmInitPromise) {
     wasmInitPromise = initWasmWithCacheRecovery().catch((err) => {
       wasmInitPromise = null;
+      wasmMemory = null;
       throw err;
     });
   }
@@ -106,6 +131,44 @@ function post(msg: OpticalWorkerResponse, transferables?: Transferable[]): void 
 
 function postStatus(requestId: string, code: WorkerStatusCode, itemId?: string): void {
   post({ type: 'STATUS', requestId, itemId, code });
+}
+
+function postWorkerError(
+  requestId: string,
+  code: BatchErrorCode,
+  err: unknown,
+  itemId?: string,
+): void {
+  const fatalWasmTrap = isFatalWasmTrap(err);
+  if (fatalWasmTrap) {
+    wasmInitPromise = null;
+    wasmMemory = null;
+    activeBrushSession = null;
+  }
+  post({
+    type: 'WORKER_ERROR',
+    requestId,
+    itemId,
+    code,
+    fatalWasmTrap: fatalWasmTrap || undefined,
+  });
+}
+
+/**
+ * Returns a standalone transferable ArrayBuffer without copying when `bytes` already owns
+ * an unshared full-length ArrayBuffer (as returned by wasm-bindgen `take_*` Vec exports).
+ */
+function toTransferableBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 async function getJobDir(jobId: string, create: boolean): Promise<FileSystemDirectoryHandle> {
@@ -228,6 +291,9 @@ async function decodeFullResRgba(
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
+    // Shrink canvas backing store promptly so worker releases GPU/bitmap surface memory before WASM
+    canvas.width = 0;
+    canvas.height = 0;
     return new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
   } finally {
     bitmap.close();
@@ -292,6 +358,167 @@ function autoReasonFromCode(code: number): AutoModeReasonCode {
   }
 }
 
+async function persistAndEmitMatteOutput(params: {
+  requestId: string;
+  jobId: string;
+  itemId: string;
+  width: number;
+  height: number;
+  saveToOpfs: boolean;
+  wasmOut: OpticalMatteOutput;
+  includeModeMeta: boolean;
+  startedAt: number;
+  onAfterFree?: () => void;
+}): Promise<void> {
+  let basePng: Uint8Array;
+  let maskLz4: Uint8Array;
+  let thumbPng: Uint8Array;
+  let bboxX: number;
+  let bboxY: number;
+  let bboxW: number;
+  let bboxH: number;
+  let thumbW: number;
+  let thumbH: number;
+  let specklesRemoved = 0;
+  let solidBgDetected: boolean | undefined;
+  let resolvedMattingMode: ResolvedMattingMode | undefined;
+  let autoModeReason: AutoModeReasonCode | undefined;
+
+  try {
+    basePng = params.wasmOut.take_base_png();
+    maskLz4 = params.wasmOut.take_mask_lz4();
+    thumbPng = params.wasmOut.take_thumb_png();
+    bboxX = params.wasmOut.bbox_x();
+    bboxY = params.wasmOut.bbox_y();
+    bboxW = params.wasmOut.bbox_w();
+    bboxH = params.wasmOut.bbox_h();
+    thumbW = params.wasmOut.thumb_w();
+    thumbH = params.wasmOut.thumb_h();
+    if (params.includeModeMeta) {
+      specklesRemoved = params.wasmOut.speckles_removed();
+      solidBgDetected = params.wasmOut.solid_bg_detected();
+      resolvedMattingMode = resolvedModeFromCode(params.wasmOut.resolved_matting_mode());
+      autoModeReason = autoReasonFromCode(params.wasmOut.auto_reason_code());
+    }
+  } finally {
+    params.wasmOut.free();
+    params.onAfterFree?.();
+  }
+
+  let savedToOpfs = false;
+  let quotaExceeded = false;
+  if (params.saveToOpfs) {
+    const resPng = await writeOpfsFileSync(params.jobId, `${params.itemId}.base.png`, basePng);
+    quotaExceeded = resPng.quotaExceeded;
+    if (resPng.ok) {
+      const resMask = await writeOpfsFileSync(params.jobId, `${params.itemId}.mask.lz4`, maskLz4);
+      quotaExceeded = quotaExceeded || resMask.quotaExceeded;
+      savedToOpfs = resMask.ok;
+    }
+  }
+
+  const thumbPngBuffer = toTransferableBuffer(thumbPng);
+  const transferables: Transferable[] = [thumbPngBuffer];
+  const basePngBytes = basePng.byteLength;
+  const maskLz4Bytes = maskLz4.byteLength;
+
+  let basePngBuffer: ArrayBuffer | undefined;
+  let maskLz4Buffer: ArrayBuffer | undefined;
+  if (!savedToOpfs) {
+    basePngBuffer = toTransferableBuffer(basePng);
+    maskLz4Buffer = toTransferableBuffer(maskLz4);
+    transferables.push(basePngBuffer, maskLz4Buffer);
+  }
+
+  postStatus(params.requestId, 'DONE', params.itemId);
+  post(
+    {
+      type: 'MATTE_RESULT',
+      requestId: params.requestId,
+      result: {
+        itemId: params.itemId,
+        jobId: params.jobId,
+        width: params.width,
+        height: params.height,
+        bbox: { x: bboxX, y: bboxY, width: bboxW, height: bboxH },
+        thumbWidth: thumbW,
+        thumbHeight: thumbH,
+        thumbPngBuffer,
+        basePngBytes,
+        maskLz4Bytes,
+        specklesRemoved,
+        solidBgDetected,
+        resolvedMattingMode,
+        autoModeReason,
+        savedToOpfs,
+        quotaExceeded,
+        basePngBuffer,
+        maskLz4Buffer,
+        wasmHeapBytes: getWasmHeapBytes(),
+        elapsedMs: performance.now() - params.startedAt,
+      },
+    },
+    transferables,
+  );
+}
+
+function emitBrushPatchResult(
+  requestId: string,
+  patch: BrushPatchOutput | undefined,
+  canUndo: boolean,
+  startedAt: number,
+): void {
+  if (!patch) {
+    post({
+      type: 'BRUSH_PATCH',
+      requestId,
+      result: {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        rgbaBuffer: null,
+        canUndo,
+        elapsedMs: performance.now() - startedAt,
+      },
+    });
+    return;
+  }
+
+  let x = 0;
+  let y = 0;
+  let width = 0;
+  let height = 0;
+  let patchRgba: Uint8Array;
+  try {
+    x = patch.x();
+    y = patch.y();
+    width = patch.width();
+    height = patch.height();
+    patchRgba = patch.take_rgba();
+  } finally {
+    patch.free();
+  }
+
+  const rgbaBuffer = toTransferableBuffer(patchRgba);
+  post(
+    {
+      type: 'BRUSH_PATCH',
+      requestId,
+      result: {
+        x,
+        y,
+        width,
+        height,
+        rgbaBuffer,
+        canUndo,
+        elapsedMs: performance.now() - startedAt,
+      },
+    },
+    [rgbaBuffer],
+  );
+}
+
 async function handleProcessMatte(
   req: Extract<OpticalWorkerRequest, { type: 'PROCESS_MATTE' }>,
 ): Promise<void> {
@@ -325,103 +552,20 @@ async function handleProcessMatte(
       removeHoles,
     );
 
-    let basePng: Uint8Array;
-    let maskLz4: Uint8Array;
-    let thumbPng: Uint8Array;
-    let bboxX: number;
-    let bboxY: number;
-    let bboxW: number;
-    let bboxH: number;
-    let thumbW: number;
-    let thumbH: number;
-    let specklesRemoved: number;
-    let solidBgDetected: boolean;
-    let resolvedMattingMode: ResolvedMattingMode;
-    let autoModeReason: AutoModeReasonCode;
-
-    try {
-      basePng = wasmOut.take_base_png();
-      maskLz4 = wasmOut.take_mask_lz4();
-      thumbPng = wasmOut.take_thumb_png();
-      bboxX = wasmOut.bbox_x();
-      bboxY = wasmOut.bbox_y();
-      bboxW = wasmOut.bbox_w();
-      bboxH = wasmOut.bbox_h();
-      thumbW = wasmOut.thumb_w();
-      thumbH = wasmOut.thumb_h();
-      specklesRemoved = wasmOut.speckles_removed();
-      solidBgDetected = wasmOut.solid_bg_detected();
-      resolvedMattingMode = resolvedModeFromCode(wasmOut.resolved_matting_mode());
-      autoModeReason = autoReasonFromCode(wasmOut.auto_reason_code());
-    } finally {
-      wasmOut.free();
-    }
-
-    let savedToOpfs = false;
-    let quotaExceeded = false;
-    if (req.saveToOpfs) {
-      const resPng = await writeOpfsFileSync(req.jobId, `${req.itemId}.base.png`, basePng);
-      quotaExceeded = resPng.quotaExceeded;
-      if (resPng.ok) {
-        const resMask = await writeOpfsFileSync(req.jobId, `${req.itemId}.mask.lz4`, maskLz4);
-        quotaExceeded = quotaExceeded || resMask.quotaExceeded;
-        savedToOpfs = resMask.ok;
-      }
-    }
-
-    const thumbOut = new Uint8Array(new ArrayBuffer(thumbPng.byteLength));
-    thumbOut.set(thumbPng);
-    const transferables: Transferable[] = [thumbOut.buffer];
-
-    let basePngBuffer: ArrayBuffer | undefined;
-    let maskLz4Buffer: ArrayBuffer | undefined;
-    if (!savedToOpfs) {
-      const baseCopy = new Uint8Array(new ArrayBuffer(basePng.byteLength));
-      baseCopy.set(basePng);
-      const maskCopy = new Uint8Array(new ArrayBuffer(maskLz4.byteLength));
-      maskCopy.set(maskLz4);
-      basePngBuffer = baseCopy.buffer;
-      maskLz4Buffer = maskCopy.buffer;
-      transferables.push(basePngBuffer, maskLz4Buffer);
-    }
-
-    postStatus(req.requestId, 'DONE', req.itemId);
-    post(
-      {
-        type: 'MATTE_RESULT',
-        requestId: req.requestId,
-        result: {
-          itemId: req.itemId,
-          jobId: req.jobId,
-          width: req.targetWidth,
-          height: req.targetHeight,
-          bbox: { x: bboxX, y: bboxY, width: bboxW, height: bboxH },
-          thumbWidth: thumbW,
-          thumbHeight: thumbH,
-          thumbPngBuffer: thumbOut.buffer,
-          basePngBytes: basePng.byteLength,
-          maskLz4Bytes: maskLz4.byteLength,
-          specklesRemoved,
-          solidBgDetected,
-          resolvedMattingMode,
-          autoModeReason,
-          savedToOpfs,
-          quotaExceeded,
-          basePngBuffer,
-          maskLz4Buffer,
-          elapsedMs: performance.now() - startedAt,
-        },
-      },
-      transferables,
-    );
+    await persistAndEmitMatteOutput({
+      requestId: req.requestId,
+      jobId: req.jobId,
+      itemId: req.itemId,
+      width: req.targetWidth,
+      height: req.targetHeight,
+      saveToOpfs: req.saveToOpfs,
+      wasmOut,
+      includeModeMeta: true,
+      startedAt,
+    });
   } catch (err) {
     console.error(`[optical.worker][${req.itemId}]`, err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      itemId: req.itemId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
   }
 }
 
@@ -461,9 +605,7 @@ async function handleExportItem(
       );
     }
 
-    const outCopy = new Uint8Array(new ArrayBuffer(outputBytes.byteLength));
-    outCopy.set(outputBytes);
-
+    const outputBuffer = toTransferableBuffer(outputBytes);
     postStatus(req.requestId, 'DONE', req.itemId);
     post(
       {
@@ -472,20 +614,15 @@ async function handleExportItem(
         result: {
           itemId: req.itemId,
           format: req.preset.format,
-          outputBuffer: outCopy.buffer,
+          outputBuffer,
           elapsedMs: performance.now() - startedAt,
         },
       },
-      [outCopy.buffer],
+      [outputBuffer],
     );
   } catch (err) {
     console.error(`[optical.worker][export:${req.itemId}]`, err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      itemId: req.itemId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
   }
 }
 
@@ -597,11 +734,7 @@ async function handleBuildZip(
   } catch (err) {
     const code: BatchErrorCode = isQuotaExceededError(err) ? 'QUOTA_EXCEEDED' : 'OPTICAL_FAILED';
     console.error(`[optical.worker][build-zip:${req.jobId}]`, err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      code,
-    });
+    postWorkerError(req.requestId, code, err);
   }
 }
 
@@ -640,12 +773,8 @@ async function handleOpenBrushSession(
     const session = new BrushSession(origRgba, basePng, maskLz4);
     activeBrushSession = session;
 
-    const workRgba = session.copy_work_rgba();
-    const workOut = new Uint8Array(new ArrayBuffer(workRgba.byteLength));
-    workOut.set(workRgba);
-
-    const origOut = new Uint8Array(new ArrayBuffer(origRgba.byteLength));
-    origOut.set(origRgba);
+    const workRgbaBuffer = toTransferableBuffer(session.copy_work_rgba());
+    const origRgbaBuffer = toTransferableBuffer(origRgba);
 
     postStatus(req.requestId, 'DONE', req.itemId);
     post(
@@ -657,22 +786,17 @@ async function handleOpenBrushSession(
           itemId: req.itemId,
           width: session.width(),
           height: session.height(),
-          workRgbaBuffer: workOut.buffer,
-          origRgbaBuffer: origOut.buffer,
+          workRgbaBuffer,
+          origRgbaBuffer,
           elapsedMs: performance.now() - startedAt,
         },
       },
-      [workOut.buffer, origOut.buffer],
+      [workRgbaBuffer, origRgbaBuffer],
     );
   } catch (err) {
     disposeBrushSession();
     console.error(`[optical.worker][brush-open:${req.itemId}]`, err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      itemId: req.itemId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
   }
 }
 
@@ -691,64 +815,10 @@ function handleApplyBrushStroke(
       brushModeToCode(req.mode),
       req.hardness,
     );
-    if (!patch) {
-      post({
-        type: 'BRUSH_PATCH',
-        requestId: req.requestId,
-        result: {
-          x: 0,
-          y: 0,
-          width: 0,
-          height: 0,
-          rgbaBuffer: null,
-          canUndo: activeBrushSession.can_undo(),
-          elapsedMs: performance.now() - startedAt,
-        },
-      });
-      return;
-    }
-
-    let x = 0;
-    let y = 0;
-    let width = 0;
-    let height = 0;
-    let patchRgba: Uint8Array;
-    try {
-      x = patch.x();
-      y = patch.y();
-      width = patch.width();
-      height = patch.height();
-      patchRgba = patch.take_rgba();
-    } finally {
-      patch.free();
-    }
-
-    const out = new Uint8Array(new ArrayBuffer(patchRgba.byteLength));
-    out.set(patchRgba);
-
-    post(
-      {
-        type: 'BRUSH_PATCH',
-        requestId: req.requestId,
-        result: {
-          x,
-          y,
-          width,
-          height,
-          rgbaBuffer: out.buffer,
-          canUndo: activeBrushSession.can_undo(),
-          elapsedMs: performance.now() - startedAt,
-        },
-      },
-      [out.buffer],
-    );
+    emitBrushPatchResult(req.requestId, patch, activeBrushSession.can_undo(), startedAt);
   } catch (err) {
     console.error('[optical.worker][brush-stroke]', err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err);
   }
 }
 
@@ -761,64 +831,10 @@ function handleUndoBrushStroke(
       throw new Error('No active BrushSession in optical.worker');
     }
     const patch = activeBrushSession.undo();
-    if (!patch) {
-      post({
-        type: 'BRUSH_PATCH',
-        requestId: req.requestId,
-        result: {
-          x: 0,
-          y: 0,
-          width: 0,
-          height: 0,
-          rgbaBuffer: null,
-          canUndo: activeBrushSession.can_undo(),
-          elapsedMs: performance.now() - startedAt,
-        },
-      });
-      return;
-    }
-
-    let x = 0;
-    let y = 0;
-    let width = 0;
-    let height = 0;
-    let patchRgba: Uint8Array;
-    try {
-      x = patch.x();
-      y = patch.y();
-      width = patch.width();
-      height = patch.height();
-      patchRgba = patch.take_rgba();
-    } finally {
-      patch.free();
-    }
-
-    const out = new Uint8Array(new ArrayBuffer(patchRgba.byteLength));
-    out.set(patchRgba);
-
-    post(
-      {
-        type: 'BRUSH_PATCH',
-        requestId: req.requestId,
-        result: {
-          x,
-          y,
-          width,
-          height,
-          rgbaBuffer: out.buffer,
-          canUndo: activeBrushSession.can_undo(),
-          elapsedMs: performance.now() - startedAt,
-        },
-      },
-      [out.buffer],
-    );
+    emitBrushPatchResult(req.requestId, patch, activeBrushSession.can_undo(), startedAt);
   } catch (err) {
     console.error('[optical.worker][brush-undo]', err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err);
   }
 }
 
@@ -835,94 +851,22 @@ async function handleCommitBrushSession(
     const height = activeBrushSession.height();
     const wasmOut = activeBrushSession.commit(req.thumbMaxPx);
 
-    let basePng: Uint8Array;
-    let maskLz4: Uint8Array;
-    let thumbPng: Uint8Array;
-    let bboxX: number;
-    let bboxY: number;
-    let bboxW: number;
-    let bboxH: number;
-    let thumbW: number;
-    let thumbH: number;
-
-    try {
-      basePng = wasmOut.take_base_png();
-      maskLz4 = wasmOut.take_mask_lz4();
-      thumbPng = wasmOut.take_thumb_png();
-      bboxX = wasmOut.bbox_x();
-      bboxY = wasmOut.bbox_y();
-      bboxW = wasmOut.bbox_w();
-      bboxH = wasmOut.bbox_h();
-      thumbW = wasmOut.thumb_w();
-      thumbH = wasmOut.thumb_h();
-    } finally {
-      wasmOut.free();
-      disposeBrushSession();
-    }
-
-    let savedToOpfs = false;
-    let quotaExceeded = false;
-    if (req.saveToOpfs) {
-      const resPng = await writeOpfsFileSync(req.jobId, `${req.itemId}.base.png`, basePng);
-      quotaExceeded = resPng.quotaExceeded;
-      if (resPng.ok) {
-        const resMask = await writeOpfsFileSync(req.jobId, `${req.itemId}.mask.lz4`, maskLz4);
-        quotaExceeded = quotaExceeded || resMask.quotaExceeded;
-        savedToOpfs = resMask.ok;
-      }
-    }
-
-    const thumbOut = new Uint8Array(new ArrayBuffer(thumbPng.byteLength));
-    thumbOut.set(thumbPng);
-    const transferables: Transferable[] = [thumbOut.buffer];
-
-    let basePngBuffer: ArrayBuffer | undefined;
-    let maskLz4Buffer: ArrayBuffer | undefined;
-    if (!savedToOpfs) {
-      const baseCopy = new Uint8Array(new ArrayBuffer(basePng.byteLength));
-      baseCopy.set(basePng);
-      const maskCopy = new Uint8Array(new ArrayBuffer(maskLz4.byteLength));
-      maskCopy.set(maskLz4);
-      basePngBuffer = baseCopy.buffer;
-      maskLz4Buffer = maskCopy.buffer;
-      transferables.push(basePngBuffer, maskLz4Buffer);
-    }
-
-    postStatus(req.requestId, 'DONE', req.itemId);
-    post(
-      {
-        type: 'MATTE_RESULT',
-        requestId: req.requestId,
-        result: {
-          itemId: req.itemId,
-          jobId: req.jobId,
-          width,
-          height,
-          bbox: { x: bboxX, y: bboxY, width: bboxW, height: bboxH },
-          thumbWidth: thumbW,
-          thumbHeight: thumbH,
-          thumbPngBuffer: thumbOut.buffer,
-          basePngBytes: basePng.byteLength,
-          maskLz4Bytes: maskLz4.byteLength,
-          specklesRemoved: 0,
-          savedToOpfs,
-          quotaExceeded,
-          basePngBuffer,
-          maskLz4Buffer,
-          elapsedMs: performance.now() - startedAt,
-        },
-      },
-      transferables,
-    );
+    await persistAndEmitMatteOutput({
+      requestId: req.requestId,
+      jobId: req.jobId,
+      itemId: req.itemId,
+      width,
+      height,
+      saveToOpfs: req.saveToOpfs,
+      wasmOut,
+      includeModeMeta: false,
+      startedAt,
+      onAfterFree: disposeBrushSession,
+    });
   } catch (err) {
     disposeBrushSession();
     console.error(`[optical.worker][brush-commit:${req.itemId}]`, err);
-    post({
-      type: 'WORKER_ERROR',
-      requestId: req.requestId,
-      itemId: req.itemId,
-      code: 'OPTICAL_FAILED',
-    });
+    postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
   }
 }
 
@@ -946,11 +890,7 @@ self.onmessage = async (event: MessageEvent<OpticalWorkerRequest>) => {
       });
     } catch (err) {
       console.error('[optical.worker][health]', err);
-      post({
-        type: 'WORKER_ERROR',
-        requestId: message.requestId,
-        code: 'OPTICAL_FAILED',
-      });
+      postWorkerError(message.requestId, 'OPTICAL_FAILED', err);
     }
   } else if (message.type === 'PROCESS_MATTE') {
     await handleProcessMatte(message);

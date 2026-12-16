@@ -165,7 +165,9 @@ export type MessageKey =
   | 'MATTING_SOLID_DETECTED_TIP'
   | 'MATTING_RECUT_SOLID_BTN'
   | 'MATTING_RECUT_APPLY_BTN'
-  | 'MATTING_RECUTTING';
+  | 'MATTING_RECUTTING'
+  | 'THIRD_PARTY_LICENSES_LINK'
+  | 'DEVICE_LOST_COMPLETED_LABEL';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -338,6 +340,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_RECUT_SOLID_BTN: 'Fix Solid BG',
     MATTING_RECUT_APPLY_BTN: 'Re-cut Image',
     MATTING_RECUTTING: 'Re-cutting…',
+    THIRD_PARTY_LICENSES_LINK: 'Open-Source & LGPL-3.0 Notices',
+    DEVICE_LOST_COMPLETED_LABEL: 'completed',
     MANUAL: 'Manual mode',
     AUTO_SOLID_GRAPHIC: 'Auto: uniform solid/canvas BG + sharp graphic artwork',
     AUTO_SOLID_RESCUED_AI_MISSED: 'Auto: solid BG graphic with crisp elements rescued from AI miss',
@@ -543,6 +547,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_RECUT_SOLID_BTN: 'Tách nền Solid',
     MATTING_RECUT_APPLY_BTN: 'Tách lại ảnh',
     MATTING_RECUTTING: 'Đang tách lại…',
+    THIRD_PARTY_LICENSES_LINK: 'Giấy phép Mã nguồn mở & LGPL-3.0',
+    DEVICE_LOST_COMPLETED_LABEL: 'đã xong',
     MANUAL: 'Chế độ chọn tay',
     AUTO_SOLID_GRAPHIC: 'Auto: nền solid/canvas đều + đồ họa nét sắc',
     AUTO_SOLID_RESCUED_AI_MISSED: 'Auto: nền solid phẳng, tự cứu chi tiết đồ họa AI bỏ sót',

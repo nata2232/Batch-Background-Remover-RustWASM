@@ -6,20 +6,21 @@ import {
   useState,
   type WheelEvent,
 } from 'react';
+import { brushBufferStore } from '../core/brushBufferStore';
 import { t } from '../core/i18n';
-import type {
-  BrushPatchResult,
-  BrushSessionOpenedResult,
-  BrushToolMode,
-  InspectBackdrop,
-  Locale,
-} from '../core/types';
+import type { BrushPatchResult, BrushToolMode, InspectBackdrop, Locale } from '../core/types';
+
+export interface BrushSessionMeta {
+  width: number;
+  height: number;
+  bufferToken: number;
+}
 
 interface BrushRefineModalProps {
   locale: Locale;
   filename: string;
   initialBackdrop: InspectBackdrop;
-  sessionData: BrushSessionOpenedResult | null;
+  sessionMeta: BrushSessionMeta | null;
   isLoading: boolean;
   isSaving: boolean;
   onApplyStroke: (params: {
@@ -45,7 +46,7 @@ export function BrushRefineModal({
   locale,
   filename,
   initialBackdrop,
-  sessionData,
+  sessionMeta,
   isLoading,
   isSaving,
   onApplyStroke,
@@ -71,10 +72,13 @@ export function BrushRefineModal({
   const isDrawingRef = useRef<boolean>(false);
   const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
 
-  // Paint initial full-resolution Original + Cutout RGBA once when session opens
+  // Paint initial full-resolution Original + Cutout RGBA once from off-React-state store,
+  // releasing the raw JS ArrayBuffers immediately and zeroing canvas surfaces on cleanup.
   useEffect(() => {
-    if (!sessionData) return;
-    const { width, height, workRgbaBuffer, origRgbaBuffer } = sessionData;
+    if (!sessionMeta) return;
+    const buffers = brushBufferStore.takeInitialBuffers(sessionMeta.bufferToken);
+    if (!buffers) return;
+    const { width, height, workRgbaBuffer, origRgbaBuffer } = buffers;
 
     const origCanvas = origCanvasRef.current;
     if (origCanvas) {
@@ -103,7 +107,22 @@ export function BrushRefineModal({
       overlayCanvas.width = width;
       overlayCanvas.height = height;
     }
-  }, [sessionData]);
+
+    return () => {
+      if (origCanvas) {
+        origCanvas.width = 0;
+        origCanvas.height = 0;
+      }
+      if (cutoutCanvas) {
+        cutoutCanvas.width = 0;
+        cutoutCanvas.height = 0;
+      }
+      if (overlayCanvas) {
+        overlayCanvas.width = 0;
+        overlayCanvas.height = 0;
+      }
+    };
+  }, [sessionMeta]);
 
   const paintDirtyPatch = useCallback((patch: BrushPatchResult) => {
     setCanUndo(patch.canUndo);
@@ -159,11 +178,11 @@ export function BrushRefineModal({
 
   const clientToImageCoords = (clientX: number, clientY: number): [number, number] | null => {
     const canvas = overlayCanvasRef.current;
-    if (!canvas || !sessionData) return null;
+    if (!canvas || !sessionMeta) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = ((clientX - rect.left) / rect.width) * sessionData.width;
-    const y = ((clientY - rect.top) / rect.height) * sessionData.height;
+    const x = ((clientX - rect.left) / rect.width) * sessionMeta.width;
+    const y = ((clientY - rect.top) / rect.height) * sessionMeta.height;
     return [x, y];
   };
 
@@ -207,7 +226,7 @@ export function BrushRefineModal({
   };
 
   const handleCanvasPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
-    if (!sessionData || isApplyingStroke || isSaving) return;
+    if (!sessionMeta || isApplyingStroke || isSaving) return;
     event.currentTarget.setPointerCapture(event.pointerId);
 
     if (tool === 'pan' || event.button === 1) {
@@ -303,7 +322,7 @@ export function BrushRefineModal({
             </h2>
             <p className="font-mono-metrics text-xs text-[var(--text-secondary)]">
               {filename}
-              {sessionData ? ` · ${sessionData.width}×${sessionData.height}` : ''}
+              {sessionMeta ? ` · ${sessionMeta.width}×${sessionMeta.height}` : ''}
               {lastStrokeMs !== null
                 ? ` · ${t('BRUSH_LAST_STROKE_MS', locale)}: ${lastStrokeMs}ms`
                 : ''}
@@ -336,7 +355,7 @@ export function BrushRefineModal({
             <button
               type="button"
               data-testid="brush-save-btn"
-              disabled={isLoading || isSaving || isApplyingStroke || !sessionData}
+              disabled={isLoading || isSaving || isApplyingStroke || !sessionMeta}
               onClick={() => void onCommit()}
               aria-label={t('BRUSH_SAVE_BTN', locale)}
               className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
@@ -437,7 +456,7 @@ export function BrushRefineModal({
           }`}
           style={backdropStyle}
         >
-          {isLoading || !sessionData ? (
+          {isLoading || !sessionMeta ? (
             <p className="rounded-lg bg-[#0B0D12]/80 px-4 py-2 text-xs font-medium text-[var(--text-primary)]">
               {t('BRUSH_LOADING_SESSION', locale)}
             </p>

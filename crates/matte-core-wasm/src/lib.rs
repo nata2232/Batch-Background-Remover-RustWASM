@@ -179,10 +179,18 @@ pub fn run_optical_matte_pipeline_with_mode(
     let mw = mask_w as usize;
     let mh = mask_h as usize;
 
-    if w == 0 || h == 0 || rgba_in.len() != w * h * 4 {
+    let expected_rgba = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflow".to_string())?;
+    let expected_mask = mw
+        .checked_mul(mh)
+        .ok_or_else(|| "Mask dimensions overflow".to_string())?;
+
+    if w == 0 || h == 0 || rgba_in.len() != expected_rgba {
         return Err("Invalid RGBA buffer size for optical matting".to_string());
     }
-    if mw == 0 || mh == 0 || coarse_mask.len() != mw * mh {
+    if mw == 0 || mh == 0 || coarse_mask.len() != expected_mask {
         return Err("Invalid coarse mask buffer size for optical matting".to_string());
     }
 

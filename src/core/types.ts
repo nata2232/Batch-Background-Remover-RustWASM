@@ -161,6 +161,8 @@ export interface OpticalMatteResult {
   /** Present only when savedToOpfs === false (Incognito / Low-Quota bounded memory mode). */
   basePngBuffer?: ArrayBuffer;
   maskLz4Buffer?: ArrayBuffer;
+  /** Current WASM linear memory size in bytes (used by OpticalBridge to recycle worker above budget). */
+  wasmHeapBytes?: number;
   elapsedMs: number;
 }
 
@@ -307,6 +309,8 @@ export type OpticalWorkerResponse =
       requestId: string;
       itemId?: string;
       code: BatchErrorCode;
+      /** True when a WebAssembly.RuntimeError / OOM trap may have poisoned the WASM instance. */
+      fatalWasmTrap?: boolean;
     };
 
 export type InferenceWorkerRequest =
@@ -380,6 +384,8 @@ export type InferenceWorkerResponse =
       requestId: string;
       itemId?: string;
       code: BatchErrorCode;
+      /** True when a WebAssembly.RuntimeError / OOM trap may have poisoned the WASM instance. */
+      fatalWasmTrap?: boolean;
     };
 
 export type BatchItemStatus = 'queued' | 'processing' | 'done' | 'error';

@@ -55,7 +55,7 @@ export function RecoveryBanner({
               </p>
               <p className="font-mono-metrics mt-1 text-xs text-[var(--text-secondary)]">
                 {completedCountOnDeviceLost > 0
-                  ? `${completedCountOnDeviceLost} completed`
+                  ? `${completedCountOnDeviceLost} ${t('DEVICE_LOST_COMPLETED_LABEL', locale)}`
                   : t('WEBGPU_DEVICE_LOST', locale)}
               </p>
             </div>

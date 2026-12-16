@@ -3,8 +3,8 @@
 ## 1. Mục tiêu Dự án
 - Xây dựng công cụ tách nền ảnh theo lô **100% Client-Side Free** (ảnh người dùng tuyệt đối không rời khỏi thiết bị).
 - Đạt chất lượng tách viền cấp thương mại: suy luận AI **WebGPU (`1024x1024`)** kết hợp hậu kỳ quang học ở độ phân giải gốc (tối đa `6000px` Desktop, `4096px` Mobile) bằng **Rust/WASM (`+simd128`)**.
-- Đảm bảo bộ nhớ phẳng **$O(1)$ RAM** theo quy mô lô (50–100 ảnh 4K không phình heap, không văng tab).
-- Vận hành **\$0/tháng** trên Cloudflare Workers Static Assets + Cloudflare R2 + CDN Cache; 100% mã nguồn và trọng số AI sạch bản quyền thương mại (**MIT / Apache-2.0 / BSD**).
+- Đảm bảo bộ nhớ phẳng **$O(1)$ RAM theo quy mô lô $K$ ảnh** (50–100 ảnh 4K không tăng RAM tuyến tính theo số ảnh; giới hạn đỉnh theo 1 ảnh lớn nhất kết hợp xử lý in-place + tự recycle `optical.worker` để trả bộ nhớ WASM về OS).
+- Vận hành **\$0/tháng** trên Cloudflare Workers Static Assets + Cloudflare R2 + CDN Cache; toàn bộ mã nguồn lõi & trọng số AI sạch bản quyền thương mại (**MIT / Apache-2.0 / BSD**); riêng decoder dự phòng `.heic`/`.heif` tải lười (`libheif-js`) được tách thành dynamic chunk **LGPL-3.0** độc lập kèm đầy đủ thông báo giấy phép & nguồn upstream (`THIRD_PARTY_NOTICES.md`, `public/THIRD_PARTY_NOTICES.txt`).
 - Định hướng Global SEO (**English mặc định**, chuyển đổi **Tiếng Việt** phía client bằng từ điển tĩnh nhẹ).
 
 ## 2. Tech Stack Bắt buộc
@@ -17,7 +17,7 @@
   - Dự phòng CPU Tier 3: `MODNet` hoặc `u2netp` (Apache-2.0).
 - **Optical & Encoding Core**: Rust -> WASM (`crates/matte-core-wasm`), cấu hình `rustflags = ["-C", "target-feature=+simd128"]` **chỉ nằm dưới `[target.wasm32-unknown-unknown]`** trong `crates/matte-core-wasm/.cargo/config.toml` (cấm đặt dưới `[build]` toàn cục để `cargo test` trên x86_64/ARM64 không lỗi).
   - Crates: `wasm-bindgen`, `bytemuck`, `png`, `jpeg-encoder` (MIT/Apache-2.0, thuần Rust), `lz4_flex`.
-- **Format Decoders**: Native `createImageBitmap` + lazy-loaded WASM `libheif-js` (chỉ chạy trong Worker, chỉ nạp khi gặp `.heic`/`.heif` không giải mã gốc được).
+- **Format Decoders**: Native `createImageBitmap` + decode PNG thuần Rust (`png` crate cho ảnh PNG không cần resize) + lazy-loaded WASM `libheif-js` (**LGPL-3.0**, tách thành dynamic ES chunk độc lập, chỉ nạp trong Worker khi gặp `.heic`/`.heif` trên trình duyệt không giải mã gốc được như Chrome Windows/Linux/Android; luôn đi kèm `THIRD_PARTY_NOTICES.md` & `public/THIRD_PARTY_NOTICES.txt`).
 - **Storage, Concurrency & ZIP**: OPFS (`FileSystemSyncAccessHandle`), Web Locks API (`navigator.locks`), `client-zip` (chế độ `STORE`).
 - **Hosting & CDN**: Cloudflare Workers Static Assets (`< 25 MiB/file`) + R2 Custom Domain (`models.yourdomain.com`) gắn Cache Rule, CORS/CORP và WAF chống hotlink.
 
@@ -101,6 +101,6 @@ batch-bg-remover/
 9. **CẤM rò rỉ tài nguyên khi xảy ra lỗi**: Mọi `ImageBitmap.close()`, `ort.Tensor.dispose()`, `SyncAccessHandle.close()`, `URL.revokeObjectURL()` bắt buộc đặt trong khối `try ... finally`.
 10. **CẤM để 1 ảnh lỗi làm dừng cả lô**: Mọi lỗi decode hoặc suy luận cấp độ từng ảnh phải được bắt gọn, gắn mã lỗi trên thẻ ảnh đó và tự động xử lý ảnh tiếp theo.
 11. **CẤM dùng `setTimeout` hoặc `requestAnimationFrame` để điều phối hàng đợi lô**: Phải chạy chuỗi tuần tự `Promise` / `MessageChannel` trong Worker kết hợp giữ `navigator.locks` để không bị đóng băng khi ẩn tab.
-12. **CẤM nhúng model/thư viện sai bản quyền thương mại**: Tuyệt đối không dùng trọng số `CC BY-NC` (như BRIA RMBG-2.0) hay thư viện GPL/AGPL; chỉ dùng MIT / Apache-2.0 / BSD.
+12. **CẤM nhúng model/thư viện sai bản quyền thương mại**: Tuyệt đối không dùng trọng số `CC BY-NC` (như BRIA RMBG-2.0) hay thư viện GPL/AGPL; lõi ứng dụng & model chỉ dùng MIT / Apache-2.0 / BSD; ngoại lệ duy nhất là `libheif-js` (**LGPL-3.0**) bắt buộc phải giữ dạng dynamic chunk tải lười độc lập (không liên kết tĩnh vào lõi Rust/WASM) và luôn duy trì thông báo giấy phép + nguồn upstream trong `THIRD_PARTY_NOTICES.md` / `public/THIRD_PARTY_NOTICES.txt`.
 13. **CẤM gọi CDN ngoài cho font hoặc ORT WASM, cấm upload ảnh ra server ngoài**: Toàn bộ font tự host trong `public/fonts/`; ORT `.wasm` tự host trong `dist/` (hoặc R2 versioned nếu vượt `25 MiB`); chỉ kết nối R2 Custom Domain và Cloudflare Web Analytics.
 14. **CẤM đặt `+simd128` trong `[build]` toàn cục của `.cargo/config.toml`**, cấm hardcode domain/URL model trực tiếp trong code nguồn, và cấm tự ý đổi Tech Stack, cài package ngoài kế hoạch hoặc chạy `wrangler deploy` khi chưa có xác nhận rõ ràng của người dùng.
