@@ -75,6 +75,9 @@ jobs:
           VITE_ORT_WASM_BASE_URL: ${{ vars.VITE_ORT_WASM_BASE_URL }}
         run: npm run build
 
+      - name: WASM32 Golden Regression & Bounded Memory Gate
+        run: npm run test:golden
+
       - name: Wrangler deploy dry-run
         run: npm run deploy:dry-run
 

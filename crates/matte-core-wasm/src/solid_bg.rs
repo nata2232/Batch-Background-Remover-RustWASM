@@ -708,21 +708,85 @@ pub fn refine_photo_ai_studio_edges_in_place(
     }
 }
 
-/// Runs the full-resolution **Vector-Grade 2-Color Core-Guided Zero-Halo** pipeline (`1 byte/px` state):
-/// 1. **Strict BG Matching + Chroma Guard**: Flood Fill & Interior Holes match ONLY genuine background
-///    pixels within the tight noise envelope (`tight_bg_tol`, never bloated by `Strong`/`Tight` and never
-///    eating pastel/warm-cream colors like `[236, 223, 204]` on `#FFFFFF`!).
-/// 2. **Component-Level Interior Hole Protection**:
-///    - Default (`remove_all_interior_holes = false`): cuts an enclosed strict-BG component ONLY when the
-///      entire connected pocket has strong AI background confidence (`mean_ai_alpha < 65`).
-///    - Aggressive (`remove_all_interior_holes = true`): cuts all enclosed strict-BG pockets (`>= 12px`)
-///      while Chroma Guard + `tight_bg_tol` still protect warm-cream/pastel wings & fills 100%!
-/// 3. **Wall-Stopped Narrow-Band Multi-Source BFS** (`ceil(4.5 * scale) + choke_steps`, capped at `30`):
-///    handles 100% of anti-aliasing & 4K upscaler haze cleanly without ever crossing solid dark outlines.
-/// 4. **Deep-Core RGB Discovery + Thin-Pastel Fallback (Phases 4a/4b/4c)** BEFORE final alpha:
-///    propagates pure deep-core RGB (`F_core`) outward across `band_nodes` (including un-outlined pastel shapes!).
-/// 5. **Exact 2-Color Core-Guided Projection (`B -> F_core`) + Residual Guard + AI Boost + Pure Core RGB**.
-/// 6. **Post-Unmix Outer Boundary Floating Halo-Dust Cleanup**.
+/// Compact open-addressed power-of-two map storing discovered `F_core` RGB strictly for
+/// narrow-band pixels (`band_nodes`, typically 1–5% of image area), eliminating the full-frame
+/// 144 MB `out_rgba` duplicate buffer at 36 MP while preserving O(1) lookup speed.
+struct BandCoreMap {
+    keys: Vec<u32>,
+    vals: Vec<[u8; 3]>,
+    mask: usize,
+}
+
+impl BandCoreMap {
+    const EMPTY: u32 = u32::MAX;
+
+    fn with_expected_len(expected_nodes: usize) -> Self {
+        let cap = expected_nodes
+            .saturating_mul(2)
+            .max(64)
+            .next_power_of_two();
+        Self {
+            keys: vec![Self::EMPTY; cap],
+            vals: vec![[0, 0, 0]; cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_slot(&self, key: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B1) as usize) & self.mask
+    }
+
+    #[inline(always)]
+    fn contains(&self, key: u32) -> bool {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return true;
+            }
+            if k == Self::EMPTY {
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, key: u32) -> Option<[u8; 3]> {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return Some(self.vals[slot]);
+            }
+            if k == Self::EMPTY {
+                return None;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert_if_absent(&mut self, key: u32, rgb: [u8; 3]) -> bool {
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return false;
+            }
+            if k == Self::EMPTY {
+                self.keys[slot] = key;
+                self.vals[slot] = rgb;
+                return true;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
+/// Runs the full-resolution **Vector-Grade 2-Color Core-Guided Zero-Halo** pipeline (`1 byte/px` state)
+/// returning a newly allocated RGBA output buffer (convenience wrapper over `run_solid_graphic_matte_in_place`).
 pub fn run_solid_graphic_matte(
     rgba_in: &[u8],
     coarse_alpha: &[u8],
@@ -731,9 +795,26 @@ pub fn run_solid_graphic_matte(
     profile: BorderBgProfile,
     cfg: SolidBgConfig,
 ) -> (Vec<u8>, Vec<u8>) {
+    let mut work = rgba_in.to_vec();
+    let alpha =
+        run_solid_graphic_matte_in_place(&mut work, coarse_alpha, width, height, profile, cfg);
+    (work, alpha)
+}
+
+/// Runs the full-resolution **Vector-Grade 2-Color Core-Guided Zero-Halo** pipeline **in-place**
+/// on `rgba` (`1 byte/px` state + compact `BandCoreMap` for narrow-band pixels only), cutting peak
+/// RAM by 1 full RGBA frame (`-67 MB` at 4K, `-144 MB` at 36 MP).
+pub fn run_solid_graphic_matte_in_place(
+    rgba: &mut [u8],
+    coarse_alpha: &[u8],
+    width: usize,
+    height: usize,
+    profile: BorderBgProfile,
+    cfg: SolidBgConfig,
+) -> Vec<u8> {
     let n = width * height;
-    if n == 0 || rgba_in.len() != n * 4 || coarse_alpha.len() != n {
-        return (rgba_in.to_vec(), coarse_alpha.to_vec());
+    if n == 0 || rgba.len() != n * 4 || coarse_alpha.len() != n {
+        return coarse_alpha.to_vec();
     }
 
     let scale = (width.max(height) as f32 / 1024.0).clamp(1.0, 6.0);
@@ -769,7 +850,7 @@ pub fn run_solid_graphic_matte(
     };
     let pastel_chroma_u8 = raw_max_chroma.round() as u8;
 
-    let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba_in);
+    let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba);
 
     // Strictly 1 byte/px state buffer (`16.7 MB` at 3840x4352).
     // Defer `out_rgba` / `out_alpha` writes until after Flood Fill so Flood Fill keeps L1/L2 cache hot
@@ -1543,40 +1624,8 @@ pub fn run_solid_graphic_matte(
     }
     drop(band_queue);
 
-    // 4. Materialize zero-initialized outputs once (BG pixels remain `[0,0,0,0]` / `alpha=0` with ZERO writes!)
-    //    Copy contiguous `STATE_FG` runs from `rgba_in`, and leave `band_nodes` at `[0,0,0,0]` as scratch for F_core!
-    let mut out_rgba = vec![0u8; n * 4];
-    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
-    let mut out_alpha = vec![0u8; n];
-
-    for y in 0..height {
-        let row = y * width;
-        let row_st = &state[row..row + width];
-        let mut x = 0usize;
-        while x < width {
-            // Fast 8-byte skip over contiguous BG runs (cuts 4K BG scan by 8x)
-            while x + 8 <= width && row_st[x..x + 8] == [STATE_BG; 8] {
-                x += 8;
-            }
-            if x >= width {
-                break;
-            }
-            if row_st[x] != STATE_FG {
-                x += 1;
-                continue;
-            }
-            let x0 = x;
-            x += 1;
-            while x + 8 <= width && row_st[x..x + 8] == [STATE_FG; 8] {
-                x += 8;
-            }
-            while x < width && row_st[x] == STATE_FG {
-                x += 1;
-            }
-            out_px[row + x0..row + x].copy_from_slice(&pixels[row + x0..row + x]);
-            out_alpha[row + x0..row + x].fill(255);
-        }
-    }
+    // 4. Compact `BandCoreMap` for narrow-band `F_core` discovery (avoids 144 MB full-frame copy!)
+    let mut band_cores = BandCoreMap::with_expected_len(band_nodes.len());
 
     #[derive(Clone, Copy)]
     struct CoreNode {
@@ -1608,10 +1657,10 @@ pub fn run_solid_graphic_matte(
     }
 
     for &idx_u32 in &band_nodes {
-        let idx = idx_u32 as usize;
-        if out_px[idx][3] != 0 {
+        if band_cores.contains(idx_u32) {
             continue;
         }
+        let idx = idx_u32 as usize;
         let y = idx / width;
         let x = idx - y * width;
 
@@ -1635,7 +1684,7 @@ pub fn run_solid_graphic_matte(
             });
 
         if let Some(rgb) = seed_opt {
-            out_px[idx] = [rgb[0], rgb[1], rgb[2], 1];
+            band_cores.insert_if_absent(idx_u32, rgb);
             cq.push(CoreNode {
                 idx: idx_u32,
                 rgb,
@@ -1648,10 +1697,10 @@ pub fn run_solid_graphic_matte(
     // Seed from solid ink walls (`STATE_WALL`, `a_unmix >= 0.92`) not already seeded by `STATE_FG`.
     for &idx_u32 in &band_nodes {
         let idx = idx_u32 as usize;
-        if out_px[idx][3] == 0 && state[idx] >= STATE_WALL_BASE {
+        if state[idx] >= STATE_WALL_BASE && !band_cores.contains(idx_u32) {
             let p = pixels[idx];
             let rgb = [p[0], p[1], p[2]];
-            out_px[idx] = [rgb[0], rgb[1], rgb[2], 1];
+            band_cores.insert_if_absent(idx_u32, rgb);
             cq.push(CoreNode {
                 idx: idx_u32,
                 rgb,
@@ -1673,10 +1722,10 @@ pub fn run_solid_graphic_matte(
         let next_step = node.step + 1;
 
         let mut expand = |ni: usize| {
-            if is_band_or_wall(state[ni]) && out_px[ni][3] == 0 {
-                out_px[ni] = [node.rgb[0], node.rgb[1], node.rgb[2], 1];
+            let ni_u32 = ni as u32;
+            if is_band_or_wall(state[ni]) && band_cores.insert_if_absent(ni_u32, node.rgb) {
                 cq.push(CoreNode {
-                    idx: ni as u32,
+                    idx: ni_u32,
                     rgb: node.rgb,
                     step: next_step,
                 });
@@ -1709,7 +1758,7 @@ pub fn run_solid_graphic_matte(
         height: usize,
         state: &[u8],
         pixels: &[[u8; 4]],
-        out_px: &mut [[u8; 4]],
+        band_cores: &mut BandCoreMap,
         bg_i32: [i32; 3],
         unmix: &UnmixContext,
         enforce_chroma_guard: bool,
@@ -1720,7 +1769,7 @@ pub fn run_solid_graphic_matte(
         for &idx_u32 in band_nodes {
             let idx = idx_u32 as usize;
             let cur_step = band_step_of(state[idx]);
-            if out_px[idx][3] != 0 || cur_step < 2 {
+            if cur_step < 2 || band_cores.contains(idx_u32) {
                 continue;
             }
             let p = pixels[idx];
@@ -1760,7 +1809,7 @@ pub fn run_solid_graphic_matte(
 
             if is_local_ridge && d2 * 10 >= max_nb_d2 * 7 {
                 let rgb = [p[0], p[1], p[2]];
-                out_px[idx] = [rgb[0], rgb[1], rgb[2], 1];
+                band_cores.insert_if_absent(idx_u32, rgb);
                 cq.push(CoreNode {
                     idx: idx_u32,
                     rgb,
@@ -1778,7 +1827,7 @@ pub fn run_solid_graphic_matte(
         height,
         &state,
         pixels,
-        out_px,
+        &mut band_cores,
         bg_i32,
         &unmix,
         enforce_chroma_guard,
@@ -1799,10 +1848,10 @@ pub fn run_solid_graphic_matte(
         let next_step = node.step + 1;
 
         let mut expand = |ni: usize| {
-            if is_band_or_wall(state[ni]) && out_px[ni][3] == 0 {
-                out_px[ni] = [node.rgb[0], node.rgb[1], node.rgb[2], 1];
+            let ni_u32 = ni as u32;
+            if is_band_or_wall(state[ni]) && band_cores.insert_if_absent(ni_u32, node.rgb) {
                 cq.push(CoreNode {
-                    idx: ni as u32,
+                    idx: ni_u32,
                     rgb: node.rgb,
                     step: next_step,
                 });
@@ -1824,16 +1873,53 @@ pub fn run_solid_graphic_matte(
     }
     drop(cq);
 
-    // 5. Exact 2-Color Core-Guided Alpha Projection (`B -> F_core`) + Residual Guard + AI Boost + Pure Core RGB
+    // 5. In-place Finalization + Exact 2-Color Core-Guided Alpha Projection (`B -> F_core`)
+    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(rgba);
+    let mut out_alpha = vec![0u8; n];
+
+    // Zero `STATE_BG` runs in-place and mark `STATE_FG` runs opaque (`alpha = 255`) with fast 8-byte scans
+    for y in 0..height {
+        let row = y * width;
+        let row_st = &state[row..row + width];
+        let mut x = 0usize;
+        while x < width {
+            if row_st[x] == STATE_BG {
+                let x0 = x;
+                x += 1;
+                while x + 8 <= width && row_st[x..x + 8] == [STATE_BG; 8] {
+                    x += 8;
+                }
+                while x < width && row_st[x] == STATE_BG {
+                    x += 1;
+                }
+                out_px[row + x0..row + x].fill([0, 0, 0, 0]);
+            } else if row_st[x] == STATE_FG {
+                let x0 = x;
+                x += 1;
+                while x + 8 <= width && row_st[x..x + 8] == [STATE_FG; 8] {
+                    x += 8;
+                }
+                while x < width && row_st[x] == STATE_FG {
+                    x += 1;
+                }
+                out_alpha[row + x0..row + x].fill(255);
+                for px in &mut out_px[row + x0..row + x] {
+                    px[3] = 255;
+                }
+            } else {
+                x += 1;
+            }
+        }
+    }
+
     let choke_f = f32::from(preset.choke_steps);
     let inner_start = (2.5 * scale).max(choke_f + 2.0);
     let inner_span = (f32::from(band_px) - inner_start).max(1.0);
 
     for &idx_u32 in &band_nodes {
         let i = idx_u32 as usize;
-        let [sr, sg, sb, _] = pixels[i];
-        let core_tag = out_px[i];
-        let has_core = core_tag[3] == 1;
+        let [sr, sg, sb, _] = out_px[i];
+        let core_opt = band_cores.get(idx_u32);
         let d_f = f32::from(band_step_of(state[i]));
         let ai_a = coarse_alpha[i];
 
@@ -1844,10 +1930,10 @@ pub fn run_solid_graphic_matte(
         let mut raw_alpha = 0.0f32;
         let mut pure_core_rgb = [sr, sg, sb];
 
-        if has_core {
-            let fr = f32::from(core_tag[0]);
-            let fg = f32::from(core_tag[1]);
-            let fb = f32::from(core_tag[2]);
+        if let Some(core_rgb) = core_opt {
+            let fr = f32::from(core_rgb[0]);
+            let fg = f32::from(core_rgb[1]);
+            let fb = f32::from(core_rgb[2]);
             let vr = fr - bg[0];
             let vg = fg - bg[1];
             let vb = fb - bg[2];
@@ -1883,7 +1969,7 @@ pub fn run_solid_graphic_matte(
                 if res_sq <= res_limit_sq {
                     used_two_color = true;
                     raw_alpha = t;
-                    pure_core_rgb = [core_tag[0], core_tag[1], core_tag[2]];
+                    pure_core_rgb = core_rgb;
                 } else if d_f <= 2.0 && dot_pv < 0.0 {
                     // Classic JPEG DCT Gibbs dark ringing / chroma undershoot on the outermost 1–2px
                     // fringe of a high-contrast bright edge over a dark non-black BG (e.g. `[19,23,22]`
@@ -1951,6 +2037,8 @@ pub fn run_solid_graphic_matte(
         }
     }
 
+    drop(band_cores);
+
     // 6. Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (`band_nodes` ONLY, < 1ms)
     //    Checks any low-alpha pixel (`1..110`) touching a transparent (`0`) pixel with zero solid
     //    neighbor (`>= 165`) — removes stray faint dust while preserving tiny solid stars (`>= 200`).
@@ -1979,7 +2067,7 @@ pub fn run_solid_graphic_matte(
         }
     }
 
-    (out_rgba, out_alpha)
+    out_alpha
 }
 
 #[cfg(test)]
@@ -2059,7 +2147,7 @@ mod tests {
         for y in 20..60 {
             for x in 20..44 {
                 let i = (y * w + x) * 4;
-                let on_outline = x < 23 || x >= 41 || y < 23 || y >= 57;
+                let on_outline = !(23..41).contains(&x) || !(23..57).contains(&y);
                 if on_outline {
                     rgba[i..i + 4].copy_from_slice(&[4, 4, 4, 255]);
                 } else {
@@ -2072,7 +2160,7 @@ mod tests {
         for y in 20..36 {
             for x in 60..74 {
                 let i = (y * w + x) * 4;
-                let on_ring = x < 63 || x >= 71 || y < 23 || y >= 33;
+                let on_ring = !(63..71).contains(&x) || !(23..33).contains(&y);
                 if on_ring {
                     rgba[i..i + 4].copy_from_slice(&[4, 4, 4, 255]);
                     coarse_ai[y * w + x] = 255;
@@ -2116,7 +2204,7 @@ mod tests {
         for y in 20..50 {
             for x in 12..34 {
                 let i = (y * w + x) * 4;
-                let outline = x < 15 || x >= 31 || y < 23 || y >= 47;
+                let outline = !(15..31).contains(&x) || !(23..47).contains(&y);
                 if outline {
                     rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
                 } else {
@@ -2130,7 +2218,7 @@ mod tests {
             for x in 42..64 {
                 let i = (y * w + x) * 4;
                 coarse_ai[y * w + x] = 255;
-                let outline = x < 45 || x >= 61 || y < 23 || y >= 39;
+                let outline = !(45..61).contains(&x) || !(23..39).contains(&y);
                 if outline {
                     rgba[i..i + 4].copy_from_slice(&[5, 5, 5, 255]);
                 } else {
@@ -2563,14 +2651,17 @@ mod tests {
             tolerance: 1.35, // Strong
             remove_all_interior_holes: false,
         };
+        let mut work_cold = rgba.clone();
         let t_cold = std::time::Instant::now();
-        let profile = analyze_border_background(&rgba, w, h);
-        let _warmup = run_solid_graphic_matte(&rgba, &coarse_ai, w, h, profile, cfg);
+        let profile = analyze_border_background(&work_cold, w, h);
+        let _warmup = run_solid_graphic_matte_in_place(&mut work_cold, &coarse_ai, w, h, profile, cfg);
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        drop(work_cold);
 
+        let mut out_rgba = rgba;
         let t_warm = std::time::Instant::now();
-        let profile = analyze_border_background(&rgba, w, h);
-        let (out_rgba, out_alpha) = run_solid_graphic_matte(&rgba, &coarse_ai, w, h, profile, cfg);
+        let profile = analyze_border_background(&out_rgba, w, h);
+        let out_alpha = run_solid_graphic_matte_in_place(&mut out_rgba, &coarse_ai, w, h, profile, cfg);
         let elapsed = t_warm.elapsed();
         println!(
             "[4K Zero-Halo v4 Bench] 3840x4352 (16.7 MP) Strong preset: warm={:.2} ms (cold={:.2} ms) | bg_alpha={}, crust_rgb={:?}, core_alpha={}",

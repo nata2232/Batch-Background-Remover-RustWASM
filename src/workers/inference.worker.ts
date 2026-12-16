@@ -88,21 +88,43 @@ function configureOrtEnv(
     preferredProvider === 'wasm' && crossOriginIsolated ? Math.min(4, Math.max(1, threads)) : 1;
 }
 
+interface WebGpuDeviceLike {
+  lost?: Promise<unknown>;
+}
+
+function isWebGpuDeviceLostError(err: unknown): boolean {
+  const message =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
+  return /device\s*(is\s*|was\s*)?lost|gpu.*lost|instance.*destroyed|device.*destroyed|gpudevice.*lost/i.test(
+    message,
+  );
+}
+
 function attachWebGpuDeviceLostListener(): void {
   try {
-    const webgpuEnv = (ort.env as { webgpu?: { device?: { lost?: Promise<unknown> } } }).webgpu;
-    const lostPromise = webgpuEnv?.device?.lost;
-    if (lostPromise && typeof lostPromise.then === 'function') {
-      lostPromise
-        .then(() => {
-          post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
-        })
-        .catch(() => {
-          // Ignore promise rejection if device already closed during cleanup
-        });
-    }
-  } catch {
-    // Non-fatal if browser hides internal WebGPU device handle
+    const webgpuEnv = (
+      ort.env as {
+        webgpu?: { device?: WebGpuDeviceLike | Promise<WebGpuDeviceLike | undefined> };
+      }
+    ).webgpu;
+    const rawDevice = webgpuEnv?.device;
+    if (!rawDevice) return;
+    // Supports both direct GPUDevice (ORT 1.25.1 runtime) and Promise<GPUDevice> (ORT .d.ts / future builds)
+    Promise.resolve(rawDevice)
+      .then((dev) => {
+        const lostPromise = dev?.lost;
+        if (lostPromise && typeof lostPromise.then === 'function') {
+          return lostPromise.then(() => {
+            post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
+          });
+        }
+        return undefined;
+      })
+      .catch((err) => {
+        console.warn('[inference.worker][device-lost-listener]', err);
+      });
+  } catch (err) {
+    console.warn('[inference.worker][device-lost-attach]', err);
   }
 }
 
@@ -434,8 +456,20 @@ async function handleSegmentImage(
       transferables,
     );
   } catch (err) {
-    const code: BatchErrorCode = err instanceof ImageDecodeError ? err.code : 'INFERENCE_FAILED';
+    const isDeviceLost =
+      state?.activeProvider === 'webgpu' &&
+      !(err instanceof ImageDecodeError) &&
+      isWebGpuDeviceLostError(err);
+    const code: BatchErrorCode =
+      err instanceof ImageDecodeError
+        ? err.code
+        : isDeviceLost
+          ? 'WEBGPU_DEVICE_LOST'
+          : 'INFERENCE_FAILED';
     console.error(`[inference.worker][${req.itemId}]`, err);
+    if (isDeviceLost) {
+      post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
+    }
     post({
       type: 'WORKER_ERROR',
       requestId: req.requestId,

@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn encodes_valid_jpeg_markers() {
-        let rgb = vec![240u8, 120, 60].repeat(4);
+        let rgb = [240u8, 120, 60].repeat(4);
         let bytes = encode_rgb_jpeg(&rgb, 2, 2, 92).expect("JPEG encode must succeed");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(bytes.ends_with(&[0xFF, 0xD9]));
