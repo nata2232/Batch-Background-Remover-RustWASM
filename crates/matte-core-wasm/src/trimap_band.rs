@@ -1,3 +1,5 @@
+use crate::png_encode::MAX_DECODED_PNG_PIXELS;
+
 /// Trimap region constants
 pub const TRIMAP_BG: u8 = 0;
 pub const TRIMAP_UNKNOWN: u8 = 128;
@@ -19,41 +21,47 @@ pub fn upsample_mask_bilinear_u8(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let Some(src_n) = src_w.checked_mul(src_h) else {
+        return Vec::new();
+    };
+    let Some(dst_n) = dst_w.checked_mul(dst_h) else {
+        return Vec::new();
+    };
+    if src_n == 0 || dst_n == 0 || src.len() != src_n {
         return Vec::new();
     }
 
-    // Precompute horizontal sampling indices & fixed-point weights (12-bit fraction)
+    // Precompute horizontal sampling indices & fractional weights (f64 prevents precision loss on strip images)
     let mut x0_lut = vec![0usize; dst_w];
     let mut x1_lut = vec![0usize; dst_w];
     let mut fx_lut = vec![0.0f32; dst_w];
 
     let scale_x = if dst_w > 1 {
-        (src_w.saturating_sub(1)) as f32 / (dst_w - 1) as f32
+        (src_w.saturating_sub(1)) as f64 / (dst_w - 1) as f64
     } else {
         0.0
     };
     let scale_y = if dst_h > 1 {
-        (src_h.saturating_sub(1)) as f32 / (dst_h - 1) as f32
+        (src_h.saturating_sub(1)) as f64 / (dst_h - 1) as f64
     } else {
         0.0
     };
 
     for x in 0..dst_w {
-        let sx = x as f32 * scale_x;
+        let sx = x as f64 * scale_x;
         let x0 = (sx.floor() as usize).min(src_w - 1);
         let x1 = (x0 + 1).min(src_w - 1);
         x0_lut[x] = x0;
         x1_lut[x] = x1;
-        fx_lut[x] = sx - x0 as f32;
+        fx_lut[x] = (sx - x0 as f64) as f32;
     }
 
-    let mut out = vec![0u8; dst_w * dst_h];
+    let mut out = vec![0u8; dst_n];
     for y in 0..dst_h {
-        let sy = y as f32 * scale_y;
+        let sy = y as f64 * scale_y;
         let y0 = (sy.floor() as usize).min(src_h - 1);
         let y1 = (y0 + 1).min(src_h - 1);
-        let fy = sy - y0 as f32;
+        let fy = (sy - y0 as f64) as f32;
         let inv_fy = 1.0 - fy;
 
         let row0 = &src[y0 * src_w..(y0 + 1) * src_w];
@@ -81,8 +89,10 @@ pub fn upsample_mask_bilinear_u8(
 /// Used to execute exact binary morphological erosion (`sum == area`) and dilation (`sum > 0`)
 /// independent of radius `r`.
 fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) -> Vec<u32> {
-    let n = width * height;
-    if n == 0 {
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if n == 0 || src.len() != n {
         return Vec::new();
     }
     let r = radius;
@@ -146,7 +156,9 @@ fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) ->
 /// - `TRIMAP_BG` (`0`): definite background (`dilate(alpha > 5) == 0`)
 /// - `TRIMAP_UNKNOWN` (`128`): transition band where Guided Filter refines edges
 pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radius: u32) -> Vec<u8> {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
     if n == 0 || coarse_alpha.len() != n {
         return Vec::new();
     }
@@ -191,7 +203,13 @@ pub fn build_trimap_from_coarse_mask(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    if mask_w == 0 || mask_h == 0 || dst_w == 0 || dst_h == 0 {
+    let Some(mask_n) = mask_w.checked_mul(mask_h) else {
+        return Vec::new();
+    };
+    let Some(dst_n) = dst_w.checked_mul(dst_h) else {
+        return Vec::new();
+    };
+    if mask_n == 0 || dst_n == 0 || coarse_mask.len() != mask_n {
         return Vec::new();
     }
 
@@ -210,15 +228,15 @@ pub fn build_trimap_from_coarse_mask(
         return coarse_trimap;
     }
 
-    // Nearest-neighbor upsample of discrete trimap labels with precomputed x LUT
+    // Nearest-neighbor upsample of discrete trimap labels with u64 index scaling (prevents 32-bit wrap)
     let mut x_lut = vec![0usize; dst_w];
     for (x, slot) in x_lut.iter_mut().enumerate() {
-        *slot = (x * mask_w) / dst_w;
+        *slot = ((x as u64 * mask_w as u64) / dst_w as u64) as usize;
     }
 
-    let mut out = vec![TRIMAP_UNKNOWN; dst_w * dst_h];
+    let mut out = vec![TRIMAP_UNKNOWN; dst_n];
     for y in 0..dst_h {
-        let sy = (y * mask_h) / dst_h;
+        let sy = ((y as u64 * mask_h as u64) / dst_h as u64) as usize;
         let src_row = &coarse_trimap[sy * mask_w..(sy + 1) * mask_w];
         let dst_row = &mut out[y * dst_w..(y + 1) * dst_w];
         for x in 0..dst_w {
@@ -234,9 +252,46 @@ pub fn compress_mask_lz4(mask: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_prepend_size(mask)
 }
 
-/// Decompresses an OPFS `.mask.lz4` payload back into a single-channel 8-bit alpha mask.
+/// Decompresses an OPFS `.mask.lz4` payload after verifying its prepended uncompressed size
+/// exactly equals `expected_len` and does not exceed `MAX_DECODED_PNG_PIXELS` before allocating.
+pub fn decompress_mask_lz4_bounded(
+    compressed: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    if expected_len > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "LZ4 mask expected size ({expected_len}) exceeds safety limit ({MAX_DECODED_PNG_PIXELS})"
+        ));
+    }
+    let (uncompressed_len, payload) = lz4_flex::block::uncompressed_size(compressed)
+        .map_err(|err| format!("LZ4 mask header invalid: {err}"))?;
+    if uncompressed_len != expected_len || uncompressed_len > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "LZ4 mask declared size ({uncompressed_len}) does not match expected ({expected_len})"
+        ));
+    }
+    let restored = lz4_flex::block::decompress(payload, uncompressed_len)
+        .map_err(|err| format!("LZ4 mask decompress failed: {err}"))?;
+    if restored.len() != expected_len {
+        return Err(format!(
+            "LZ4 mask decoded size ({}) does not match expected ({expected_len})",
+            restored.len()
+        ));
+    }
+    Ok(restored)
+}
+
+/// Decompresses an OPFS `.mask.lz4` payload back into a single-channel 8-bit alpha mask,
+/// verifying the prepended size stays within `MAX_DECODED_PNG_PIXELS` before allocating.
 pub fn decompress_mask_lz4(compressed: &[u8]) -> Result<Vec<u8>, String> {
-    lz4_flex::block::decompress_size_prepended(compressed)
+    let (uncompressed_len, payload) = lz4_flex::block::uncompressed_size(compressed)
+        .map_err(|err| format!("LZ4 mask header invalid: {err}"))?;
+    if uncompressed_len > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "LZ4 mask declared size ({uncompressed_len}) exceeds safety limit ({MAX_DECODED_PNG_PIXELS})"
+        ));
+    }
+    lz4_flex::block::decompress(payload, uncompressed_len)
         .map_err(|err| format!("LZ4 mask decompress failed: {err}"))
 }
 
@@ -295,5 +350,28 @@ mod tests {
         assert!(compressed.len() < mask.len());
         let restored = decompress_mask_lz4(&compressed).expect("LZ4 decode must succeed");
         assert_eq!(restored, mask);
+        let bounded =
+            decompress_mask_lz4_bounded(&compressed, mask.len()).expect("bounded LZ4 must succeed");
+        assert_eq!(bounded, mask);
+        assert!(decompress_mask_lz4_bounded(&compressed, mask.len() + 1).is_err());
+    }
+
+    #[test]
+    fn rejects_4_byte_lz4_oom_bombs_before_allocating() {
+        let bombs: &[[u8; 4]] = &[
+            [0x00, 0x00, 0x00, 0x20], // 512 MiB
+            [0xFF, 0xFF, 0xFF, 0x7F], // 2.0 GiB
+            [0x00, 0x00, 0x00, 0xE0], // 3.5 GiB
+        ];
+        for bomb in bombs {
+            assert!(
+                decompress_mask_lz4(bomb).is_err(),
+                "unbounded LZ4 bomb {bomb:?} must fail before alloc"
+            );
+            assert!(
+                decompress_mask_lz4_bounded(bomb, 4096).is_err(),
+                "bounded LZ4 bomb {bomb:?} must fail before alloc"
+            );
+        }
     }
 }

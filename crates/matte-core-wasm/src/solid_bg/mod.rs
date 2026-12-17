@@ -2,7 +2,7 @@
 //!
 //! Submodules:
 //! - [`border_profile`]: 4-edge symmetry/vignette probe & algebraic Color-to-Alpha context.
-//! - [`auto_classifier`]: `< 1ms` 128x128 strided Auto router & gentle Photo/AI studio defringe.
+//! - [`auto_classifier`]: `< 1ms` 128x128 strided Auto router.
 //! - [`flood_fill`]: Scanline span flood fill (const-generic chroma guard) & interior holes.
 //! - [`narrow_band`]: Narrow-band BFS, in-place `BandCoreMap` propagation & 2-color unmixing.
 
@@ -13,7 +13,7 @@ mod narrow_band;
 #[cfg(test)]
 mod tests;
 
-pub use auto_classifier::{classify_auto_matting_mode, refine_photo_ai_studio_edges_in_place};
+pub use auto_classifier::classify_auto_matting_mode;
 pub use border_profile::{analyze_border_background, BorderBgProfile};
 
 use border_profile::UnmixContext;
@@ -125,13 +125,18 @@ pub(super) fn band_step_of(st: u8) -> u8 {
 }
 
 fn preset_params(tolerance: f32, scale: f32) -> SolidPresetParams {
-    if tolerance <= 1.15 {
+    let tol = if tolerance.is_finite() {
+        tolerance
+    } else {
+        1.0
+    };
+    if tol <= 1.15 {
         SolidPresetParams {
             low_clip: 0.08,
             gamma: 1.15,
             choke_steps: 0,
         }
-    } else if tolerance <= 1.50 {
+    } else if tol <= 1.50 {
         SolidPresetParams {
             low_clip: 0.18,
             gamma: 1.45,
@@ -173,8 +178,13 @@ pub fn run_solid_graphic_matte_in_place(
     profile: BorderBgProfile,
     cfg: SolidBgConfig,
 ) -> Vec<u8> {
-    let n = width * height;
-    if n == 0 || rgba.len() != n * 4 || coarse_alpha.len() != n {
+    let Some(n) = width.checked_mul(height) else {
+        return coarse_alpha.to_vec();
+    };
+    let Some(expected_rgba) = n.checked_mul(4) else {
+        return coarse_alpha.to_vec();
+    };
+    if n == 0 || rgba.len() != expected_rgba || coarse_alpha.len() != n {
         return coarse_alpha.to_vec();
     }
 

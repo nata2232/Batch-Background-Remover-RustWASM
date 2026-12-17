@@ -5,6 +5,11 @@ use crate::png_encode::encode_straight_rgba_png;
 pub const SPECKLE_MIN_PIXELS: usize = 12;
 pub const CLEAN_BBOX_ALPHA_THRESHOLD: u8 = 12;
 
+/// Hard output pixel ceiling (`8000x8000 = 64 MP`) enforced before allocating export buffers
+/// so extreme-aspect presets (`1x32768 -> 1:1`) or excessive padding return `Err` cleanly
+/// instead of overflowing 32-bit `usize` or spiking WASM linear memory.
+pub const MAX_EXPORT_PIXELS: usize = 64_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanAlphaBBox {
     pub x: u32,
@@ -63,7 +68,17 @@ pub fn filter_speckles_with_trimap(
     min_speckle_px: usize,
     bbox_threshold: u8,
 ) -> (CleanAlphaBBox, u32) {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return (
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            0,
+        );
+    };
     if n == 0 || alpha.len() != n {
         return (
             CleanAlphaBBox {
@@ -75,11 +90,10 @@ pub fn filter_speckles_with_trimap(
             0,
         );
     }
+    let trimap_opt = trimap_opt.filter(|tm| tm.len() == n);
 
     let mut visited = vec![0u8; n];
     let mut queue: Vec<usize> = Vec::with_capacity(1024);
-    let mut tiny_buf = [0usize; 32];
-    let limit = min_speckle_px.min(tiny_buf.len());
     let mut speckles_removed = 0u32;
 
     let mut min_x = width;
@@ -128,7 +142,6 @@ pub fn filter_speckles_with_trimap(
         visited[start] = 1;
 
         let mut head = 0usize;
-        let mut count = 0usize;
         let mut touches_core = false;
         let mut c_min_x = width;
         let mut c_min_y = height;
@@ -138,11 +151,6 @@ pub fn filter_speckles_with_trimap(
         while head < queue.len() {
             let idx = queue[head];
             head += 1;
-
-            if count < limit {
-                tiny_buf[count] = idx;
-            }
-            count += 1;
 
             let y = idx / width;
             let x = idx - y * width;
@@ -189,8 +197,8 @@ pub fn filter_speckles_with_trimap(
             }
         }
 
-        if !touches_core && count < min_speckle_px {
-            for &idx in &tiny_buf[..count] {
+        if !touches_core && queue.len() < min_speckle_px {
+            for &idx in &queue {
                 alpha[idx] = 0;
             }
             speckles_removed += 1;
@@ -242,7 +250,14 @@ pub fn compute_clean_bbox(
     height: usize,
     bbox_threshold: u8,
 ) -> CleanAlphaBBox {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return CleanAlphaBBox {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    };
     if n == 0 || alpha.len() != n {
         return CleanAlphaBBox {
             x: 0,
@@ -308,8 +323,11 @@ pub fn downscale_straight_rgba_thumbnail(
     height: usize,
     max_dim_px: usize,
 ) -> (Vec<u8>, u32, u32) {
+    let Some(expected_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return (Vec::new(), 0, 0);
+    };
     let long_edge = width.max(height);
-    if long_edge == 0 || max_dim_px == 0 {
+    if width == 0 || height == 0 || max_dim_px == 0 || rgba.len() != expected_len {
         return (Vec::new(), 0, 0);
     }
     if long_edge <= max_dim_px {
@@ -325,11 +343,15 @@ pub fn downscale_straight_rgba_thumbnail(
     let dst_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut dst);
 
     for dy in 0..dst_h {
-        let y0 = (dy * height) / dst_h;
-        let y1 = (((dy + 1) * height) / dst_h).max(y0 + 1).min(height);
+        let y0 = ((dy as u64 * height as u64) / dst_h as u64) as usize;
+        let y1 = ((((dy + 1) as u64 * height as u64) / dst_h as u64) as usize)
+            .max(y0 + 1)
+            .min(height);
         for dx in 0..dst_w {
-            let x0 = (dx * width) / dst_w;
-            let x1 = (((dx + 1) * width) / dst_w).max(x0 + 1).min(width);
+            let x0 = ((dx as u64 * width as u64) / dst_w as u64) as usize;
+            let x1 = ((((dx + 1) as u64 * width as u64) / dst_w as u64) as usize)
+                .max(x0 + 1)
+                .min(width);
 
             let mut sum_a = 0u64;
             let mut sum_r = 0u64;
@@ -392,7 +414,10 @@ pub fn encode_rgb_jpeg(
     height: u16,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let expected_len = usize::from(width) * usize::from(height) * 3;
+    let expected_len = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
     if width == 0 || height == 0 || rgb.len() != expected_len {
         return Err("Invalid RGB buffer length or JPEG dimensions".to_string());
     }
@@ -416,7 +441,11 @@ pub fn apply_export_preset(
     bbox: CleanAlphaBBox,
     opts: ExportPresetOptions,
 ) -> Result<Vec<u8>, String> {
-    if src_w == 0 || src_h == 0 || src_rgba.len() != src_w * src_h * 4 {
+    let expected_src_len = src_w
+        .checked_mul(src_h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Source RGBA dimensions overflow".to_string())?;
+    if src_w == 0 || src_h == 0 || src_rgba.len() != expected_src_len {
         return Err("Invalid source RGBA dimensions".to_string());
     }
 
@@ -431,12 +460,18 @@ pub fn apply_export_preset(
         (0, 0, src_w, src_h)
     };
 
-    // 2. Apply percentage padding around cropped subject
+    // 2. Apply percentage padding around cropped subject (checked arithmetic)
     let pad_ratio = f64::from(opts.padding_percent.min(50)) / 100.0;
     let pad_x = (crop_w as f64 * pad_ratio).round() as usize;
     let pad_y = (crop_h as f64 * pad_ratio).round() as usize;
-    let padded_w = crop_w + pad_x * 2;
-    let padded_h = crop_h + pad_y * 2;
+    let padded_w = pad_x
+        .checked_mul(2)
+        .and_then(|p| crop_w.checked_add(p))
+        .ok_or_else(|| "Export padded width overflow".to_string())?;
+    let padded_h = pad_y
+        .checked_mul(2)
+        .and_then(|p| crop_h.checked_add(p))
+        .ok_or_else(|| "Export padded height overflow".to_string())?;
 
     // 3. Expand canvas to target aspect ratio without stretching the subject
     let (out_w, out_h) = match opts.aspect_mode {
@@ -446,9 +481,19 @@ pub fn apply_export_preset(
             (side, side)
         }
         AspectRatioMode::Portrait4x5 => {
-            // Target w / h = 4 / 5 -> h = ceil(w * 5 / 4), w = ceil(h * 4 / 5)
-            let w_from_h = (padded_h * 4).div_ceil(5);
-            let h_from_w = (padded_w * 5).div_ceil(4);
+            // Target w / h = 4 / 5 -> h = ceil(w * 5 / 4), w = ceil(h * 4 / 5) using u64 math
+            let w_from_h_u64 = (padded_h as u64)
+                .checked_mul(4)
+                .map(|v| v.div_ceil(5))
+                .ok_or_else(|| "Export 4:5 width overflow".to_string())?;
+            let h_from_w_u64 = (padded_w as u64)
+                .checked_mul(5)
+                .map(|v| v.div_ceil(4))
+                .ok_or_else(|| "Export 4:5 height overflow".to_string())?;
+            let w_from_h = usize::try_from(w_from_h_u64)
+                .map_err(|_| "Export 4:5 width exceeds platform limit".to_string())?;
+            let h_from_w = usize::try_from(h_from_w_u64)
+                .map_err(|_| "Export 4:5 height exceeds platform limit".to_string())?;
             if padded_w >= w_from_h {
                 (padded_w, h_from_w)
             } else {
@@ -457,8 +502,17 @@ pub fn apply_export_preset(
         }
     };
 
-    let offset_x = (out_w - crop_w) / 2;
-    let offset_y = (out_h - crop_h) / 2;
+    let out_pixels = out_w
+        .checked_mul(out_h)
+        .ok_or_else(|| "Export output dimensions overflow".to_string())?;
+    if out_pixels == 0 || out_pixels > MAX_EXPORT_PIXELS {
+        return Err(format!(
+            "Export output dimensions ({out_w}x{out_h}) exceed safety limit ({MAX_EXPORT_PIXELS} pixels)"
+        ));
+    }
+
+    let offset_x = out_w.saturating_sub(crop_w) / 2;
+    let offset_y = out_h.saturating_sub(crop_h) / 2;
 
     let src_px: &[[u8; 4]] = bytemuck::cast_slice(src_rgba);
 
@@ -466,7 +520,10 @@ pub fn apply_export_preset(
     if opts.output_jpg {
         let w16 = u16::try_from(out_w).map_err(|_| "Output width exceeds JPEG limit")?;
         let h16 = u16::try_from(out_h).map_err(|_| "Output height exceeds JPEG limit")?;
-        let mut out_rgb = vec![0u8; out_w * out_h * 3];
+        let out_rgb_bytes = out_pixels
+            .checked_mul(3)
+            .ok_or_else(|| "JPEG output buffer size overflow".to_string())?;
+        let mut out_rgb = vec![0u8; out_rgb_bytes];
         let out_rgb_px: &mut [[u8; 3]] = bytemuck::cast_slice_mut(&mut out_rgb);
         out_rgb_px.fill(opts.bg_rgb);
 
@@ -494,7 +551,12 @@ pub fn apply_export_preset(
     }
 
     // PNG output (transparent straight-alpha OR solid-color background)
-    let mut out_rgba = vec![0u8; out_w * out_h * 4];
+    let out_w32 = u32::try_from(out_w).map_err(|_| "Output width exceeds PNG limit")?;
+    let out_h32 = u32::try_from(out_h).map_err(|_| "Output height exceeds PNG limit")?;
+    let out_rgba_bytes = out_pixels
+        .checked_mul(4)
+        .ok_or_else(|| "PNG output buffer size overflow".to_string())?;
+    let mut out_rgba = vec![0u8; out_rgba_bytes];
     let dst_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
     if opts.bg_solid {
         dst_px.fill([opts.bg_rgb[0], opts.bg_rgb[1], opts.bg_rgb[2], 255]);
@@ -521,7 +583,7 @@ pub fn apply_export_preset(
         }
     }
 
-    encode_straight_rgba_png(&out_rgba, out_w as u32, out_h as u32)
+    encode_straight_rgba_png(&out_rgba, out_w32, out_h32)
 }
 
 #[cfg(test)]
@@ -613,6 +675,160 @@ mod tests {
         let (_decoded, ow, oh) = decode_straight_rgba_png(&png).expect("decode preset PNG");
         // 20 + 2*2 = 24 -> 1:1 square = 24x24
         assert_eq!((ow, oh), (24, 24));
+    }
+
+    #[test]
+    fn rejects_extreme_aspect_and_pixel_ceiling_exports_before_allocating() {
+        // 1x32768 -> 1:1 PNG would wrap 32768*32768*4 = 2^32 on wasm32
+        let strip_32k = vec![255u8; 32_768 * 4];
+        let err_32k = apply_export_preset(
+            &strip_32k,
+            1,
+            32_768,
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 32_768,
+            },
+            ExportPresetOptions {
+                auto_trim: false,
+                padding_percent: 0,
+                aspect_mode: AspectRatioMode::Square1x1,
+                bg_solid: false,
+                bg_rgb: [255, 255, 255],
+                output_jpg: false,
+                jpg_quality: 92,
+            },
+        );
+        assert!(err_32k.is_err(), "1x32768 -> 1:1 PNG must return Err");
+
+        // 1x40000 -> 1:1 JPG passes u16 check on dims but exceeds MAX_EXPORT_PIXELS (1.6 GP)
+        let strip_40k = vec![255u8; 40_000 * 4];
+        let err_40k = apply_export_preset(
+            &strip_40k,
+            1,
+            40_000,
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 40_000,
+            },
+            ExportPresetOptions {
+                auto_trim: false,
+                padding_percent: 0,
+                aspect_mode: AspectRatioMode::Square1x1,
+                bg_solid: true,
+                bg_rgb: [255, 255, 255],
+                output_jpg: true,
+                jpg_quality: 90,
+            },
+        );
+        assert!(err_40k.is_err(), "1x40000 -> 1:1 JPG must return Err");
+
+        // 1x10000 -> 1:1 PNG = 100 MP > 64 MP ceiling -> Err before alloc
+        let strip_10k = vec![255u8; 10_000 * 4];
+        let err_10k = apply_export_preset(
+            &strip_10k,
+            1,
+            10_000,
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 10_000,
+            },
+            ExportPresetOptions {
+                auto_trim: false,
+                padding_percent: 0,
+                aspect_mode: AspectRatioMode::Square1x1,
+                bg_solid: false,
+                bg_rgb: [255, 255, 255],
+                output_jpg: false,
+                jpg_quality: 92,
+            },
+        );
+        assert!(err_10k.is_err(), "100 MP export must exceed MAX_EXPORT_PIXELS");
+    }
+
+    #[test]
+    fn exports_portrait_4x5_png_and_jpg_presets_accurately() {
+        let w = 40;
+        let h = 40;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 10..30 {
+            for x in 10..30 {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[60, 140, 220, 255]);
+            }
+        }
+        let bbox = CleanAlphaBBox {
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 20,
+        };
+        let png = apply_export_preset(
+            &rgba,
+            w,
+            h,
+            bbox,
+            ExportPresetOptions {
+                auto_trim: true,
+                padding_percent: 0,
+                aspect_mode: AspectRatioMode::Portrait4x5,
+                bg_solid: true,
+                bg_rgb: [250, 248, 240],
+                output_jpg: false,
+                jpg_quality: 92,
+            },
+        )
+        .expect("4:5 PNG must succeed");
+        let (decoded, ow, oh) = decode_straight_rgba_png(&png).expect("decode 4:5 PNG");
+        assert_eq!((ow, oh), (20, 25));
+        assert_eq!(&decoded[0..4], &[250, 248, 240, 255]);
+
+        let jpg = apply_export_preset(
+            &rgba,
+            w,
+            h,
+            bbox,
+            ExportPresetOptions {
+                auto_trim: true,
+                padding_percent: 10,
+                aspect_mode: AspectRatioMode::Portrait4x5,
+                bg_solid: true,
+                bg_rgb: [255, 255, 255],
+                output_jpg: true,
+                jpg_quality: 90,
+            },
+        )
+        .expect("4:5 JPG must succeed");
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(jpg.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn guards_rlib_speckle_threshold_above_32_and_invalid_thumbnail_inputs() {
+        // 40-pixel isolated component with min_speckle_px = 50 must cleanly clear without panicking
+        let w = 20;
+        let h = 20;
+        let mut alpha = vec![0u8; w * h];
+        for y in 2..7 {
+            for x in 2..10 {
+                alpha[y * w + x] = 200; // 5x8 = 40 pixels
+            }
+        }
+        let (_bbox, removed) = filter_speckles_with_trimap(&mut alpha, None, w, h, 50, 12);
+        assert_eq!(removed, 1);
+        assert_eq!(alpha[3 * w + 3], 0);
+
+        // Mismatched slice or zero dimensions in thumbnail downscale must return empty safely
+        let (empty_buf, ew, eh) = downscale_straight_rgba_thumbnail(&[0u8; 7], 4, 4, 32);
+        assert!(empty_buf.is_empty() && ew == 0 && eh == 0);
+        let (zero_buf, zw, zh) = downscale_straight_rgba_thumbnail(&[], 0, 10, 32);
+        assert!(zero_buf.is_empty() && zw == 0 && zh == 0);
     }
 
     #[test]

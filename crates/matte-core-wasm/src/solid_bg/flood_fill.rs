@@ -39,7 +39,9 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
     tight_bg_tol_sq_i32: i32,
     max_bg_chroma_u8: u8,
 ) -> Vec<(u32, u32, u32, u8)> {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
     if pixels.len() < n || state.len() < n || n == 0 {
         return Vec::new();
     }
@@ -359,12 +361,10 @@ fn flood_interior_hole_component(
     remove_all_interior_holes: bool,
     is_light_bg: bool,
     scale: f32,
-    comp: &mut Vec<u32>,
     hq: &mut Vec<u32>,
     interior_bg_pixels: &mut Vec<u32>,
-    kept_interior_markers: &mut Vec<u32>,
+    any_kept_interior: &mut bool,
 ) {
-    comp.clear();
     hq.clear();
     let mut h_head = 0usize;
     let mut ai_sum = 0u64;
@@ -374,7 +374,6 @@ fn flood_interior_hole_component(
     while h_head < hq.len() {
         let idx = hq[h_head] as usize;
         h_head += 1;
-        comp.push(idx as u32);
         ai_sum += u64::from(coarse_alpha[idx]);
 
         let y = idx / width;
@@ -438,17 +437,18 @@ fn flood_interior_hole_component(
         }
     }
 
+    let comp_len = hq.len();
     let mut should_cut = if remove_all_interior_holes {
-        comp.len() >= MIN_INTERIOR_HOLE_PX
+        comp_len >= MIN_INTERIOR_HOLE_PX
     } else {
-        let mean_ai = ai_sum / comp.len().max(1) as u64;
-        comp.len() >= MIN_AI_HOLE_PX && mean_ai < AI_HOLE_STRICT_MEAN_MAX
+        let mean_ai = ai_sum / comp_len.max(1) as u64;
+        comp_len >= MIN_AI_HOLE_PX && mean_ai < AI_HOLE_STRICT_MEAN_MAX
     };
 
     // Shaded-white specular highlight guard (e.g. bright #FFFFFF highlight on cool-gray shaded sock)
     if should_cut && !remove_all_interior_holes && is_light_bg {
         let max_highlight_px = (220.0 * scale * scale) as usize;
-        if comp.len() <= max_highlight_px {
+        if comp_len <= max_highlight_px {
             let probe_off = (2.0 * scale).round().clamp(2.0, 8.0) as usize;
             let mut border_probes = 0u32;
             let mut shaded_gray_hits = 0u32;
@@ -462,7 +462,7 @@ fn flood_interior_hole_component(
                     && rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32) > tol_sq
             }
 
-            for &c_idx in comp.iter() {
+            for &c_idx in hq.iter() {
                 let idx = c_idx as usize;
                 let y = idx / width;
                 let x = idx - y * width;
@@ -508,12 +508,24 @@ fn flood_interior_hole_component(
     }
 
     if should_cut {
-        for &c_idx in comp.iter() {
+        for &c_idx in hq.iter() {
             state[c_idx as usize] = STATE_BG;
-            interior_bg_pixels.push(c_idx);
+        }
+        // Only record perimeter pixels touching `STATE_FG` for narrow-band seeding (cuts hole RAM 5-20x)
+        for &c_idx in hq.iter() {
+            let idx = c_idx as usize;
+            let y = idx / width;
+            let x = idx - y * width;
+            if (y > 0 && state[idx - width] == STATE_FG)
+                || (y + 1 < height && state[idx + width] == STATE_FG)
+                || (x > 0 && state[idx - 1] == STATE_FG)
+                || (x + 1 < width && state[idx + 1] == STATE_FG)
+            {
+                interior_bg_pixels.push(c_idx);
+            }
         }
     } else {
-        kept_interior_markers.extend_from_slice(comp);
+        *any_kept_interior = true;
     }
 }
 
@@ -534,7 +546,9 @@ pub(super) fn detect_interior_holes(
     is_light_bg: bool,
     scale: f32,
 ) -> Vec<u32> {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
     if n == 0 || pixels.len() < n || coarse_alpha.len() < n || state.len() < n {
         return Vec::new();
     }
@@ -542,9 +556,8 @@ pub(super) fn detect_interior_holes(
     let coarse_alpha = &coarse_alpha[..n];
     let state = &mut state[..n];
     let mut interior_bg_pixels: Vec<u32> = Vec::new();
-    let mut comp: Vec<u32> = Vec::new();
     let mut hq: Vec<u32> = Vec::new();
-    let mut kept_interior_markers: Vec<u32> = Vec::new();
+    let mut any_kept_interior = false;
 
     if remove_all_interior_holes {
         for start in 0..n {
@@ -569,51 +582,63 @@ pub(super) fn detect_interior_holes(
                     true,
                     is_light_bg,
                     scale,
-                    &mut comp,
                     &mut hq,
                     &mut interior_bg_pixels,
-                    &mut kept_interior_markers,
+                    &mut any_kept_interior,
                 );
             }
         }
     } else {
-        let mut hole_seeds: Vec<u32> = Vec::new();
-        for (i, (&st, &ca)) in state.iter().zip(coarse_alpha.iter()).enumerate() {
-            if st == STATE_FG
-                && ca < AI_HOLE_SEED_PREFILTER_MAX
-                && is_strict_bg_pixel(pixels[i], bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
-            {
-                hole_seeds.push(i as u32);
+        // Fast chunked prefilter avoids allocating `hole_seeds` while staying bounds-check-free
+        // on 16.7M+ pixel scans when no AI-confirmed hole candidates exist in a 64-pixel span.
+        let mut base = 0usize;
+        while base < n {
+            let end = (base + 64).min(n);
+            let has_candidate = state[base..end]
+                .iter()
+                .zip(&coarse_alpha[base..end])
+                .any(|(&st, &ca)| st == STATE_FG && ca < AI_HOLE_SEED_PREFILTER_MAX);
+            if has_candidate {
+                for start in base..end {
+                    if state[start] == STATE_FG
+                        && coarse_alpha[start] < AI_HOLE_SEED_PREFILTER_MAX
+                        && is_strict_bg_pixel(
+                            pixels[start],
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                        )
+                    {
+                        flood_interior_hole_component(
+                            start,
+                            width,
+                            height,
+                            pixels,
+                            coarse_alpha,
+                            state,
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                            false,
+                            is_light_bg,
+                            scale,
+                            &mut hq,
+                            &mut interior_bg_pixels,
+                            &mut any_kept_interior,
+                        );
+                    }
+                }
             }
-        }
-        for start_u32 in hole_seeds {
-            let start = start_u32 as usize;
-            if state[start] != STATE_FG {
-                continue;
-            }
-            flood_interior_hole_component(
-                start,
-                width,
-                height,
-                pixels,
-                coarse_alpha,
-                state,
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-                false,
-                is_light_bg,
-                scale,
-                &mut comp,
-                &mut hq,
-                &mut interior_bg_pixels,
-                &mut kept_interior_markers,
-            );
+            base = end;
         }
     }
 
-    for &k_idx in &kept_interior_markers {
-        state[k_idx as usize] = STATE_FG;
+    if any_kept_interior {
+        for st in state.iter_mut() {
+            if *st == STATE_HOLE_VISITED {
+                *st = STATE_FG;
+            }
+        }
     }
 
     interior_bg_pixels

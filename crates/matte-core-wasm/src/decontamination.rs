@@ -6,6 +6,10 @@ pub const ALPHA_DENOM_MIN: f32 = 0.12;
 pub struct DecontaminationConfig {
     pub pyramid_levels: usize,
     pub alpha_denom_min: f32,
+    /// Optional uniform studio backdrop RGB (`0..=255`) from border analysis.
+    /// When `Some`, anchors local background estimation in a single decontamination pass
+    /// without running a destructive second unmix pass.
+    pub studio_bg_rgb: Option<[f32; 3]>,
 }
 
 impl Default for DecontaminationConfig {
@@ -13,6 +17,7 @@ impl Default for DecontaminationConfig {
         Self {
             pyramid_levels: 4,
             alpha_denom_min: ALPHA_DENOM_MIN,
+            studio_bg_rgb: None,
         }
     }
 }
@@ -31,6 +36,7 @@ fn build_pull_push_pyramid(
     width: usize,
     height: usize,
     levels: usize,
+    fallback_rgb: [f32; 3],
 ) -> WeightedColorLevel {
     let mut pyramid = Vec::with_capacity(levels);
     pyramid.push(WeightedColorLevel {
@@ -117,7 +123,7 @@ fn build_pull_push_pyramid(
         let (fallback_r, fallback_g, fallback_b) = if total_w > 1e-6 {
             (avg_r / total_w, avg_g / total_w, avg_b / total_w)
         } else {
-            (128.0, 128.0, 128.0)
+            (fallback_rgb[0], fallback_rgb[1], fallback_rgb[2])
         };
         let top_mut: &mut [[f32; 4]] = bytemuck::cast_slice_mut(&mut top.data);
         for px in top_mut {
@@ -136,13 +142,14 @@ fn build_pull_push_pyramid(
         }
     }
 
-    // Push phase: fill unknown/low-weight pixels from normalized parent level
+    // Push phase: fill unknown/low-weight pixels from normalized parent level (zero-clone split_at_mut)
     for lvl in (0..pyramid.len().saturating_sub(1)).rev() {
-        let (parent_w, parent_h, parent_data) = {
-            let p = &pyramid[lvl + 1];
-            (p.width, p.height, p.data.clone())
-        };
-        let cur = &mut pyramid[lvl];
+        let (lower, upper) = pyramid.split_at_mut(lvl + 1);
+        let cur = &mut lower[lvl];
+        let parent = &upper[0];
+        let parent_w = parent.width;
+        let parent_h = parent.height;
+        let parent_data = &parent.data;
         for y in 0..cur.height {
             let py = (y / 2).min(parent_h - 1);
             for x in 0..cur.width {
@@ -189,10 +196,26 @@ pub fn decontaminate_foreground_in_place(
     height: usize,
     cfg: DecontaminationConfig,
 ) {
-    let n = width * height;
-    if n == 0 || rgba.len() != n * 4 || alpha.len() != n {
+    let Some(n) = width.checked_mul(height) else {
+        return;
+    };
+    let Some(expected_rgba) = n.checked_mul(4) else {
+        return;
+    };
+    if n == 0 || rgba.len() != expected_rgba || alpha.len() != n {
         return;
     }
+
+    let studio_bg = cfg
+        .studio_bg_rgb
+        .filter(|c| c[0].is_finite() && c[1].is_finite() && c[2].is_finite())
+        .map(|c| {
+            [
+                c[0].clamp(0.0, 255.0),
+                c[1].clamp(0.0, 255.0),
+                c[2].clamp(0.0, 255.0),
+            ]
+        });
 
     // Build smooth F_pure/B_local diffusion pyramid at ~0.75-1MP base (step=4 for >8MP, step=2 for >2MP)
     // while keeping the actual pixel unmixing at full (width, height) resolution.
@@ -227,19 +250,55 @@ pub fn decontaminate_foreground_in_place(
                 fg_seed[dst + 2] = f32::from(b);
                 fg_seed[dst + 3] = 1.0;
             } else if a <= 13 {
-                bg_seed[dst] = f32::from(r);
-                bg_seed[dst + 1] = f32::from(g);
-                bg_seed[dst + 2] = f32::from(b);
+                let (br, bg_c, bb) = if let Some(sbg) = studio_bg {
+                    let dr = f32::from(r) - sbg[0];
+                    let dg = f32::from(g) - sbg[1];
+                    let db = f32::from(b) - sbg[2];
+                    let dist_sq = dr * dr + dg * dg + db * db;
+                    if dist_sq <= 40.0 * 40.0 {
+                        (sbg[0], sbg[1], sbg[2])
+                    } else if dist_sq < 80.0 * 80.0 {
+                        let t = (dist_sq.sqrt() - 40.0) / 40.0;
+                        (
+                            sbg[0] * (1.0 - t) + f32::from(r) * t,
+                            sbg[1] * (1.0 - t) + f32::from(g) * t,
+                            sbg[2] * (1.0 - t) + f32::from(b) * t,
+                        )
+                    } else {
+                        (f32::from(r), f32::from(g), f32::from(b))
+                    }
+                } else {
+                    (f32::from(r), f32::from(g), f32::from(b))
+                };
+                bg_seed[dst] = br;
+                bg_seed[dst + 1] = bg_c;
+                bg_seed[dst + 2] = bb;
                 bg_seed[dst + 3] = 1.0;
             }
         }
     }
 
-    let fg_field = build_pull_push_pyramid(fg_seed, pw, ph, cfg.pyramid_levels.max(2));
-    let bg_field = build_pull_push_pyramid(bg_seed, pw, ph, cfg.pyramid_levels.max(2));
+    let fg_field = build_pull_push_pyramid(
+        fg_seed,
+        pw,
+        ph,
+        cfg.pyramid_levels.max(2),
+        [128.0, 128.0, 128.0],
+    );
+    let bg_field = build_pull_push_pyramid(
+        bg_seed,
+        pw,
+        ph,
+        cfg.pyramid_levels.max(2),
+        studio_bg.unwrap_or([128.0, 128.0, 128.0]),
+    );
 
     let inv255 = 1.0f32 / 255.0;
-    let denom_min = cfg.alpha_denom_min.max(0.10);
+    let denom_min = if cfg.alpha_denom_min.is_finite() {
+        cfg.alpha_denom_min.max(0.10)
+    } else {
+        ALPHA_DENOM_MIN
+    };
     let out_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(rgba);
 
     for y in 0..height {
@@ -361,5 +420,103 @@ mod tests {
         assert_eq!(a, 64);
         assert!(r >= 220 && g >= 220 && b >= 220, "Expected clean white hair, got ({r},{g},{b})");
         assert!((i32::from(g) - i32::from(r)).abs() <= 15, "Green spill remained: ({r},{g},{b})");
+    }
+
+    #[test]
+    fn single_pass_studio_unmixing_preserves_hair_rgb_on_white_and_black_backdrops() {
+        let w = 48;
+        let h = 48;
+
+        // 1) Brown hair F=[120,80,50] at alpha=0.30 (77) over white studio backdrop [255,255,255]
+        let mut white_rgba = vec![0u8; w * h * 4];
+        let mut white_alpha = vec![0u8; w * h];
+        let fg = [120u8, 80, 50];
+        let a_f = 77.0f32 / 255.0;
+        let i_white = [
+            (f32::from(fg[0]) * a_f + 255.0 * (1.0 - a_f)).round() as u8,
+            (f32::from(fg[1]) * a_f + 255.0 * (1.0 - a_f)).round() as u8,
+            (f32::from(fg[2]) * a_f + 255.0 * (1.0 - a_f)).round() as u8,
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if x < 20 {
+                    white_rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[fg[0], fg[1], fg[2], 255]);
+                    white_alpha[idx] = 255;
+                } else if x < 26 {
+                    white_rgba[idx * 4..idx * 4 + 4]
+                        .copy_from_slice(&[i_white[0], i_white[1], i_white[2], 255]);
+                    white_alpha[idx] = 77;
+                } else {
+                    white_rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    white_alpha[idx] = 0;
+                }
+            }
+        }
+        decontaminate_foreground_in_place(
+            &mut white_rgba,
+            &white_alpha,
+            w,
+            h,
+            DecontaminationConfig {
+                studio_bg_rgb: Some([255.0, 255.0, 255.0]),
+                ..DecontaminationConfig::default()
+            },
+        );
+        let wi = (24 * w + 23) * 4;
+        assert_eq!(white_rgba[wi + 3], 77);
+        assert!(
+            (i32::from(white_rgba[wi]) - 120).abs() <= 10
+                && (i32::from(white_rgba[wi + 1]) - 80).abs() <= 10
+                && (i32::from(white_rgba[wi + 2]) - 50).abs() <= 10,
+            "White studio brown hair must stay near [120,80,50], got {:?}",
+            &white_rgba[wi..wi + 4]
+        );
+
+        // 2) Blonde hair F=[220,190,130] at alpha=0.30 (77) over black studio backdrop [0,0,0]
+        let mut black_rgba = vec![0u8; w * h * 4];
+        let mut black_alpha = vec![0u8; w * h];
+        let fg_b = [220u8, 190, 130];
+        let i_black = [
+            (f32::from(fg_b[0]) * a_f).round() as u8,
+            (f32::from(fg_b[1]) * a_f).round() as u8,
+            (f32::from(fg_b[2]) * a_f).round() as u8,
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if x < 20 {
+                    black_rgba[idx * 4..idx * 4 + 4]
+                        .copy_from_slice(&[fg_b[0], fg_b[1], fg_b[2], 255]);
+                    black_alpha[idx] = 255;
+                } else if x < 26 {
+                    black_rgba[idx * 4..idx * 4 + 4]
+                        .copy_from_slice(&[i_black[0], i_black[1], i_black[2], 255]);
+                    black_alpha[idx] = 77;
+                } else {
+                    black_rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    black_alpha[idx] = 0;
+                }
+            }
+        }
+        decontaminate_foreground_in_place(
+            &mut black_rgba,
+            &black_alpha,
+            w,
+            h,
+            DecontaminationConfig {
+                studio_bg_rgb: Some([0.0, 0.0, 0.0]),
+                ..DecontaminationConfig::default()
+            },
+        );
+        let bi = (24 * w + 23) * 4;
+        assert_eq!(black_rgba[bi + 3], 77);
+        assert!(
+            (i32::from(black_rgba[bi]) - 220).abs() <= 10
+                && (i32::from(black_rgba[bi + 1]) - 190).abs() <= 10
+                && (i32::from(black_rgba[bi + 2]) - 130).abs() <= 10,
+            "Black studio blonde hair must stay near [220,190,130], got {:?}",
+            &black_rgba[bi..bi + 4]
+        );
     }
 }

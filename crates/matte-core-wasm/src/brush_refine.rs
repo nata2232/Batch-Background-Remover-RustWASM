@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::crop_export::{
     downscale_straight_rgba_thumbnail, CleanAlphaBBox, CLEAN_BBOX_ALPHA_THRESHOLD,
 };
@@ -9,8 +11,14 @@ use crate::trimap_band::{compress_mask_lz4, TRIMAP_BG, TRIMAP_FG, TRIMAP_UNKNOWN
 /// Extra context padding around the dirty brush bounding box (Milestone 4).
 pub const DIRTY_ROI_MARGIN_PX: u32 = 24;
 
-/// Maximum retained Dirty-ROI undo patches per session (~O(1) memory).
+/// Maximum retained Dirty-ROI undo patches per session.
 pub const MAX_UNDO_STEPS: usize = 20;
+
+/// Hard memory budget for retained Dirty-ROI undo snapshots (96 MiB compressed).
+pub const MAX_UNDO_BYTES: usize = 96 * 1024 * 1024;
+
+/// Maximum polyline vertices rasterized in a single stroke (uniformly decimated if exceeded).
+pub const MAX_STROKE_POINTS: usize = 2048;
 
 /// Supported local refinement brush modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,48 +64,99 @@ struct UndoEntry {
     y: usize,
     width: usize,
     height: usize,
-    prev_alpha: Vec<u8>,
-    prev_rgba: Vec<u8>,
+    prev_alpha_lz4: Vec<u8>,
+    prev_rgba_lz4: Vec<u8>,
+}
+
+impl UndoEntry {
+    fn retained_bytes(&self) -> usize {
+        self.prev_alpha_lz4.len() + self.prev_rgba_lz4.len()
+    }
+}
+
+fn decompress_roi_lz4_exact(compressed: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    let (declared, payload) = lz4_flex::block::uncompressed_size(compressed).ok()?;
+    if declared != expected_len {
+        return None;
+    }
+    let out = lz4_flex::block::decompress(payload, declared).ok()?;
+    if out.len() != expected_len {
+        return None;
+    }
+    Some(out)
 }
 
 /// Persistent in-WASM local refinement session holding the original unmasked RGB,
-/// working straight-alpha cutout RGBA, 8-bit alpha matte, and compact Dirty-ROI undo history.
+/// working straight-alpha cutout RGBA, 8-bit alpha matte, and bounded LZ4 Dirty-ROI undo history.
 pub struct BrushSessionCore {
     width: usize,
     height: usize,
     orig_rgba: Vec<u8>,
     work_rgba: Vec<u8>,
     alpha: Vec<u8>,
-    undo_stack: Vec<UndoEntry>,
+    undo_stack: VecDeque<UndoEntry>,
+    undo_bytes: usize,
 }
 
-fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let vx = bx - ax;
     let vy = by - ay;
-    let wx = px - ax;
-    let wy = py - ay;
-    let len_sq = vx * vx + vy * vy;
-    if len_sq <= 1e-6 {
-        return wx * wx + wy * wy;
+    let len = vx.hypot(vy);
+    let dx_a = px - ax;
+    let dy_a = py - ay;
+    if len <= 1e-6 {
+        return dx_a * dx_a + dy_a * dy_a;
     }
-    let t = ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = ax + t * vx;
-    let proj_y = ay + t * vy;
-    let dx = px - proj_x;
-    let dy = py - proj_y;
-    dx * dx + dy * dy
+    let ux = vx / len;
+    let uy = vy / len;
+    if dx_a * ux + dy_a * uy <= 0.0 {
+        return dx_a * dx_a + dy_a * dy_a;
+    }
+    let dx_b = bx - px;
+    let dy_b = by - py;
+    if dx_b * ux + dy_b * uy <= 0.0 {
+        return dx_b * dx_b + dy_b * dy_b;
+    }
+    // Perpendicular distance to the line segment (avoids catastrophic cancellation in `ax + t * vx`
+    // when segment endpoints are far outside the image, e.g. [-1e30, 8] -> [1e30, 8]).
+    let perp = dx_a * uy - dy_a * ux;
+    perp * perp
 }
 
 fn smoothstep_falloff(dist: f32, inner: f32, radius: f32) -> f32 {
+    if !dist.is_finite() || dist >= radius {
+        return 0.0;
+    }
     if dist <= inner {
         return 1.0;
-    }
-    if dist >= radius {
-        return 0.0;
     }
     let span = (radius - inner).max(1e-4);
     let t = (1.0 - (dist - inner) / span).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+fn collect_sanitized_stroke_points(points: &[f32]) -> Vec<[f32; 2]> {
+    let num_pts = points.len() / 2;
+    let mut finite = Vec::with_capacity(num_pts.min(MAX_STROKE_POINTS));
+    for i in 0..num_pts {
+        let px = points[i * 2];
+        let py = points[i * 2 + 1];
+        if px.is_finite() && py.is_finite() {
+            finite.push([px, py]);
+        }
+    }
+    if finite.len() <= MAX_STROKE_POINTS {
+        return finite;
+    }
+    let total = finite.len();
+    let mut decimated = Vec::with_capacity(MAX_STROKE_POINTS);
+    let denom = (MAX_STROKE_POINTS - 1) as u64;
+    let last_idx = (total - 1) as u64;
+    for k in 0..MAX_STROKE_POINTS {
+        let src_idx = ((k as u64 * last_idx) / denom) as usize;
+        decimated.push(finite[src_idx]);
+    }
+    decimated
 }
 
 fn compute_tight_alpha_bbox(alpha: &[u8], width: usize, height: usize) -> CleanAlphaBBox {
@@ -157,8 +216,17 @@ impl BrushSessionCore {
         width: usize,
         height: usize,
     ) -> Result<Self, String> {
-        let n = width * height;
-        if n == 0 || orig_rgba.len() != n * 4 || work_rgba.len() != n * 4 || alpha.len() != n {
+        let n = width
+            .checked_mul(height)
+            .ok_or_else(|| "BrushSessionCore dimensions overflow".to_string())?;
+        let expected_rgba = n
+            .checked_mul(4)
+            .ok_or_else(|| "BrushSessionCore RGBA size overflow".to_string())?;
+        if n == 0
+            || orig_rgba.len() != expected_rgba
+            || work_rgba.len() != expected_rgba
+            || alpha.len() != n
+        {
             return Err("Invalid buffer dimensions for BrushSessionCore".to_string());
         }
         Ok(Self {
@@ -167,7 +235,8 @@ impl BrushSessionCore {
             orig_rgba,
             work_rgba,
             alpha,
-            undo_stack: Vec::with_capacity(MAX_UNDO_STEPS),
+            undo_stack: VecDeque::with_capacity(MAX_UNDO_STEPS),
+            undo_bytes: 0,
         })
     }
 
@@ -191,6 +260,10 @@ impl BrushSessionCore {
         !self.undo_stack.is_empty()
     }
 
+    pub fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+
     fn extract_roi_rgba(&self, rx: usize, ry: usize, rw: usize, rh: usize) -> Vec<u8> {
         let mut out = vec![0u8; rw * rh * 4];
         for dy in 0..rh {
@@ -203,29 +276,48 @@ impl BrushSessionCore {
     }
 
     fn push_undo_roi(&mut self, rx: usize, ry: usize, rw: usize, rh: usize) {
-        if self.undo_stack.len() >= MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        let mut prev_alpha = vec![0u8; rw * rh];
-        let mut prev_rgba = vec![0u8; rw * rh * 4];
-        for dy in 0..rh {
-            let src_a = (ry + dy) * self.width + rx;
-            let dst_a = dy * rw;
-            prev_alpha[dst_a..dst_a + rw].copy_from_slice(&self.alpha[src_a..src_a + rw]);
+        let prev_alpha_lz4 = {
+            let mut prev_alpha = vec![0u8; rw * rh];
+            for dy in 0..rh {
+                let src_a = (ry + dy) * self.width + rx;
+                let dst_a = dy * rw;
+                prev_alpha[dst_a..dst_a + rw].copy_from_slice(&self.alpha[src_a..src_a + rw]);
+            }
+            compress_mask_lz4(&prev_alpha)
+        };
 
-            let src_p = src_a * 4;
-            let dst_p = dst_a * 4;
-            prev_rgba[dst_p..dst_p + rw * 4]
-                .copy_from_slice(&self.work_rgba[src_p..src_p + rw * 4]);
-        }
-        self.undo_stack.push(UndoEntry {
+        let prev_rgba_lz4 = {
+            let prev_rgba = self.extract_roi_rgba(rx, ry, rw, rh);
+            lz4_flex::block::compress_prepend_size(&prev_rgba)
+        };
+
+        let entry = UndoEntry {
             x: rx,
             y: ry,
             width: rw,
             height: rh,
-            prev_alpha,
-            prev_rgba,
-        });
+            prev_alpha_lz4,
+            prev_rgba_lz4,
+        };
+        let entry_bytes = entry.retained_bytes();
+        if entry_bytes > MAX_UNDO_BYTES {
+            // Single incompressible ROI exceeds the undo memory ceiling: drop prior history
+            // so undo never skips over this stroke and retained RAM stays strictly bounded.
+            self.undo_stack.clear();
+            self.undo_bytes = 0;
+            return;
+        }
+        while self.undo_stack.len() >= MAX_UNDO_STEPS
+            || self.undo_bytes.saturating_add(entry_bytes) > MAX_UNDO_BYTES
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.retained_bytes());
+            } else {
+                break;
+            }
+        }
+        self.undo_bytes += entry_bytes;
+        self.undo_stack.push_back(entry);
     }
 
     /// Applies a single brush polyline stroke exclusively inside its Dirty ROI + 24px margin.
@@ -240,22 +332,30 @@ impl BrushSessionCore {
         mode: BrushMode,
         hardness: f32,
     ) -> Option<BrushRoiPatch> {
-        let num_pts = points.len() / 2;
-        if num_pts == 0 || self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || !radius.is_finite() || radius <= 0.0 {
+            return None;
+        }
+
+        let valid_pts = collect_sanitized_stroke_points(points);
+        if valid_pts.is_empty() {
             return None;
         }
 
         let r = radius.clamp(1.0, 256.0);
-        let hard = hardness.clamp(0.1, 0.98);
+        let hard = if hardness.is_finite() {
+            hardness.clamp(0.1, 0.98)
+        } else {
+            0.7
+        };
         let inner = r * hard;
 
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for i in 0..num_pts {
-            let px = points[i * 2];
-            let py = points[i * 2 + 1];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[px_f, py_f] in &valid_pts {
+            let px = f64::from(px_f);
+            let py = f64::from(py_f);
             if px < min_x {
                 min_x = px;
             }
@@ -270,53 +370,105 @@ impl BrushSessionCore {
             }
         }
 
-        let margin = r.ceil() as i32 + DIRTY_ROI_MARGIN_PX as i32;
-        let rx0 = (min_x.floor() as i32 - margin).clamp(0, (self.width - 1) as i32) as usize;
-        let ry0 = (min_y.floor() as i32 - margin).clamp(0, (self.height - 1) as i32) as usize;
-        let rx1 = (max_x.ceil() as i32 + margin + 1).clamp(1, self.width as i32) as usize;
-        let ry1 = (max_y.ceil() as i32 + margin + 1).clamp(1, self.height as i32) as usize;
+        // Clamp ROI bounds in f64 before casting to usize so extreme coordinates like +/-1e30 never wrap
+        let margin = f64::from(r.ceil()) + f64::from(DIRTY_ROI_MARGIN_PX);
+        let wf = self.width as f64;
+        let hf = self.height as f64;
+        let rx0 = ((min_x.floor() - margin).clamp(0.0, wf) as usize).min(self.width);
+        let ry0 = ((min_y.floor() - margin).clamp(0.0, hf) as usize).min(self.height);
+        let rx1 = ((max_x.ceil() + margin + 1.0).clamp(0.0, wf) as usize).min(self.width);
+        let ry1 = ((max_y.ceil() + margin + 1.0).clamp(0.0, hf) as usize).min(self.height);
 
         if rx1 <= rx0 || ry1 <= ry0 {
             return None;
         }
-        let rw = rx1 - rx0;
-        let rh = ry1 - ry0;
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw == 0 || rh == 0 {
+            return None;
+        }
 
         self.push_undo_roi(rx0, ry0, rw, rh);
 
-        // Rasterize polyline capsule falloff weights into compact ROI buffer
-        let r_sq = r * r;
+        // Rasterize polyline capsule falloff weights using per-segment AABB culling
+        let r_f64 = f64::from(r);
+        let r_sq = r_f64 * r_f64;
         let mut strength = vec![0.0f32; rw * rh];
-        for dy in 0..rh {
-            let py = (ry0 + dy) as f32 + 0.5;
-            let s_row = &mut strength[dy * rw..(dy + 1) * rw];
-            for (dx, slot) in s_row.iter_mut().enumerate() {
-                let px = (rx0 + dx) as f32 + 0.5;
-                let mut best_sq = f32::INFINITY;
-                if num_pts == 1 {
-                    let dx0 = px - points[0];
-                    let dy0 = py - points[1];
-                    best_sq = dx0 * dx0 + dy0 * dy0;
-                } else {
-                    for seg in 0..(num_pts - 1) {
-                        let dsq = dist_sq_to_segment(
-                            px,
-                            py,
-                            points[seg * 2],
-                            points[seg * 2 + 1],
-                            points[(seg + 1) * 2],
-                            points[(seg + 1) * 2 + 1],
-                        );
-                        if dsq < best_sq {
-                            best_sq = dsq;
-                            if best_sq <= inner * inner {
-                                break;
-                            }
+        let rx0_f = rx0 as f64;
+        let ry0_f = ry0 as f64;
+        let rx1_f = rx1 as f64;
+        let ry1_f = ry1 as f64;
+
+        if valid_pts.len() == 1 {
+            let ax = f64::from(valid_pts[0][0]);
+            let ay = f64::from(valid_pts[0][1]);
+            let sx0 = ((ax - r_f64).floor().clamp(rx0_f, rx1_f) as usize).clamp(rx0, rx1);
+            let sx1 = ((ax + r_f64).ceil().clamp(rx0_f, rx1_f) as usize)
+                .saturating_add(1)
+                .clamp(rx0, rx1);
+            let sy0 = ((ay - r_f64).floor().clamp(ry0_f, ry1_f) as usize).clamp(ry0, ry1);
+            let sy1 = ((ay + r_f64).ceil().clamp(ry0_f, ry1_f) as usize)
+                .saturating_add(1)
+                .clamp(ry0, ry1);
+
+            for y in sy0..sy1 {
+                let py = y as f64 + 0.5;
+                let dy = y - ry0;
+                let s_row = &mut strength[dy * rw..(dy + 1) * rw];
+                for x in sx0..sx1 {
+                    let px = x as f64 + 0.5;
+                    let dx0 = px - ax;
+                    let dy0 = py - ay;
+                    let dsq = dx0 * dx0 + dy0 * dy0;
+                    if dsq < r_sq {
+                        let w = smoothstep_falloff(dsq.sqrt() as f32, inner, r);
+                        let slot = &mut s_row[x - rx0];
+                        if w > *slot {
+                            *slot = w;
                         }
                     }
                 }
-                if best_sq < r_sq {
-                    *slot = smoothstep_falloff(best_sq.sqrt(), inner, r);
+            }
+        } else {
+            for seg in 0..(valid_pts.len() - 1) {
+                let ax = f64::from(valid_pts[seg][0]);
+                let ay = f64::from(valid_pts[seg][1]);
+                let bx = f64::from(valid_pts[seg + 1][0]);
+                let by = f64::from(valid_pts[seg + 1][1]);
+
+                let sx0 = ((ax.min(bx) - r_f64).floor().clamp(rx0_f, rx1_f) as usize)
+                    .clamp(rx0, rx1);
+                let sx1 = ((ax.max(bx) + r_f64).ceil().clamp(rx0_f, rx1_f) as usize)
+                    .saturating_add(1)
+                    .clamp(rx0, rx1);
+                let sy0 = ((ay.min(by) - r_f64).floor().clamp(ry0_f, ry1_f) as usize)
+                    .clamp(ry0, ry1);
+                let sy1 = ((ay.max(by) + r_f64).ceil().clamp(ry0_f, ry1_f) as usize)
+                    .saturating_add(1)
+                    .clamp(ry0, ry1);
+
+                if sx1 <= sx0 || sy1 <= sy0 {
+                    continue;
+                }
+
+                for y in sy0..sy1 {
+                    let py = y as f64 + 0.5;
+                    let dy = y - ry0;
+                    let s_row = &mut strength[dy * rw..(dy + 1) * rw];
+                    for x in sx0..sx1 {
+                        let slot = &mut s_row[x - rx0];
+                        if *slot >= 1.0 {
+                            continue;
+                        }
+                        let px = x as f64 + 0.5;
+                        let dsq = dist_sq_to_segment(px, py, ax, ay, bx, by);
+                        if dsq < r_sq {
+                            let w = smoothstep_falloff(dsq.sqrt() as f32, inner, r);
+                            if w > *slot {
+                                *slot = w;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -329,7 +481,7 @@ impl BrushSessionCore {
                     let g_row = (ry0 + dy) * self.width + rx0;
                     let s_row = &strength[dy * rw..(dy + 1) * rw];
                     for (dx, &w) in s_row.iter().enumerate() {
-                        if w <= 0.0 {
+                        if !w.is_finite() || w <= 0.0 {
                             continue;
                         }
                         let gi = g_row + dx;
@@ -348,7 +500,7 @@ impl BrushSessionCore {
                     let g_row = (ry0 + dy) * self.width + rx0;
                     let s_row = &strength[dy * rw..(dy + 1) * rw];
                     for (dx, &w) in s_row.iter().enumerate() {
-                        if w <= 0.0 {
+                        if !w.is_finite() || w <= 0.0 {
                             continue;
                         }
                         let gi = g_row + dx;
@@ -393,26 +545,20 @@ impl BrushSessionCore {
                     }
                 }
 
-                let gf_radius = (r * 0.35).round().clamp(4.0, 14.0) as u32;
-                let gf_subsample = if rw * rh > 350_000 { 2 } else { 1 };
-                let guided_alpha = trimap_guided_filter(
-                    &roi_orig,
-                    &roi_alpha,
-                    &roi_trimap,
-                    rw,
-                    rh,
-                    GuidedFilterConfig {
-                        radius: gf_radius,
-                        eps: 2e-4,
-                        subsample: gf_subsample,
-                    },
-                );
+                let trimap_r = (r * 0.7).round().clamp(8.0, 28.0) as u32;
+                let mut gf_cfg = GuidedFilterConfig::for_dimensions(rw, rh, trimap_r);
+                gf_cfg.eps = 2e-4;
+                if rw * rh > 350_000 {
+                    gf_cfg.subsample = gf_cfg.subsample.max(2);
+                }
+                let guided_alpha =
+                    trimap_guided_filter(&roi_orig, &roi_alpha, &roi_trimap, rw, rh, gf_cfg);
 
                 // Smoothly blend refined alpha strictly within brushed region
                 let mut blended_alpha = roi_alpha;
                 for i in 0..(rw * rh) {
                     let w = strength[i];
-                    if w > 0.0 {
+                    if w.is_finite() && w > 0.0 {
                         let old_a = f32::from(blended_alpha[i]);
                         let new_a = f32::from(guided_alpha[i]);
                         blended_alpha[i] =
@@ -437,7 +583,7 @@ impl BrushSessionCore {
                     let r_row = dy * rw;
                     for dx in 0..rw {
                         let li = r_row + dx;
-                        if strength[li] <= 0.0 {
+                        if !strength[li].is_finite() || strength[li] <= 0.0 {
                             continue;
                         }
                         let gi = g_row + dx;
@@ -458,19 +604,25 @@ impl BrushSessionCore {
         })
     }
 
-    /// Reverts the most recent brush stroke in O(ROI) time (< 1ms).
+    /// Reverts the most recent brush stroke in O(ROI) time (< 2ms).
     pub fn undo(&mut self) -> Option<BrushRoiPatch> {
-        let entry = self.undo_stack.pop()?;
+        let entry = self.undo_stack.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(entry.retained_bytes());
+        let roi_px = entry.width.checked_mul(entry.height)?;
+        let roi_rgba_bytes = roi_px.checked_mul(4)?;
+        let prev_alpha = decompress_roi_lz4_exact(&entry.prev_alpha_lz4, roi_px)?;
+        let prev_rgba = decompress_roi_lz4_exact(&entry.prev_rgba_lz4, roi_rgba_bytes)?;
+
         for dy in 0..entry.height {
             let dst_a = (entry.y + dy) * self.width + entry.x;
             let src_a = dy * entry.width;
             self.alpha[dst_a..dst_a + entry.width]
-                .copy_from_slice(&entry.prev_alpha[src_a..src_a + entry.width]);
+                .copy_from_slice(&prev_alpha[src_a..src_a + entry.width]);
 
             let dst_p = dst_a * 4;
             let src_p = src_a * 4;
             self.work_rgba[dst_p..dst_p + entry.width * 4]
-                .copy_from_slice(&entry.prev_rgba[src_p..src_p + entry.width * 4]);
+                .copy_from_slice(&prev_rgba[src_p..src_p + entry.width * 4]);
         }
 
         Some(BrushRoiPatch {
@@ -478,7 +630,7 @@ impl BrushSessionCore {
             y: entry.y as u32,
             width: entry.width as u32,
             height: entry.height as u32,
-            rgba: entry.prev_rgba,
+            rgba: prev_rgba,
         })
     }
 
@@ -605,6 +757,65 @@ mod tests {
         assert!(committed.base_png.starts_with(&[0x89, b'P', b'N', b'G']));
         assert!(committed.thumb_png.starts_with(&[0x89, b'P', b'N', b'G']));
         assert!(committed.bbox.width > 0 && committed.bbox.height > 0);
+    }
+
+    #[test]
+    fn nan_inputs_extreme_coords_and_long_polylines_never_corrupt_or_erase_on_keep() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut orig = vec![0u8; w * h * 4];
+        let mut work = vec![0u8; w * h * 4];
+        let alpha = vec![255u8; w * h];
+        for i in 0..(w * h) {
+            orig[i * 4..i * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+            work[i * 4..i * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+        }
+
+        let mut session = BrushSessionCore::new(orig, work, alpha, w, h).expect("session");
+
+        // 1) Keep with hardness = NaN must NEVER erase opaque pixels
+        let _ = session.apply_stroke(&[32.0, 32.0], 10.0, BrushMode::Keep, f32::NAN);
+        assert_eq!(
+            session.alpha()[32 * w + 32],
+            255,
+            "Keep with hardness=NaN must never erase opaque pixels"
+        );
+
+        // 2) radius = NaN / <= 0 / all-NaN points return None safely
+        assert!(session
+            .apply_stroke(&[32.0, 32.0], f32::NAN, BrushMode::Keep, 0.8)
+            .is_none());
+        assert!(session
+            .apply_stroke(&[32.0, 32.0], -5.0, BrushMode::Keep, 0.8)
+            .is_none());
+        assert!(session
+            .apply_stroke(&[f32::NAN, 10.0, 20.0, f32::INFINITY], 8.0, BrushMode::Keep, 0.8)
+            .is_none());
+
+        // 3) Erase row y=8 then restore using extreme coords [-1e30, 8, 1e30, 8]
+        session
+            .apply_stroke(&[32.0, 8.0], 6.0, BrushMode::Erase, 0.9)
+            .expect("erase");
+        assert_eq!(session.alpha()[8 * w + 32], 0);
+        let patch = session
+            .apply_stroke(&[-1e30, 8.0, 1e30, 8.0], 6.0, BrushMode::Keep, 0.9)
+            .expect("extreme-coord stroke must not wrap or drop");
+        assert!(patch.width == w as u32);
+        assert_eq!(session.alpha()[8 * w + 32], 255);
+
+        // 4) Oversized polyline (> MAX_STROKE_POINTS) decimates cleanly and retains bounded undo bytes
+        let mut long_pts = Vec::with_capacity(6000);
+        for k in 0..3000 {
+            long_pts.push((k as f32 / 3000.0) * 60.0);
+            long_pts.push(48.0);
+        }
+        assert!(session
+            .apply_stroke(&long_pts, 4.0, BrushMode::Erase, 0.8)
+            .is_some());
+        assert_eq!(session.alpha()[48 * w + 30], 0);
+        assert!(session.undo_bytes() > 0 && session.undo_bytes() <= MAX_UNDO_BYTES);
+        assert!(session.undo().is_some());
+        assert_eq!(session.alpha()[48 * w + 30], 255);
     }
 
     #[test]

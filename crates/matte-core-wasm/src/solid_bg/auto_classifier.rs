@@ -1,5 +1,4 @@
-//! Multi-signal `Auto (Smart)` matting mode classifier (`< 1ms` at 4K, O(1) stack memory)
-//! and gentle Studio Zero-Halo edge unmixing for `Photo / AI` mode on uniform backdrops.
+//! Multi-signal `Auto (Smart)` matting mode classifier (`< 1ms` at 4K, O(1) stack memory).
 
 use super::border_profile::{rgb_chroma_u8, rgb_dist_u8, BorderBgProfile};
 use super::{AutoModeReason, MattingMode};
@@ -59,8 +58,19 @@ pub fn classify_auto_matting_mode(
         );
     }
 
-    let n = width * height;
-    if n == 0 || rgba_in.len() != n * 4 || coarse_u8.len() != n || width < 8 || height < 8 {
+    let Some(n) = width.checked_mul(height) else {
+        return (
+            MattingMode::PhotoAi,
+            AutoModeReason::AutoPhotoNonUniformBorder,
+        );
+    };
+    let Some(expected_rgba) = n.checked_mul(4) else {
+        return (
+            MattingMode::PhotoAi,
+            AutoModeReason::AutoPhotoNonUniformBorder,
+        );
+    };
+    if n == 0 || rgba_in.len() != expected_rgba || coarse_u8.len() != n || width < 8 || height < 8 {
         return (
             MattingMode::PhotoAi,
             AutoModeReason::AutoPhotoNonUniformBorder,
@@ -91,14 +101,16 @@ pub fn classify_auto_matting_mode(
     let mut ai_fg_samples = 0u32;
     let mut ai_fuzzy_samples = 0u32;
 
+    let denom_h = grid_h.saturating_sub(1).max(1) as u64;
+    let denom_w = grid_w.saturating_sub(1).max(1) as u64;
     for gy in 0..grid_h {
-        let y = inset + (gy * (usable_h - 1)) / grid_h.saturating_sub(1).max(1);
+        let y = inset + ((gy as u64 * (usable_h - 1) as u64) / denom_h) as usize;
         let y1 = (y + dy).min(height - 1);
         let row = y * width;
         let row1 = y1 * width;
 
         for gx in 0..grid_w {
-            let x = inset + (gx * (usable_w - 1)) / grid_w.saturating_sub(1).max(1);
+            let x = inset + ((gx as u64 * (usable_w - 1) as u64) / denom_w) as usize;
             let x1 = (x + dx).min(width - 1);
 
             let p0 = pixels[row + x];
@@ -185,42 +197,4 @@ pub fn classify_auto_matting_mode(
     }
 
     (MattingMode::PhotoAi, AutoModeReason::AutoPhotoPhotographic)
-}
-
-/// Gentle Studio Zero-Halo Unmixing pass for `Photo / AI` mode when a uniform solid backdrop
-/// is detected (`profile.is_uniform_bg == true`).
-/// Never modifies the AI mask shape (preserving soft-shadow removal), but strictly strips
-/// residual backdrop color spill on semi-transparent boundary pixels (`1..=234`).
-pub fn refine_photo_ai_studio_edges_in_place(
-    work_rgba: &mut [u8],
-    alpha: &[u8],
-    profile: BorderBgProfile,
-) {
-    if !profile.is_uniform_bg || work_rgba.len() != alpha.len() * 4 {
-        return;
-    }
-    let bg = profile.bg_rgb;
-    let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(work_rgba);
-
-    for (px, &a_u8) in out_px.iter_mut().zip(alpha.iter()) {
-        if a_u8 == 0 || a_u8 >= 235 {
-            continue;
-        }
-        let a = f32::from(a_u8) / 255.0;
-        let strength = ((235.0 - f32::from(a_u8)) / 235.0) * 0.65;
-        let inv_denom = 1.0 / a.max(0.18);
-        let inv_a = 1.0 - a;
-
-        let sr = f32::from(px[0]);
-        let sg = f32::from(px[1]);
-        let sb = f32::from(px[2]);
-
-        let ur = ((sr - inv_a * bg[0]) * inv_denom).clamp(0.0, 255.0);
-        let ug = ((sg - inv_a * bg[1]) * inv_denom).clamp(0.0, 255.0);
-        let ub = ((sb - inv_a * bg[2]) * inv_denom).clamp(0.0, 255.0);
-
-        px[0] = (sr * (1.0 - strength) + ur * strength + 0.5) as u8;
-        px[1] = (sg * (1.0 - strength) + ug * strength + 0.5) as u8;
-        px[2] = (sb * (1.0 - strength) + ub * strength + 0.5) as u8;
-    }
 }

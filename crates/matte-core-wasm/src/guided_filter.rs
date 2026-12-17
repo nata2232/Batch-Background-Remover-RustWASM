@@ -20,7 +20,7 @@ impl Default for GuidedFilterConfig {
 
 impl GuidedFilterConfig {
     pub fn for_dimensions(width: usize, height: usize, trimap_radius: u32) -> Self {
-        let pixels = width * height;
+        let pixels = width.saturating_mul(height);
         // He & Sun (2015) Fast Guided Filter: compute linear RGB model at ~1MP (s=4 for >8MP, s=2 for >2MP),
         // then apply full-resolution RGB guide exclusively inside the transition band.
         let subsample = if pixels > 8_000_000 {
@@ -39,64 +39,67 @@ impl GuidedFilterConfig {
     }
 }
 
-/// Fast `O(N)` separable sliding-window box mean on a single-channel `f32` plane.
+/// Fast `O(N)` separable sliding-window box mean on a single-channel `f32` plane using `f64`
+/// running accumulators to eliminate cancellation drift across high-resolution scanlines.
 /// Reuses caller-provided `scratch` and `col_acc` buffers to avoid extra allocations.
 pub fn box_mean_f32(
     src: &[f32],
     dst: &mut [f32],
     scratch: &mut [f32],
-    col_acc: &mut [f32],
+    col_acc: &mut [f64],
     width: usize,
     height: usize,
     radius: usize,
 ) {
-    let n = width * height;
-    if n == 0 {
+    let Some(n) = width.checked_mul(height) else {
+        return;
+    };
+    if n == 0 || src.len() < n || dst.len() < n || scratch.len() < n || col_acc.len() < width {
         return;
     }
     if radius == 0 {
-        dst.copy_from_slice(src);
+        dst[..n].copy_from_slice(&src[..n]);
         return;
     }
 
     let r = radius;
-    let inv_w = 1.0f32 / (2 * r + 1) as f32;
+    let inv_w = 1.0f64 / (2 * r + 1) as f64;
 
-    // 1. Horizontal pass
+    // 1. Horizontal pass (f64 running sum)
     for y in 0..height {
         let row = &src[y * width..(y + 1) * width];
         let out_row = &mut scratch[y * width..(y + 1) * width];
 
-        let mut acc = row[0] * (r + 1) as f32;
+        let mut acc = f64::from(row[0]) * (r + 1) as f64;
         for dx in 1..=r {
-            acc += row[dx.min(width - 1)];
+            acc += f64::from(row[dx.min(width - 1)]);
         }
-        out_row[0] = acc * inv_w;
+        out_row[0] = (acc * inv_w) as f32;
 
         for (x, dst_cell) in out_row.iter_mut().enumerate().skip(1) {
             let add_x = (x + r).min(width - 1);
             let sub_x = x.saturating_sub(r + 1);
-            acc += row[add_x] - row[sub_x];
-            *dst_cell = acc * inv_w;
+            acc += f64::from(row[add_x]) - f64::from(row[sub_x]);
+            *dst_cell = (acc * inv_w) as f32;
         }
     }
 
-    // 2. Vertical pass (SIMD-friendly contiguous row loops)
+    // 2. Vertical pass (f64 running column accumulators)
     let first_row = &scratch[..width];
-    let init_mult = (r + 1) as f32;
+    let init_mult = (r + 1) as f64;
     for x in 0..width {
-        col_acc[x] = first_row[x] * init_mult;
+        col_acc[x] = f64::from(first_row[x]) * init_mult;
     }
     for dy in 1..=r {
         let row_idx = dy.min(height - 1) * width;
         let row = &scratch[row_idx..row_idx + width];
         for x in 0..width {
-            col_acc[x] += row[x];
+            col_acc[x] += f64::from(row[x]);
         }
     }
     let dst0 = &mut dst[..width];
     for x in 0..width {
-        dst0[x] = col_acc[x] * inv_w;
+        dst0[x] = (col_acc[x] * inv_w) as f32;
     }
 
     for y in 1..height {
@@ -106,9 +109,9 @@ pub fn box_mean_f32(
         let sub_row = &scratch[sub_y..sub_y + width];
         let dst_row = &mut dst[y * width..(y + 1) * width];
         for x in 0..width {
-            let v = col_acc[x] + add_row[x] - sub_row[x];
+            let v = col_acc[x] + f64::from(add_row[x]) - f64::from(sub_row[x]);
             col_acc[x] = v;
-            dst_row[x] = v * inv_w;
+            dst_row[x] = (v * inv_w) as f32;
         }
     }
 }
@@ -127,8 +130,13 @@ pub fn trimap_guided_filter(
     height: usize,
     cfg: GuidedFilterConfig,
 ) -> Vec<u8> {
-    let n = width * height;
-    if n == 0 || rgba.len() != n * 4 || coarse_alpha.len() != n || trimap.len() != n {
+    let Some(n) = width.checked_mul(height) else {
+        return coarse_alpha.to_vec();
+    };
+    let Some(expected_rgba) = n.checked_mul(4) else {
+        return coarse_alpha.to_vec();
+    };
+    if n == 0 || rgba.len() != expected_rgba || coarse_alpha.len() != n || trimap.len() != n {
         return coarse_alpha.to_vec();
     }
 
@@ -138,7 +146,7 @@ pub fn trimap_guided_filter(
     let sn = sw * sh;
     let r_sub = ((cfg.radius as usize) / s).max(2);
 
-    // 1. Subsample RGB guide & coarse alpha into contiguous planar f32 arrays
+    // 1. Subsample RGB guide & coarse alpha into contiguous planar f32 arrays using full s*s area averaging
     let mut ir = vec![0.0f32; sn];
     let mut ig = vec![0.0f32; sn];
     let mut ib = vec![0.0f32; sn];
@@ -155,43 +163,120 @@ pub fn trimap_guided_filter(
             ib[i] = f32::from(b) * inv255;
             p[i] = f32::from(coarse_alpha[i]) * inv255;
         }
-    } else {
+    } else if s == 2 {
+        let scale_full = 0.25 * inv255;
         for sy in 0..sh {
-            let y0 = (sy * s).min(height - 1);
-            let y1 = (y0 + 1).min(height - 1);
-            let row0 = y0 * width;
-            let row1 = y1 * width;
+            let y0 = sy * 2;
+            let y1 = (y0 + 2).min(height);
+            let dst_row = sy * sw;
+            if y1 - y0 == 2 {
+                let row0 = y0 * width;
+                let row1 = (y0 + 1) * width;
+                for sx in 0..sw {
+                    let x0 = sx * 2;
+                    let idx = dst_row + sx;
+                    if x0 + 2 <= width {
+                        let p00 = pixels[row0 + x0];
+                        let p10 = pixels[row0 + x0 + 1];
+                        let p01 = pixels[row1 + x0];
+                        let p11 = pixels[row1 + x0 + 1];
+                        ir[idx] = f32::from(
+                            u16::from(p00[0])
+                                + u16::from(p10[0])
+                                + u16::from(p01[0])
+                                + u16::from(p11[0]),
+                        ) * scale_full;
+                        ig[idx] = f32::from(
+                            u16::from(p00[1])
+                                + u16::from(p10[1])
+                                + u16::from(p01[1])
+                                + u16::from(p11[1]),
+                        ) * scale_full;
+                        ib[idx] = f32::from(
+                            u16::from(p00[2])
+                                + u16::from(p10[2])
+                                + u16::from(p01[2])
+                                + u16::from(p11[2]),
+                        ) * scale_full;
+                        p[idx] = f32::from(
+                            u16::from(coarse_alpha[row0 + x0])
+                                + u16::from(coarse_alpha[row0 + x0 + 1])
+                                + u16::from(coarse_alpha[row1 + x0])
+                                + u16::from(coarse_alpha[row1 + x0 + 1]),
+                        ) * scale_full;
+                    } else {
+                        let p00 = pixels[row0 + x0];
+                        let p01 = pixels[row1 + x0];
+                        let scale = 0.5 * inv255;
+                        ir[idx] = f32::from(u16::from(p00[0]) + u16::from(p01[0])) * scale;
+                        ig[idx] = f32::from(u16::from(p00[1]) + u16::from(p01[1])) * scale;
+                        ib[idx] = f32::from(u16::from(p00[2]) + u16::from(p01[2])) * scale;
+                        p[idx] = f32::from(
+                            u16::from(coarse_alpha[row0 + x0]) + u16::from(coarse_alpha[row1 + x0]),
+                        ) * scale;
+                    }
+                }
+            } else {
+                let row0 = y0 * width;
+                for sx in 0..sw {
+                    let x0 = sx * 2;
+                    let x1 = (x0 + 2).min(width);
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut sa = 0u32;
+                    for x in x0..x1 {
+                        let px = pixels[row0 + x];
+                        sr += u32::from(px[0]);
+                        sg += u32::from(px[1]);
+                        sb += u32::from(px[2]);
+                        sa += u32::from(coarse_alpha[row0 + x]);
+                    }
+                    let scale = inv255 / (x1 - x0) as f32;
+                    let idx = dst_row + sx;
+                    ir[idx] = sr as f32 * scale;
+                    ig[idx] = sg as f32 * scale;
+                    ib[idx] = sb as f32 * scale;
+                    p[idx] = sa as f32 * scale;
+                }
+            }
+        }
+    } else {
+        // Full s*s area averaging (e.g. full 4x4 = 16px block when s == 4 for >8MP images)
+        for sy in 0..sh {
+            let y0 = sy * s;
+            let y1 = (y0 + s).min(height);
             let dst_row = sy * sw;
             for sx in 0..sw {
-                let x0 = (sx * s).min(width - 1);
-                let x1 = (x0 + 1).min(width - 1);
-                let p00 = pixels[row0 + x0];
-                let p10 = pixels[row0 + x1];
-                let p01 = pixels[row1 + x0];
-                let p11 = pixels[row1 + x1];
-                let scale = 0.25 * inv255;
+                let x0 = sx * s;
+                let x1 = (x0 + s).min(width);
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sa = 0u32;
+                for y in y0..y1 {
+                    let row = y * width;
+                    for x in x0..x1 {
+                        let px = pixels[row + x];
+                        sr += u32::from(px[0]);
+                        sg += u32::from(px[1]);
+                        sb += u32::from(px[2]);
+                        sa += u32::from(coarse_alpha[row + x]);
+                    }
+                }
+                let count = ((y1 - y0) * (x1 - x0)) as f32;
+                let scale = inv255 / count;
                 let idx = dst_row + sx;
-                ir[idx] =
-                    f32::from(u16::from(p00[0]) + u16::from(p10[0]) + u16::from(p01[0]) + u16::from(p11[0]))
-                        * scale;
-                ig[idx] =
-                    f32::from(u16::from(p00[1]) + u16::from(p10[1]) + u16::from(p01[1]) + u16::from(p11[1]))
-                        * scale;
-                ib[idx] =
-                    f32::from(u16::from(p00[2]) + u16::from(p10[2]) + u16::from(p01[2]) + u16::from(p11[2]))
-                        * scale;
-                p[idx] = f32::from(
-                    u16::from(coarse_alpha[row0 + x0])
-                        + u16::from(coarse_alpha[row0 + x1])
-                        + u16::from(coarse_alpha[row1 + x0])
-                        + u16::from(coarse_alpha[row1 + x1]),
-                ) * scale;
+                ir[idx] = sr as f32 * scale;
+                ig[idx] = sg as f32 * scale;
+                ib[idx] = sb as f32 * scale;
+                p[idx] = sa as f32 * scale;
             }
         }
     }
 
     let mut scratch = vec![0.0f32; sn];
-    let mut col_acc = vec![0.0f32; sw];
+    let mut col_acc = vec![0.0f64; sw];
 
     let mut mean_r = vec![0.0f32; sn];
     let mut mean_g = vec![0.0f32; sn];
@@ -303,14 +388,14 @@ pub fn trimap_guided_filter(
     let mut b_coef = vec![0.0f32; sn];
 
     for i in 0..sn {
-        let rr = var_rr[i];
-        let rg = var_rg[i];
-        let rb = var_rb[i];
-        let gg = var_gg[i];
-        let gb = var_gb[i];
-        let bb = var_bb[i];
+        let rr = f64::from(var_rr[i]);
+        let rg = f64::from(var_rg[i]);
+        let rb = f64::from(var_rb[i]);
+        let gg = f64::from(var_gg[i]);
+        let gb = f64::from(var_gb[i]);
+        let bb = f64::from(var_bb[i]);
 
-        // Cofactors of symmetric 3x3 matrix
+        // Cofactors of symmetric 3x3 covariance matrix solved in f64; require strictly positive det
         let c00 = gg * bb - gb * gb;
         let c01 = gb * rb - rg * bb;
         let c02 = rg * gb - gg * rb;
@@ -319,15 +404,15 @@ pub fn trimap_guided_filter(
         let c22 = rr * gg - rg * rg;
 
         let det = rr * c00 + rg * c01 + rb * c02;
-        let inv_det = if det.abs() > 1e-12 { 1.0 / det } else { 0.0 };
+        let inv_det = if det > 1e-10 { 1.0 / det } else { 0.0 };
 
-        let crp = cov_rp[i];
-        let cgp = cov_gp[i];
-        let cbp = cov_bp[i];
+        let crp = f64::from(cov_rp[i]);
+        let cgp = f64::from(cov_gp[i]);
+        let cbp = f64::from(cov_bp[i]);
 
-        let a_r = (c00 * crp + c01 * cgp + c02 * cbp) * inv_det;
-        let a_g = (c01 * crp + c11 * cgp + c12 * cbp) * inv_det;
-        let a_b = (c02 * crp + c12 * cgp + c22 * cbp) * inv_det;
+        let a_r = ((c00 * crp + c01 * cgp + c02 * cbp) * inv_det) as f32;
+        let a_g = ((c01 * crp + c11 * cgp + c12 * cbp) * inv_det) as f32;
+        let a_b = ((c02 * crp + c12 * cgp + c22 * cbp) * inv_det) as f32;
 
         ar[i] = a_r;
         ag[i] = a_g;
@@ -371,12 +456,12 @@ pub fn trimap_guided_filter(
     // 4. Trimap-Constrained full-resolution apply (hard-lock core FG=255 and BG=0)
     let mut out = vec![0u8; n];
     let scale_x = if width > 1 {
-        (sw - 1) as f32 / (width - 1) as f32
+        (sw - 1) as f64 / (width - 1) as f64
     } else {
         0.0
     };
     let scale_y = if height > 1 {
-        (sh - 1) as f32 / (height - 1) as f32
+        (sh - 1) as f64 / (height - 1) as f64
     } else {
         0.0
     };
@@ -386,19 +471,19 @@ pub fn trimap_guided_filter(
     let mut sx1_lut = vec![0usize; width];
     let mut wx_lut = vec![0.0f32; width];
     for x in 0..width {
-        let fx = x as f32 * scale_x;
+        let fx = x as f64 * scale_x;
         let sx0 = (fx.floor() as usize).min(sw - 1);
         sx0_lut[x] = sx0;
         sx1_lut[x] = (sx0 + 1).min(sw - 1);
-        wx_lut[x] = fx - sx0 as f32;
+        wx_lut[x] = (fx - sx0 as f64) as f32;
     }
 
     for y in 0..height {
         let row_offset = y * width;
-        let fy_full = y as f32 * scale_y;
+        let fy_full = y as f64 * scale_y;
         let sy0 = (fy_full.floor() as usize).min(sh - 1);
         let sy1 = (sy0 + 1).min(sh - 1);
-        let wy = fy_full - sy0 as f32;
+        let wy = (fy_full - sy0 as f64) as f32;
         let inv_wy = 1.0 - wy;
         let srow0 = sy0 * sw;
         let srow1 = sy1 * sw;
@@ -501,5 +586,66 @@ mod tests {
         // Far background MUST remain hard-locked at 0
         assert_eq!(refined[0], 0);
         assert_eq!(refined[w * h - 1], 0);
+    }
+
+    #[test]
+    fn subsample_4_averages_full_4x4_blocks_and_f64_box_mean_stays_accurate() {
+        // Test s=4 where bottom-right 2x2 pixels of each 4x4 block carry the signal (previously ignored!)
+        let w = 64usize;
+        let h = 64usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut coarse = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let right_half = x >= 32;
+                let in_br_subcell = (x % 4) >= 2 && (y % 4) >= 2;
+                if right_half {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[240, 240, 240, 255]);
+                    coarse[idx] = if in_br_subcell { 255 } else { 0 };
+                } else {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[20, 20, 20, 255]);
+                    coarse[idx] = 0;
+                }
+            }
+        }
+        let trimap = vec![crate::trimap_band::TRIMAP_UNKNOWN; w * h];
+        let refined = trimap_guided_filter(
+            &rgba,
+            &coarse,
+            &trimap,
+            w,
+            h,
+            GuidedFilterConfig {
+                radius: 8,
+                eps: 2.5e-4,
+                subsample: 4,
+            },
+        );
+        // Full 4x4 averaging sees 25% of right-half pixels = 255 (~64), whereas old 2x2-only saw 0 everywhere!
+        let right_sample = refined[32 * w + 48];
+        assert!(
+            (45..=85).contains(&right_sample),
+            "s=4 must average full 4x4 block (~64), got {right_sample}"
+        );
+
+        // High-contrast stripe f64 box_mean_f32 must have zero drift on flat constant tail
+        let bw = 512usize;
+        let bh = 16usize;
+        let mut src = vec![0.0f32; bw * bh];
+        for y in 0..bh {
+            for x in 0..256 {
+                src[y * bw + x] = if x % 2 == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        let mut dst = vec![0.0f32; bw * bh];
+        let mut scratch = vec![0.0f32; bw * bh];
+        let mut col_acc = vec![0.0f64; bw];
+        box_mean_f32(&src, &mut dst, &mut scratch, &mut col_acc, bw, bh, 8);
+        assert!(
+            dst[8 * bw + 400].abs() < 1e-6,
+            "f64 box_mean must not drift on zero tail: {}",
+            dst[8 * bw + 400]
+        );
     }
 }

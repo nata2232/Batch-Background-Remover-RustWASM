@@ -8,14 +8,16 @@ use crate::crop_export::{
 };
 use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationConfig};
 use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
-use crate::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
+use crate::png_encode::{
+    decode_straight_rgba_png, encode_straight_rgba_png, MAX_DECODED_PNG_PIXELS,
+};
 use crate::solid_bg::{
-    analyze_border_background, classify_auto_matting_mode, refine_photo_ai_studio_edges_in_place,
-    run_solid_graphic_matte_in_place, AutoModeReason, MattingMode, SolidBgConfig,
+    analyze_border_background, classify_auto_matting_mode, run_solid_graphic_matte_in_place,
+    AutoModeReason, MattingMode, SolidBgConfig,
 };
 use crate::trimap_band::{
-    adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4, decompress_mask_lz4,
-    upsample_mask_bilinear_u8,
+    adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4,
+    decompress_mask_lz4_bounded, upsample_mask_bilinear_u8,
 };
 
 /// Minimum edge-choke tolerance applied when `MattingMode::Auto` resolves to `SolidGraphic`
@@ -81,9 +83,9 @@ pub fn open_brush_session_core(
     }
 
     let alpha = if !mask_lz4.is_empty() {
-        match decompress_mask_lz4(mask_lz4) {
-            Ok(restored) if restored.len() == n => restored,
-            _ => {
+        match decompress_mask_lz4_bounded(mask_lz4, n) {
+            Ok(restored) => restored,
+            Err(_) => {
                 let px: &[[u8; 4]] = bytemuck::cast_slice(&work_rgba);
                 px.iter().map(|p| p[3]).collect()
             }
@@ -116,18 +118,30 @@ pub fn run_pipeline_in_place(
     let mw = mask_w as usize;
     let mh = mask_h as usize;
 
-    let expected_rgba = w
+    let pixel_count = w
         .checked_mul(h)
-        .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| "Image dimensions overflow".to_string())?;
+    if pixel_count == 0 || pixel_count > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "Image dimensions ({width}x{height}) exceed safety limit ({MAX_DECODED_PNG_PIXELS} pixels)"
+        ));
+    }
+    let expected_rgba = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "Image RGBA buffer size overflow".to_string())?;
     let expected_mask = mw
         .checked_mul(mh)
         .ok_or_else(|| "Mask dimensions overflow".to_string())?;
+    if expected_mask == 0 || expected_mask > MAX_DECODED_PNG_PIXELS {
+        return Err(format!(
+            "Mask dimensions ({mask_w}x{mask_h}) exceed safety limit ({MAX_DECODED_PNG_PIXELS} pixels)"
+        ));
+    }
 
-    if w == 0 || h == 0 || rgba_buf.len() != expected_rgba {
+    if rgba_buf.len() != expected_rgba {
         return Err("Invalid RGBA buffer size for optical matting".to_string());
     }
-    if mw == 0 || mh == 0 || coarse_mask.len() != expected_mask {
+    if coarse_mask.len() != expected_mask {
         return Err("Invalid coarse mask buffer size for optical matting".to_string());
     }
 
@@ -153,12 +167,24 @@ pub fn run_pipeline_in_place(
     };
 
     let effective_solid_cfg = if mode == MattingMode::Auto {
+        let clean_tol = if solid_cfg.tolerance.is_finite() {
+            solid_cfg.tolerance
+        } else {
+            AUTO_SOLID_MIN_TOLERANCE
+        };
         SolidBgConfig {
-            tolerance: solid_cfg.tolerance.max(AUTO_SOLID_MIN_TOLERANCE),
+            tolerance: clean_tol.max(AUTO_SOLID_MIN_TOLERANCE),
             remove_all_interior_holes: solid_cfg.remove_all_interior_holes,
         }
     } else {
-        solid_cfg
+        SolidBgConfig {
+            tolerance: if solid_cfg.tolerance.is_finite() {
+                solid_cfg.tolerance
+            } else {
+                1.0
+            },
+            remove_all_interior_holes: solid_cfg.remove_all_interior_holes,
+        }
     };
 
     let (refined_alpha, bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
@@ -196,11 +222,11 @@ pub fn run_pipeline_in_place(
             &alpha_out,
             w,
             h,
-            DecontaminationConfig::default(),
+            DecontaminationConfig {
+                studio_bg_rgb: solid_bg_detected.then_some(border_profile.bg_rgb),
+                ..DecontaminationConfig::default()
+            },
         );
-        if solid_bg_detected {
-            refine_photo_ai_studio_edges_in_place(&mut rgba_buf, &alpha_out, border_profile);
-        }
         (alpha_out, clean_bbox, removed)
     };
 

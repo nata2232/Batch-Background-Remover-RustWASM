@@ -154,7 +154,10 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
         max_side_med_diff: 255.0,
     };
 
-    if width < 8 || height < 8 || rgba.len() != width * height * 4 {
+    let Some(expected_rgba) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return default_false;
+    };
+    if width < 8 || height < 8 || rgba.len() != expected_rgba {
         return default_false;
     }
 
@@ -165,7 +168,9 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
         .min((height - inset * 2) / 2)
         .max(1);
     let step = (width.max(height) / 1024).max(1);
-    let est_side = ((width.max(height) / step + 1) * ring).min(width * height);
+    let est_side = (width.max(height) / step + 1)
+        .saturating_mul(ring)
+        .min(width.saturating_mul(height));
 
     let mut top_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);
     let mut bot_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);

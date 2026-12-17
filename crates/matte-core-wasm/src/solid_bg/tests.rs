@@ -550,6 +550,48 @@ fn protects_ai_uncertain_white_shoe_toe_and_shaded_sock_while_cutting_letter_cou
 }
 
 #[test]
+fn nan_tolerance_defaults_to_balanced_and_dense_band_core_map_handles_intricate_grid() {
+    // 1) Non-finite tolerance must fall back to Balanced (choke_steps == 0), NEVER Tight!
+    let p_nan = super::preset_params(f32::NAN, 4.0);
+    assert_eq!(p_nan.choke_steps, 0);
+    assert!((p_nan.low_clip - 0.08).abs() < 1e-6);
+
+    let p_inf = super::preset_params(f32::INFINITY, 4.0);
+    assert_eq!(p_inf.choke_steps, 0);
+
+    // 2) High-frequency pastel line grid covering >50% of pixels triggers BandCoreMap::Dense cleanly
+    let w = 128usize;
+    let h = 128usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let coarse_ai = vec![255u8; w * h];
+    for y in 8..h - 8 {
+        for x in 8..w - 8 {
+            if (y % 8 < 2) || (x % 8 < 2) {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[210, 170, 130, 255]);
+            }
+        }
+    }
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+    let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: true,
+        },
+    );
+    // Exterior white background & enclosed grid squares cut to 0; grid lines preserved opaque!
+    assert_eq!(out_alpha[2 * w + 2], 0);
+    assert_eq!(out_alpha[20 * w + 20], 0);
+    assert!(out_alpha[16 * w + 20] >= 200, "intricate grid line must remain visible");
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

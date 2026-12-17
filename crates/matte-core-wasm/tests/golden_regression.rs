@@ -4,7 +4,11 @@
 //! `matte-core-wasm` is verified against all 8 real-world POD/Photo archetypes,
 //! alpha/halo fidelity metrics, and adversarial edge-case inputs.
 
-use matte_core_wasm::png_encode::decode_straight_rgba_png;
+use matte_core_wasm::crop_export::{
+    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions,
+};
+use matte_core_wasm::pipeline::{open_brush_session_core, run_pipeline_in_place};
+use matte_core_wasm::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
 use matte_core_wasm::run_optical_matte_pipeline_with_mode;
 use matte_core_wasm::solid_bg::{AutoModeReason, MattingMode, SolidBgConfig};
 
@@ -294,6 +298,15 @@ fn golden_auto_confusion_matrix_100_percent_across_8_archetypes() {
         d7[(96 * w + 64) * 4 + 3] <= 15,
         "Archetype 7 studio drop shadow must be removed by PhotoAi"
     );
+    // Verify Archetype 7 studio subject interior RGB stays faithful (no dark crush!)
+    let subj_i = (58 * w + 64) * 4;
+    assert_eq!(d7[subj_i + 3], 255);
+    assert!(
+        (i32::from(d7[subj_i]) - i32::from(g7[subj_i])).abs() <= 5
+            && (i32::from(d7[subj_i + 1]) - i32::from(g7[subj_i + 1])).abs() <= 5
+            && (i32::from(d7[subj_i + 2]) - i32::from(g7[subj_i + 2])).abs() <= 5,
+        "Archetype 7 studio subject RGB must stay faithful"
+    );
 
     // 8) Outdoor photo (blue sky gradient top + green grass bottom) -> MUST pick PhotoAi
     let mut g8 = vec![0u8; w * h * 4];
@@ -360,4 +373,150 @@ fn adversarial_edge_cases_never_panic_on_tiny_odd_nan_or_corrupt_png() {
         0x00, 0x00, 0x00, 0x00, // dummy CRC
     ];
     assert!(decode_straight_rgba_png(&fake_ihdr).is_err());
+
+    // Oversized input pixel ceiling in run_pipeline_in_place (> 64 MP) must reject cleanly before work
+    assert!(run_pipeline_in_place(
+        Vec::new(),
+        10_000,
+        10_000,
+        &[1.0],
+        1,
+        1,
+        64,
+        MattingMode::PhotoAi,
+        default_auto_cfg()
+    )
+    .is_err());
+}
+
+#[test]
+fn studio_photo_ai_single_pass_hair_rgb_fidelity_and_lz4_bomb_fallback() {
+    let w = 128usize;
+    let h = 128usize;
+
+    // 1) Brown hair F=[120,80,50] at alpha=0.30 over pure white studio backdrop [255,255,255]
+    let mut white_img = fill_solid(w, h, [255, 255, 255]);
+    let mut white_mask = vec![0.0f32; w * h];
+    let fg = [120u8, 80, 50];
+    let a = 0.30f32;
+    let i_edge = [
+        (f32::from(fg[0]) * a + 255.0 * (1.0 - a)).round() as u8,
+        (f32::from(fg[1]) * a + 255.0 * (1.0 - a)).round() as u8,
+        (f32::from(fg[2]) * a + 255.0 * (1.0 - a)).round() as u8,
+    ];
+    for y in 20..108 {
+        for x in 20..70 {
+            set_px(&mut white_img, w, x, y, fg);
+            white_mask[y * w + x] = 1.0;
+        }
+        if (24..104).contains(&y) {
+            for x in 70..78 {
+                set_px(&mut white_img, w, x, y, i_edge);
+                white_mask[y * w + x] = a;
+            }
+        }
+    }
+
+    let mut out_w = run_optical_matte_pipeline_with_mode(
+        &white_img,
+        w as u32,
+        h as u32,
+        &white_mask,
+        w as u32,
+        h as u32,
+        64,
+        MattingMode::PhotoAi,
+        SolidBgConfig::default(),
+    )
+    .expect("white studio PhotoAi pipeline must succeed");
+    assert!(out_w.solid_bg_detected());
+    let base_png = out_w.take_base_png();
+    let (dec_w, _, _) = decode_straight_rgba_png(&base_png).expect("decode white studio PNG");
+    let pi = (64 * w + 74) * 4;
+    assert!(
+        (100..=140).contains(&dec_w[pi])
+            && (60..=100).contains(&dec_w[pi + 1])
+            && (35..=70).contains(&dec_w[pi + 2])
+            && (40..=120).contains(&dec_w[pi + 3]),
+        "White studio brown hair must avoid double-unmix crush ([68,45,28]), got {:?}",
+        &dec_w[pi..pi + 4]
+    );
+
+    // 2) Blonde hair F=[220,190,130] at alpha=0.30 over pure black studio backdrop [0,0,0]
+    let mut black_img = fill_solid(w, h, [0, 0, 0]);
+    let mut black_mask = vec![0.0f32; w * h];
+    let fg_b = [220u8, 190, 130];
+    let i_black = [
+        (f32::from(fg_b[0]) * a).round() as u8,
+        (f32::from(fg_b[1]) * a).round() as u8,
+        (f32::from(fg_b[2]) * a).round() as u8,
+    ];
+    for y in 20..108 {
+        for x in 20..70 {
+            set_px(&mut black_img, w, x, y, fg_b);
+            black_mask[y * w + x] = 1.0;
+        }
+        if (24..104).contains(&y) {
+            for x in 70..78 {
+                set_px(&mut black_img, w, x, y, i_black);
+                black_mask[y * w + x] = a;
+            }
+        }
+    }
+    let mut out_b = run_optical_matte_pipeline_with_mode(
+        &black_img,
+        w as u32,
+        h as u32,
+        &black_mask,
+        w as u32,
+        h as u32,
+        64,
+        MattingMode::PhotoAi,
+        SolidBgConfig::default(),
+    )
+    .expect("black studio PhotoAi pipeline must succeed");
+    assert!(out_b.solid_bg_detected());
+    let (dec_b, _, _) =
+        decode_straight_rgba_png(&out_b.take_base_png()).expect("decode black studio PNG");
+    assert!(
+        (195..=240).contains(&dec_b[pi])
+            && (165..=215).contains(&dec_b[pi + 1])
+            && (105..=155).contains(&dec_b[pi + 2]),
+        "Black studio blonde hair must stay near [220,190,130], got {:?}",
+        &dec_b[pi..pi + 4]
+    );
+
+    // 3) open_brush_session_core rejects 4-byte 3.5 GiB LZ4 bomb without allocating and falls back to .base.png
+    let bomb = [0x00u8, 0x00, 0x00, 0xE0];
+    let session = open_brush_session_core(white_img, &base_png, &bomb)
+        .expect("4-byte LZ4 bomb must cleanly fall back to .base.png alpha");
+    assert_eq!(session.alpha()[64 * w + 45], 255);
+    assert_eq!(session.alpha()[4 * w + 4], 0);
+
+    // 4) Portrait 4:5 JPG preset end-to-end check
+    let small_png = encode_straight_rgba_png(&dec_w, w as u32, h as u32).expect("re-encode");
+    let (small_rgba, sw, sh) = decode_straight_rgba_png(&small_png).expect("decode");
+    let jpg = apply_export_preset(
+        &small_rgba,
+        sw as usize,
+        sh as usize,
+        CleanAlphaBBox {
+            x: 20,
+            y: 20,
+            width: 58,
+            height: 88,
+        },
+        ExportPresetOptions {
+            auto_trim: true,
+            padding_percent: 10,
+            aspect_mode: AspectRatioMode::Portrait4x5,
+            bg_solid: true,
+            bg_rgb: [255, 255, 255],
+            output_jpg: true,
+            jpg_quality: 90,
+        },
+    )
+    .expect("Portrait4x5 JPG export must succeed");
+    assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(jpg.ends_with(&[0xFF, 0xD9]));
 }
