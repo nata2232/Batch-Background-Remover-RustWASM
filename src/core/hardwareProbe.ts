@@ -107,17 +107,31 @@ async function checkOpfsAccess(): Promise<boolean> {
     }
     const root = await storage.getDirectory();
     const probeDir = await root.getDirectoryHandle('__probe', { create: true });
-    const fileHandle = await probeDir.getFileHandle('ok.tmp', { create: true });
-    if (typeof fileHandle.createWritable === 'function') {
-      const writable = await fileHandle.createWritable();
-      try {
-        await writable.write(new Uint8Array([1]));
-      } finally {
-        await writable.close();
+    // Unique per-probe filename prevents multi-tab startup races from falsely triggering Incognito mode
+    const probeId =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+    const probeFilename = `probe-${probeId}.tmp`;
+    const fileHandle = await probeDir.getFileHandle(probeFilename, { create: true });
+    try {
+      if (typeof fileHandle.createWritable === 'function') {
+        const writable = await fileHandle.createWritable();
+        let committed = false;
+        try {
+          await writable.write(new Uint8Array([1]));
+          await writable.close();
+          committed = true;
+        } finally {
+          if (!committed) {
+            await writable.abort().catch(() => {});
+          }
+        }
       }
+    } finally {
+      // Remove only our unique probe file (never remove __probe recursively across active tabs)
+      await probeDir.removeEntry(probeFilename).catch(() => {});
     }
-    await probeDir.removeEntry('ok.tmp').catch(() => {});
-    await root.removeEntry('__probe', { recursive: true }).catch(() => {});
     return true;
   } catch {
     return false;

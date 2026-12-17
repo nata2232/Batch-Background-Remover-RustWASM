@@ -41,7 +41,8 @@ export interface BatchRunOptions {
 }
 
 export interface BatchOrchestratorDeps {
-  inferenceBridge: Pick<InferenceBridge, 'segmentImage' | 'setOnDeviceLost'>;
+  inferenceBridge: Pick<InferenceBridge, 'segmentImage' | 'setOnDeviceLost'> &
+    Partial<Pick<InferenceBridge, 'getInitializedModelId'>>;
   opticalBridge: Pick<OpticalBridge, 'processMatte' | 'exportItem' | 'buildZip'>;
   opfsStorage?: BatchOpfsAdapter;
   lockProvider?: LockProvider | null;
@@ -123,6 +124,7 @@ export class BatchOrchestrator {
   };
 
   private isBoundedMemoryMode = false;
+  private hasWrittenToOpfs = false;
   private quotaExceededMidBatch = false;
   private flushedChunkCount = 0;
   private deviceLost = false;
@@ -131,7 +133,10 @@ export class BatchOrchestrator {
   private activeWorkerStatus: WorkerStatusCode = 'IDLE';
 
   private itemCounter = 0;
+  private batchGeneration = 0;
+  private starting = false;
   private loopRunning = false;
+  private modelNeedsReinit = false;
   private pauseRequested = false;
   private disposed = false;
 
@@ -271,14 +276,16 @@ export class BatchOrchestrator {
 
   private syncDocumentTitle(): void {
     const total = this.items.length;
-    if (this.status === 'running' && total > 0) {
+    if ((this.status === 'running' || this.status === 'paused_incognito_chunk') && total > 0) {
       let processed = 0;
       for (const item of this.items) {
         if (item.status === 'done' || item.status === 'error') processed += 1;
       }
-      this.setDocumentTitle(`[${processed}/${total}] ${this.baseTitle}`);
-    } else if (this.status === 'paused_incognito_chunk') {
-      this.setDocumentTitle(`[Paused · Download chunk] ${this.baseTitle}`);
+      if (this.status === 'paused_incognito_chunk') {
+        this.setDocumentTitle(`[⏸ ${processed}/${total}] ${this.baseTitle}`);
+      } else {
+        this.setDocumentTitle(`[${processed}/${total}] ${this.baseTitle}`);
+      }
     } else {
       this.setDocumentTitle(this.baseTitle);
     }
@@ -292,15 +299,41 @@ export class BatchOrchestrator {
     }
   }
 
-  private async ensureJobLock(): Promise<void> {
-    if (!this.activeLock || this.activeLock.jobId !== this.jobId) {
-      await this.activeLock?.release();
-      this.activeLock = await acquireJobLock(this.jobId, this.deps.lockProvider);
+  private isGenerationStale(gen: number): boolean {
+    return this.disposed || this.batchGeneration !== gen;
+  }
+
+  private removeFromPendingIncognito(idsToRemove: ReadonlySet<string>): void {
+    for (let i = this.pendingIncognitoItemIds.length - 1; i >= 0; i--) {
+      const id = this.pendingIncognitoItemIds[i];
+      if (id !== undefined && idsToRemove.has(id)) {
+        this.pendingIncognitoItemIds.splice(i, 1);
+      }
     }
   }
 
-  private async persistCheckpoint(downloaded = false): Promise<void> {
-    if (this.isBoundedMemoryMode) return;
+  private async ensureJobLock(expectedGen: number): Promise<void> {
+    const targetJobId = this.jobId;
+    if (this.activeLock && this.activeLock.jobId === targetJobId) {
+      return;
+    }
+    const prevLock = this.activeLock;
+    this.activeLock = null;
+    await prevLock?.release();
+    if (this.isGenerationStale(expectedGen) || this.jobId !== targetJobId) {
+      return;
+    }
+    const lock = await acquireJobLock(targetJobId, this.deps.lockProvider);
+    if (this.isGenerationStale(expectedGen) || this.jobId !== targetJobId) {
+      await lock.release();
+      return;
+    }
+    this.activeLock = lock;
+  }
+
+  private async persistCheckpoint(downloaded = false, expectedGen?: number): Promise<void> {
+    if (expectedGen !== undefined && this.isGenerationStale(expectedGen)) return;
+    if (!this.hasWrittenToOpfs && this.isBoundedMemoryMode) return;
     const completedItems: CheckpointItemRecord[] = [];
     for (const item of this.items) {
       if (item.status === 'done' && item.savedToOpfs && item.bbox && item.width && item.height) {
@@ -316,6 +349,7 @@ export class BatchOrchestrator {
         });
       }
     }
+    if (completedItems.length === 0 && this.isBoundedMemoryMode) return;
     const checkpoint: JobCheckpoint = {
       jobId: this.jobId,
       createdAt: this.jobCreatedAt,
@@ -338,6 +372,7 @@ export class BatchOrchestrator {
       this.jobId = createJobId();
       this.jobCreatedAt = this.now();
       this.isBoundedMemoryMode = this.runOptions.isLowQuotaIncognito;
+      this.hasWrittenToOpfs = false;
       this.quotaExceededMidBatch = false;
       this.flushedChunkCount = 0;
       this.deviceLost = false;
@@ -386,6 +421,7 @@ export class BatchOrchestrator {
 
     if (
       !this.loopRunning &&
+      !this.starting &&
       this.status !== 'paused' &&
       this.status !== 'paused_incognito_chunk' &&
       this.status !== 'paused_device_lost'
@@ -395,7 +431,7 @@ export class BatchOrchestrator {
   }
 
   async startOrResume(): Promise<void> {
-    if (this.disposed || this.loopRunning) return;
+    if (this.disposed || this.loopRunning || this.starting) return;
     const hasQueued = this.items.some((item) => item.status === 'queued');
     if (!hasQueued) {
       if (this.items.length > 0) {
@@ -405,6 +441,8 @@ export class BatchOrchestrator {
       return;
     }
 
+    const gen = this.batchGeneration;
+    this.starting = true;
     this.pauseRequested = false;
     this.deviceLost = false;
     this.status = 'running';
@@ -413,16 +451,37 @@ export class BatchOrchestrator {
     }
     this.emit();
 
-    await this.ensureJobLock();
+    let enteredLoop = false;
+    try {
+      await this.ensureJobLock(gen);
+      if (this.isGenerationStale(gen) || this.pauseRequested || this.deviceLost) {
+        if (!this.isGenerationStale(gen) && this.pauseRequested && this.status === 'running') {
+          this.status = 'paused';
+          this.emit();
+        }
+        return;
+      }
 
-    const ready = await this.deps.ensureModelReady();
-    if (!ready || this.disposed) {
-      this.status = 'paused';
-      this.emit();
-      return;
+      const ready = await this.deps.ensureModelReady();
+      if (!ready || this.isGenerationStale(gen) || this.pauseRequested || this.deviceLost) {
+        if (!this.isGenerationStale(gen) && this.status === 'running') {
+          this.status = 'paused';
+          this.emit();
+        }
+        return;
+      }
+
+      this.modelNeedsReinit = false;
+      // Claim loopRunning before releasing starting so there is zero re-entrancy gap
+      this.loopRunning = true;
+      enteredLoop = true;
+    } finally {
+      this.starting = false;
     }
 
-    await this.runQueueLoop();
+    if (enteredLoop) {
+      await this.runQueueLoop(gen);
+    }
   }
 
   pause(): void {
@@ -445,7 +504,7 @@ export class BatchOrchestrator {
         item.workerStatus = 'IDLE';
       }
     }
-    void this.persistCheckpoint(false);
+    void this.persistCheckpoint(false, this.batchGeneration);
     this.emit();
   }
 
@@ -463,12 +522,14 @@ export class BatchOrchestrator {
     return true;
   }
 
-  private async runQueueLoop(): Promise<void> {
-    if (this.loopRunning) return;
-    this.loopRunning = true;
-
+  private async runQueueLoop(gen: number): Promise<void> {
     try {
-      while (!this.disposed && !this.pauseRequested && !this.deviceLost) {
+      while (
+        !this.disposed &&
+        !this.pauseRequested &&
+        !this.deviceLost &&
+        this.batchGeneration === gen
+      ) {
         const next = this.items.find((item) => item.status === 'queued');
         if (!next) {
           this.status = 'done';
@@ -484,7 +545,11 @@ export class BatchOrchestrator {
           break;
         }
 
-        await this.processSingleItem(next);
+        await this.processSingleItem(next, gen);
+
+        if (this.isGenerationStale(gen)) {
+          break;
+        }
 
         // Immediately check if we just hit the 10-image Incognito chunk boundary with more queued
         const stillQueued = this.items.some((item) => item.status === 'queued');
@@ -499,21 +564,42 @@ export class BatchOrchestrator {
         }
       }
 
-      if (this.pauseRequested && !this.deviceLost && this.status === 'running') {
+      if (
+        !this.isGenerationStale(gen) &&
+        this.pauseRequested &&
+        !this.deviceLost &&
+        this.status === 'running'
+      ) {
         this.status = 'paused';
       }
     } finally {
       this.loopRunning = false;
-      this.activeItemId = null;
-      this.activeWorkerStatus = 'IDLE';
-      if (this.batchStartedAt !== null) {
-        this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+      if (this.batchGeneration === gen) {
+        this.activeItemId = null;
+        this.activeWorkerStatus = 'IDLE';
+        if (this.batchStartedAt !== null) {
+          this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+        }
+        this.emit();
+      } else if (
+        !this.disposed &&
+        !this.starting &&
+        !this.pauseRequested &&
+        !this.deviceLost &&
+        this.status !== 'paused' &&
+        this.status !== 'paused_incognito_chunk' &&
+        this.status !== 'paused_device_lost' &&
+        this.items.some((item) => item.status === 'queued')
+      ) {
+        // A new batch was enqueued while the previous generation was unwinding — kick it off now
+        void this.startOrResume();
       }
-      this.emit();
     }
   }
 
-  private async processSingleItem(item: BatchItemMeta): Promise<void> {
+  private async processSingleItem(item: BatchItemMeta, gen: number): Promise<void> {
+    if (this.isGenerationStale(gen)) return;
+
     const file = this.sourceFiles.get(item.itemId);
     if (!file) {
       item.status = 'error';
@@ -531,6 +617,20 @@ export class BatchOrchestrator {
     this.emit();
 
     try {
+      // Re-initialize model automatically if the inference worker was recycled after a crash/timeout
+      if (this.modelNeedsReinit || this.deps.inferenceBridge.getInitializedModelId?.() === null) {
+        const ready = await this.deps.ensureModelReady();
+        if (this.isGenerationStale(gen)) return;
+        if (!ready) {
+          item.status = 'queued';
+          item.workerStatus = 'IDLE';
+          this.pauseRequested = true;
+          this.status = 'paused';
+          return;
+        }
+        this.modelNeedsReinit = false;
+      }
+
       // Stage 1: AI Segmentation in inference.worker.ts
       const seg = await this.deps.inferenceBridge.segmentImage({
         itemId: item.itemId,
@@ -539,13 +639,17 @@ export class BatchOrchestrator {
         preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
         enablePass2: this.runOptions.enablePass2,
         onStatus: (code) => {
+          if (this.isGenerationStale(gen)) return;
           item.workerStatus = code;
           this.activeWorkerStatus = code;
           this.emit();
         },
       });
 
-      if (this.deviceLost || this.disposed) {
+      if (this.isGenerationStale(gen)) {
+        return;
+      }
+      if (this.deviceLost) {
         item.status = 'queued';
         item.workerStatus = 'IDLE';
         return;
@@ -587,11 +691,16 @@ export class BatchOrchestrator {
         solidTolerance: activeMatting.solidTolerance,
         removeInteriorHoles: activeMatting.removeInteriorHoles,
         onStatus: (code) => {
+          if (this.isGenerationStale(gen)) return;
           item.workerStatus = code;
           this.activeWorkerStatus = code;
           this.emit();
         },
       });
+
+      if (this.isGenerationStale(gen)) {
+        return;
+      }
 
       const warnings: BatchErrorCode[] = [...seg.warnings];
       if (matte.quotaExceeded) {
@@ -602,7 +711,9 @@ export class BatchOrchestrator {
         }
       }
 
-      if (!matte.savedToOpfs) {
+      if (matte.savedToOpfs) {
+        this.hasWrittenToOpfs = true;
+      } else {
         this.isBoundedMemoryMode = true;
         if (matte.basePngBuffer) {
           this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
@@ -656,8 +767,11 @@ export class BatchOrchestrator {
         this.postFirstDurationsMs.push(elapsed);
       }
 
-      await this.persistCheckpoint(false);
+      await this.persistCheckpoint(false, gen);
     } catch (err) {
+      if (this.isGenerationStale(gen)) {
+        return;
+      }
       if (this.deviceLost) {
         item.status = 'queued';
         item.workerStatus = 'IDLE';
@@ -667,15 +781,23 @@ export class BatchOrchestrator {
         err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
           ? err.code
           : 'INFERENCE_FAILED';
+      if (
+        err instanceof InferenceWorkerError &&
+        (err.code === 'INFERENCE_FAILED' || err.code === 'WEBGPU_DEVICE_LOST')
+      ) {
+        this.modelNeedsReinit = true;
+      }
       console.error(`[batchOrchestrator][${item.itemId}]`, err);
       item.status = 'error';
       item.workerStatus = 'IDLE';
       item.errorCode = code;
     } finally {
-      if (this.batchStartedAt !== null) {
-        this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+      if (!this.isGenerationStale(gen)) {
+        if (this.batchStartedAt !== null) {
+          this.totalElapsedMs = Math.max(0, this.now() - this.batchStartedAt);
+        }
+        this.emit();
       }
-      this.emit();
     }
   }
 
@@ -687,11 +809,12 @@ export class BatchOrchestrator {
   async downloadIncognitoChunkAndContinue(
     preset: ExportPreset,
   ): Promise<BatchExportOutcome | null> {
+    const gen = this.batchGeneration;
     const chunkItems: ExportableBatchItem[] = [];
     for (const itemId of this.pendingIncognitoItemIds) {
       const meta = this.items.find((i) => i.itemId === itemId);
       const buf = this.inMemoryBasePngs.get(itemId);
-      if (meta && meta.status === 'done' && meta.bbox && buf) {
+      if (meta && meta.status === 'done' && meta.bbox && !meta.savedToOpfs && buf) {
         chunkItems.push({
           itemId: meta.itemId,
           filename: meta.filename,
@@ -718,19 +841,27 @@ export class BatchOrchestrator {
       opfsStorage: this.opfs,
       zipDownloadName: `cutouts-part-${partNumber}-${chunkItems.length}-images.zip`,
       markDownloaded: false,
+      acquireJobLock: false,
+      maxBoundedRamItems: this.runOptions.incognitoChunkSize,
       downloadFn: this.deps.downloadFn,
     });
 
+    if (this.isGenerationStale(gen)) {
+      return outcome;
+    }
+
     // Flush ONLY the output buffers for this downloaded chunk; keep 300px thumbUrl & sourceFiles Map!
+    const exportedIds = new Set<string>();
     for (const exported of chunkItems) {
+      exportedIds.add(exported.itemId);
       this.inMemoryBasePngs.delete(exported.itemId);
       this.inMemoryMaskLz4s.delete(exported.itemId);
       const meta = this.items.find((i) => i.itemId === exported.itemId);
-      if (meta) {
+      if (meta && !meta.savedToOpfs) {
         meta.chunkFlushed = true;
       }
     }
-    this.pendingIncognitoItemIds.length = 0;
+    this.removeFromPendingIncognito(exportedIds);
     this.flushedChunkCount += 1;
     this.emit();
 
@@ -747,9 +878,10 @@ export class BatchOrchestrator {
 
   /**
    * Exports all currently completed items (single file bypass if 1 item, disk-streamed OPFS ZIP
-   * if >= 2 OPFS items, or bounded chunk ZIP in Incognito).
+   * if >= 2 OPFS items, or bounded chunk ZIP for in-RAM items; mixed batches stay strictly O(1) RAM).
    */
   async exportCompleted(preset: ExportPreset): Promise<BatchExportOutcome> {
+    const gen = this.batchGeneration;
     const completed: ExportableBatchItem[] = [];
     for (const item of this.items) {
       if (item.status !== 'done' || !item.bbox) continue;
@@ -780,18 +912,29 @@ export class BatchOrchestrator {
       preset,
       opticalBridge: this.deps.opticalBridge,
       opfsStorage: this.opfs,
-      markDownloaded: !this.isBoundedMemoryMode && this.status === 'done',
+      markDownloaded: this.hasWrittenToOpfs && this.status === 'done',
+      acquireJobLock: false,
+      maxBoundedRamItems: this.runOptions.incognitoChunkSize,
       downloadFn: this.deps.downloadFn,
     });
 
-    if (this.isBoundedMemoryMode && completed.length > 0) {
-      for (const item of completed) {
+    if (this.isGenerationStale(gen)) {
+      return outcome;
+    }
+
+    const ramExported = completed.filter((item) => !item.savedToOpfs);
+    if (ramExported.length > 0) {
+      const exportedRamIds = new Set<string>();
+      for (const item of ramExported) {
+        exportedRamIds.add(item.itemId);
         this.inMemoryBasePngs.delete(item.itemId);
         this.inMemoryMaskLz4s.delete(item.itemId);
         const meta = this.items.find((i) => i.itemId === item.itemId);
-        if (meta) meta.chunkFlushed = true;
+        if (meta && !meta.savedToOpfs) {
+          meta.chunkFlushed = true;
+        }
       }
-      this.pendingIncognitoItemIds.length = 0;
+      this.removeFromPendingIncognito(exportedRamIds);
       this.flushedChunkCount += 1;
       this.emit();
     }
@@ -828,10 +971,14 @@ export class BatchOrchestrator {
       };
     }
 
+    const gen = this.batchGeneration;
     let basePngBuffer = this.inMemoryBasePngs.get(itemId);
     let maskLz4Buffer = this.inMemoryMaskLz4s.get(itemId);
     if (!basePngBuffer) {
       const ready = await this.deps.ensureModelReady();
+      if (this.isGenerationStale(gen)) {
+        throw new Error('Batch was cleared while preparing item');
+      }
       if (!ready) {
         throw new Error('AI model not ready for flushed item regeneration');
       }
@@ -842,6 +989,9 @@ export class BatchOrchestrator {
         preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
         enablePass2: this.runOptions.enablePass2,
       });
+      if (this.isGenerationStale(gen)) {
+        throw new Error('Batch was cleared while preparing item');
+      }
       const matte = await this.deps.opticalBridge.processMatte({
         jobId: this.jobId,
         itemId,
@@ -858,6 +1008,9 @@ export class BatchOrchestrator {
         solidTolerance: this.runOptions.matting.solidTolerance,
         removeInteriorHoles: this.runOptions.matting.removeInteriorHoles,
       });
+      if (this.isGenerationStale(gen)) {
+        throw new Error('Batch was cleared while preparing item');
+      }
       basePngBuffer = matte.basePngBuffer;
       maskLz4Buffer = matte.maskLz4Buffer;
     }
@@ -877,6 +1030,7 @@ export class BatchOrchestrator {
    * directly from the retained original `File` ref without re-uploading.
    */
   async reprocessItem(itemId: string, matting: MattingSettings): Promise<BatchItemMeta | null> {
+    const gen = this.batchGeneration;
     const item = this.items.find((i) => i.itemId === itemId);
     const file = this.sourceFiles.get(itemId);
     if (!item || !file || this.disposed) {
@@ -919,6 +1073,7 @@ export class BatchOrchestrator {
         aiElapsedMs = 0;
       } else {
         const ready = await this.deps.ensureModelReady();
+        if (this.isGenerationStale(gen)) return null;
         if (!ready) {
           item.status = 'done';
           item.workerStatus = 'DONE';
@@ -932,10 +1087,12 @@ export class BatchOrchestrator {
           preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
           enablePass2: this.runOptions.enablePass2,
           onStatus: (code) => {
+            if (this.isGenerationStale(gen)) return;
             item.workerStatus = code;
             this.emit();
           },
         });
+        if (this.isGenerationStale(gen)) return null;
         this.activeProvider = seg.activeProvider;
         this.cachedAiMask = {
           itemId: item.itemId,
@@ -981,10 +1138,21 @@ export class BatchOrchestrator {
         solidTolerance: matting.solidTolerance,
         removeInteriorHoles: matting.removeInteriorHoles,
         onStatus: (code) => {
+          if (this.isGenerationStale(gen)) return;
           item.workerStatus = code;
           this.emit();
         },
       });
+
+      if (this.isGenerationStale(gen)) return null;
+
+      if (matte.quotaExceeded) {
+        this.isBoundedMemoryMode = true;
+        this.quotaExceededMidBatch = true;
+        if (!warnings.includes('QUOTA_EXCEEDED')) {
+          warnings.push('QUOTA_EXCEEDED');
+        }
+      }
 
       const prevThumb = this.thumbUrls.get(item.itemId);
       if (prevThumb) {
@@ -1018,24 +1186,40 @@ export class BatchOrchestrator {
       item.aiElapsedMs = aiElapsedMs;
       item.opticalElapsedMs = Math.round(matte.elapsedMs);
 
-      if (!matte.savedToOpfs && matte.basePngBuffer) {
-        this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
-        if (matte.maskLz4Buffer) {
-          this.inMemoryMaskLz4s.set(item.itemId, matte.maskLz4Buffer);
-        }
-        if (!this.pendingIncognitoItemIds.includes(item.itemId)) {
-          this.pendingIncognitoItemIds.push(item.itemId);
+      if (matte.savedToOpfs) {
+        this.hasWrittenToOpfs = true;
+        this.inMemoryBasePngs.delete(item.itemId);
+        this.inMemoryMaskLz4s.delete(item.itemId);
+        this.removeFromPendingIncognito(new Set([item.itemId]));
+      } else {
+        this.isBoundedMemoryMode = true;
+        if (matte.basePngBuffer) {
+          this.inMemoryBasePngs.set(item.itemId, matte.basePngBuffer);
+          if (matte.maskLz4Buffer) {
+            this.inMemoryMaskLz4s.set(item.itemId, matte.maskLz4Buffer);
+          }
+          if (!this.pendingIncognitoItemIds.includes(item.itemId)) {
+            this.pendingIncognitoItemIds.push(item.itemId);
+          }
         }
       }
 
-      await this.persistCheckpoint(false);
+      await this.persistCheckpoint(false, gen);
+      if (this.isGenerationStale(gen)) return null;
       this.emit();
       return { ...item, warnings: [...item.warnings] };
     } catch (err) {
+      if (this.isGenerationStale(gen)) return null;
       const code: BatchErrorCode =
         err instanceof InferenceWorkerError || err instanceof OpticalWorkerError
           ? err.code
           : 'OPTICAL_FAILED';
+      if (
+        err instanceof InferenceWorkerError &&
+        (err.code === 'INFERENCE_FAILED' || err.code === 'WEBGPU_DEVICE_LOST')
+      ) {
+        this.modelNeedsReinit = true;
+      }
       console.error(`[batchOrchestrator][reprocess:${itemId}]`, err);
       item.status = 'error';
       item.workerStatus = 'IDLE';
@@ -1048,11 +1232,12 @@ export class BatchOrchestrator {
   /**
    * Commits an updated matte result from BrushRefineModal back into the batch queue:
    * updates `cleanAlphaBBox`, replaces `<= 300px` thumbnail URL cleanly, refreshes Incognito
-   * RAM buffer if needed, and updates OPFS `checkpoint.json`.
+   * RAM buffer if needed, handles quota fallback, and updates OPFS `checkpoint.json`.
    */
   async applyBrushCommit(itemId: string, matte: OpticalMatteResult): Promise<void> {
+    const gen = this.batchGeneration;
     const item = this.items.find((i) => i.itemId === itemId);
-    if (!item) return;
+    if (!item || this.disposed) return;
 
     const prevThumb = this.thumbUrls.get(itemId);
     if (prevThumb) {
@@ -1073,18 +1258,35 @@ export class BatchOrchestrator {
       (code) => code !== 'EMPTY_MASK_WARNING' && code !== 'FULL_MASK_WARNING',
     );
 
-    if (!matte.savedToOpfs && matte.basePngBuffer) {
-      this.inMemoryBasePngs.set(itemId, matte.basePngBuffer);
-      if (matte.maskLz4Buffer) {
-        this.inMemoryMaskLz4s.set(itemId, matte.maskLz4Buffer);
-      }
-      item.chunkFlushed = false;
-      if (!this.pendingIncognitoItemIds.includes(itemId)) {
-        this.pendingIncognitoItemIds.push(itemId);
+    if (matte.quotaExceeded) {
+      this.isBoundedMemoryMode = true;
+      this.quotaExceededMidBatch = true;
+      if (!item.warnings.includes('QUOTA_EXCEEDED')) {
+        item.warnings.push('QUOTA_EXCEEDED');
       }
     }
 
-    await this.persistCheckpoint(false);
+    if (matte.savedToOpfs) {
+      this.hasWrittenToOpfs = true;
+      this.inMemoryBasePngs.delete(itemId);
+      this.inMemoryMaskLz4s.delete(itemId);
+      this.removeFromPendingIncognito(new Set([itemId]));
+    } else {
+      this.isBoundedMemoryMode = true;
+      if (matte.basePngBuffer) {
+        this.inMemoryBasePngs.set(itemId, matte.basePngBuffer);
+        if (matte.maskLz4Buffer) {
+          this.inMemoryMaskLz4s.set(itemId, matte.maskLz4Buffer);
+        }
+        item.chunkFlushed = false;
+        if (!this.pendingIncognitoItemIds.includes(itemId)) {
+          this.pendingIncognitoItemIds.push(itemId);
+        }
+      }
+    }
+
+    await this.persistCheckpoint(false, gen);
+    if (this.isGenerationStale(gen)) return;
     this.emit();
   }
 
@@ -1094,6 +1296,7 @@ export class BatchOrchestrator {
    * transparently regenerates it from `sourceFiles.get(itemId)` and immediately releases RAM!
    */
   async exportSingleItem(itemId: string, preset: ExportPreset): Promise<BatchExportOutcome> {
+    const gen = this.batchGeneration;
     const item = this.items.find((i) => i.itemId === itemId);
     if (item?.status !== 'done' || !item.bbox) {
       throw new Error(`Item ${itemId} is not ready for export`);
@@ -1110,6 +1313,9 @@ export class BatchOrchestrator {
           throw new Error(`Original File missing for flushed item ${itemId}`);
         }
         const ready = await this.deps.ensureModelReady();
+        if (this.isGenerationStale(gen)) {
+          throw new Error('Batch was cleared during single-item export');
+        }
         if (!ready) {
           throw new Error('AI model not ready for single-item re-export');
         }
@@ -1120,6 +1326,9 @@ export class BatchOrchestrator {
           preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
           enablePass2: this.runOptions.enablePass2,
         });
+        if (this.isGenerationStale(gen)) {
+          throw new Error('Batch was cleared during single-item export');
+        }
         const matte = await this.deps.opticalBridge.processMatte({
           jobId: this.jobId,
           itemId,
@@ -1136,6 +1345,9 @@ export class BatchOrchestrator {
           solidTolerance: this.runOptions.matting.solidTolerance,
           removeInteriorHoles: this.runOptions.matting.removeInteriorHoles,
         });
+        if (this.isGenerationStale(gen)) {
+          throw new Error('Batch was cleared during single-item export');
+        }
         basePngBuffer = matte.basePngBuffer;
         bbox = matte.bbox;
       }
@@ -1156,17 +1368,23 @@ export class BatchOrchestrator {
       opticalBridge: this.deps.opticalBridge,
       opfsStorage: this.opfs,
       markDownloaded: false,
+      acquireJobLock: false,
       downloadFn: this.deps.downloadFn,
     });
   }
 
   /**
-   * Clears the current batch, revokes all thumbnail Object URLs, deletes temporary OPFS folder,
+   * Clears the current batch, invalidates any in-flight generation, revokes all thumbnail
+   * Object URLs, deletes temporary OPFS folder (even after mid-batch quota fallback),
    * and releases the `bg_job_<jobId>` Web Lock.
    */
   async clearBatch(): Promise<void> {
-    this.pauseRequested = true;
+    this.batchGeneration += 1;
+    this.pauseRequested = false;
     const oldJobId = this.jobId;
+    const shouldDeleteOpfs = this.hasWrittenToOpfs || !this.isBoundedMemoryMode;
+    const oldLock = this.activeLock;
+    this.activeLock = null;
 
     for (const url of this.thumbUrls.values()) {
       this.revokeThumbUrl(url);
@@ -1179,6 +1397,8 @@ export class BatchOrchestrator {
     this.pendingIncognitoItemIds.length = 0;
     this.items = [];
     this.status = 'idle';
+    this.isBoundedMemoryMode = this.runOptions.isLowQuotaIncognito;
+    this.hasWrittenToOpfs = false;
     this.deviceLost = false;
     this.quotaExceededMidBatch = false;
     this.flushedChunkCount = 0;
@@ -1188,20 +1408,18 @@ export class BatchOrchestrator {
     this.postFirstDurationsMs = [];
     this.batchStartedAt = null;
     this.totalElapsedMs = 0;
-
-    if (this.activeLock) {
-      await this.activeLock.release();
-      this.activeLock = null;
-    }
-    if (!this.isBoundedMemoryMode) {
-      await this.opfs.deleteJobDir(oldJobId);
-    }
     this.jobId = createJobId();
     this.jobCreatedAt = this.now();
     this.emit();
+
+    await oldLock?.release();
+    if (shouldDeleteOpfs) {
+      await this.opfs.deleteJobDir(oldJobId);
+    }
   }
 
   dispose(): void {
+    this.batchGeneration += 1;
     this.disposed = true;
     this.pauseRequested = true;
     for (const url of this.thumbUrls.values()) {
@@ -1213,8 +1431,9 @@ export class BatchOrchestrator {
     this.inMemoryMaskLz4s.clear();
     this.cachedAiMask = null;
     this.pendingIncognitoItemIds.length = 0;
-    void this.activeLock?.release();
+    const lock = this.activeLock;
     this.activeLock = null;
+    void lock?.release();
     this.setDocumentTitle(this.baseTitle);
     this.listeners.clear();
   }

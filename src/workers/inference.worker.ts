@@ -33,7 +33,30 @@ interface WorkerSessionState {
   fallbackModelBytes: Uint8Array | null;
 }
 
+class ModelNanError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelNanError';
+  }
+}
+
 let state: WorkerSessionState | null = null;
+let configuredCrossOriginIsolated = false;
+let configuredThreads = 1;
+let messageQueue: Promise<void> = Promise.resolve();
+const attachedWebGpuDevices = new WeakSet<object>();
+
+function isFatalWasmTrap(err: unknown): boolean {
+  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return /unreachable|out of bounds|memory access|table index is out of bounds/i.test(
+      err.message,
+    );
+  }
+  return false;
+}
 
 function post(msg: InferenceWorkerResponse, transferables?: Transferable[]): void {
   if (transferables && transferables.length > 0) {
@@ -60,21 +83,37 @@ function selectPrimaryOutputName(modelId: ModelId, outputNames: readonly string[
   return outputNames[outputNames.length - 1] ?? outputNames[0] ?? '';
 }
 
+function applyWasmThreadCount(provider: ExecutionProvider): void {
+  // WebGPU runs compute on GPU; enable multi-threaded Emscripten pthreads whenever running WASM SIMD
+  ort.env.wasm.numThreads =
+    provider === 'wasm' && configuredCrossOriginIsolated
+      ? Math.min(4, Math.max(1, configuredThreads))
+      : 1;
+}
+
 function configureOrtEnv(
   ortWasmBaseUrl: string,
   preferredProvider: ExecutionProvider,
   crossOriginIsolated: boolean,
   threads: number,
 ): void {
+  configuredCrossOriginIsolated = crossOriginIsolated;
+  configuredThreads = threads;
+
   const normalizedBase = ortWasmBaseUrl.endsWith('/') ? ortWasmBaseUrl : `${ortWasmBaseUrl}/`;
   const origin =
     self.location?.origin && self.location.origin !== 'null' ? self.location.origin : '';
-  const sameOriginOrtBase = origin ? `${origin}/ort/` : '/ort/';
 
-  if (normalizedBase === '/ort/') {
-    ort.env.wasm.wasmPaths = sameOriginOrtBase;
+  if (normalizedBase.startsWith('/')) {
+    // Same-origin versioned (/ort/v<ver>/) or legacy (/ort/) assets
+    ort.env.wasm.wasmPaths = origin ? `${origin}${normalizedBase}` : normalizedBase;
   } else {
     // R2 escape hatch: keep .mjs same-origin and point only .wasm binary to versioned R2 URL
+    const rawOrtVersion = String(
+      (import.meta.env as Record<string, string | undefined>).VITE_ORT_VERSION ?? '1.25.1',
+    ).trim();
+    const localOrtPath = rawOrtVersion ? `/ort/v${rawOrtVersion}/` : '/ort/';
+    const sameOriginOrtBase = origin ? `${origin}${localOrtPath}` : localOrtPath;
     ort.env.wasm.wasmPaths = {
       mjs: `${sameOriginOrtBase}ort-wasm-simd-threaded.asyncify.mjs`,
       wasm: `${normalizedBase}ort-wasm-simd-threaded.asyncify.wasm`,
@@ -83,9 +122,7 @@ function configureOrtEnv(
   ort.env.wasm.simd = true;
   ort.env.wasm.proxy = false;
   ort.env.wasm.initTimeout = 30000;
-  // WebGPU runs compute on GPU; avoid redundant Emscripten pthread workers unless running CPU WASM
-  ort.env.wasm.numThreads =
-    preferredProvider === 'wasm' && crossOriginIsolated ? Math.min(4, Math.max(1, threads)) : 1;
+  applyWasmThreadCount(preferredProvider);
 }
 
 interface WebGpuDeviceLike {
@@ -112,10 +149,15 @@ function attachWebGpuDeviceLostListener(): void {
     // Supports both direct GPUDevice (ORT 1.25.1 runtime) and Promise<GPUDevice> (ORT .d.ts / future builds)
     Promise.resolve(rawDevice)
       .then((dev) => {
-        const lostPromise = dev?.lost;
+        if (!dev || attachedWebGpuDevices.has(dev)) return undefined;
+        attachedWebGpuDevices.add(dev);
+        const lostPromise = dev.lost;
         if (lostPromise && typeof lostPromise.then === 'function') {
           return lostPromise.then(() => {
-            post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
+            // Only emit DEVICE_LOST if this worker is still actively using WebGPU
+            if (state?.activeProvider === 'webgpu') {
+              post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
+            }
           });
         }
         return undefined;
@@ -188,9 +230,11 @@ async function handleInitModel(
         state = await createSessionWithProvider(modelBytes, req.modelId, 'webgpu');
       } catch (gpuErr) {
         console.warn('[inference.worker][webgpu-init-fallback]', gpuErr);
+        applyWasmThreadCount('wasm');
         state = await createSessionWithProvider(modelBytes, req.modelId, 'wasm');
       }
     } else {
+      applyWasmThreadCount('wasm');
       state = await createSessionWithProvider(modelBytes, req.modelId, 'wasm');
     }
 
@@ -207,6 +251,7 @@ async function handleInitModel(
       type: 'WORKER_ERROR',
       requestId: req.requestId,
       code: 'INFERENCE_FAILED',
+      fatalWasmTrap: isFatalWasmTrap(err) || undefined,
     });
   }
 }
@@ -241,6 +286,7 @@ async function runSinglePass(
 
 async function fallbackToWasmSession(savedBytes: Uint8Array, modelId: ModelId): Promise<void> {
   await disposeCurrentSession();
+  applyWasmThreadCount('wasm');
   state = await createSessionWithProvider(savedBytes, modelId, 'wasm');
 }
 
@@ -295,7 +341,7 @@ async function runWithNanGuard(chwTensor: Float32Array): Promise<{
   }
 
   if (normalized.hasNonFinite) {
-    throw new Error('Model produced non-finite (NaN/Infinity) mask values');
+    throw new ModelNanError('Model produced non-finite (NaN/Infinity) mask values');
   }
 
   // Once WebGPU produces valid finite output on the first image, release fallback model bytes for O(1) RAM
@@ -459,13 +505,16 @@ async function handleSegmentImage(
     const isDeviceLost =
       state?.activeProvider === 'webgpu' &&
       !(err instanceof ImageDecodeError) &&
+      !(err instanceof ModelNanError) &&
       isWebGpuDeviceLostError(err);
     const code: BatchErrorCode =
       err instanceof ImageDecodeError
         ? err.code
-        : isDeviceLost
-          ? 'WEBGPU_DEVICE_LOST'
-          : 'INFERENCE_FAILED';
+        : err instanceof ModelNanError
+          ? 'MODEL_NAN_DETECTED'
+          : isDeviceLost
+            ? 'WEBGPU_DEVICE_LOST'
+            : 'INFERENCE_FAILED';
     console.error(`[inference.worker][${req.itemId}]`, err);
     if (isDeviceLost) {
       post({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
@@ -475,19 +524,26 @@ async function handleSegmentImage(
       requestId: req.requestId,
       itemId: req.itemId,
       code,
+      fatalWasmTrap: isFatalWasmTrap(err) || undefined,
     });
   }
 }
 
+// Serialize all incoming worker requests via a Promise queue chain to prevent concurrent session.run() races
 self.onmessage = (event: MessageEvent<InferenceWorkerRequest>) => {
   const msg = event.data;
-  if (msg.type === 'INIT_MODEL') {
-    void handleInitModel(msg);
-  } else if (msg.type === 'SEGMENT_IMAGE') {
-    void handleSegmentImage(msg);
-  } else if (msg.type === 'DISPOSE') {
-    void disposeCurrentSession().finally(() => {
-      postStatus(msg.requestId, 'IDLE');
+  messageQueue = messageQueue
+    .then(async () => {
+      if (msg.type === 'INIT_MODEL') {
+        await handleInitModel(msg);
+      } else if (msg.type === 'SEGMENT_IMAGE') {
+        await handleSegmentImage(msg);
+      } else if (msg.type === 'DISPOSE') {
+        await disposeCurrentSession();
+        postStatus(msg.requestId, 'IDLE');
+      }
+    })
+    .catch((err) => {
+      console.error('[inference.worker][queue]', err);
     });
-  }
 };

@@ -12,6 +12,7 @@ import init, {
   simd128_enabled,
 } from '../../crates/matte-core-wasm/pkg/matte_core_wasm.js';
 import matteCoreWasmUrl from '../../crates/matte-core-wasm/pkg/matte_core_wasm_bg.wasm?url';
+import { assertValidOpfsId } from '../core/opfsSession';
 import type {
   AutoModeReasonCode,
   BatchErrorCode,
@@ -23,7 +24,16 @@ import type {
   ResolvedMattingMode,
   WorkerStatusCode,
 } from '../core/types';
-import { decodeHeicViaLazyWasm } from './imageDecoder';
+import { sanitizeZipEntryName } from '../core/zipExporter';
+import {
+  assertSafeInputDimensions,
+  clampImageDimensions,
+  decodeHeicViaLazyWasm,
+  ImageDecodeError,
+  inspectImageBeforeDecode,
+  isPngSignature,
+  pngHasExifChunk,
+} from './imageDecoder';
 
 interface SyncAccessHandleLike {
   truncate(newSize: number): void;
@@ -41,6 +51,7 @@ type OpfsFileHandleWithSync = FileSystemFileHandle & {
 let wasmInitPromise: Promise<InitOutput> | null = null;
 let wasmMemory: WebAssembly.Memory | null = null;
 let activeBrushSession: BrushSession | null = null;
+let messageQueue: Promise<void> = Promise.resolve();
 
 function getWasmHeapBytes(): number {
   return wasmMemory ? wasmMemory.buffer.byteLength : 0;
@@ -173,6 +184,7 @@ function toTransferableBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 async function getJobDir(jobId: string, create: boolean): Promise<FileSystemDirectoryHandle> {
+  assertValidOpfsId(jobId, 'jobId');
   const root = await navigator.storage.getDirectory();
   const batchDir = await root.getDirectoryHandle('batch', { create });
   return batchDir.getDirectoryHandle(jobId, { create });
@@ -198,23 +210,38 @@ async function writeOpfsFileSync(
     const handle = (await dir.getFileHandle(filename, { create: true })) as OpfsFileHandleWithSync;
     if (typeof handle.createSyncAccessHandle === 'function') {
       const sync = await handle.createSyncAccessHandle();
+      let committed = false;
       try {
         sync.truncate(0);
         sync.write(bytes, { at: 0 });
         sync.flush();
+        committed = true;
       } finally {
+        if (!committed) {
+          try {
+            sync.truncate(0);
+            sync.flush();
+          } catch {
+            // Best-effort truncate after quota/IO failure
+          }
+        }
         sync.close();
       }
       return { ok: true, quotaExceeded: false };
     }
     if (typeof handle.createWritable === 'function') {
       const writable = await handle.createWritable();
+      let committed = false;
       try {
-        const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-        copy.set(bytes);
-        await writable.write(copy.buffer);
-      } finally {
+        await writable.write(toTransferableBuffer(bytes));
         await writable.close();
+        committed = true;
+      } finally {
+        if (!committed) {
+          await writable.abort().catch((abortErr) => {
+            console.warn(`[optical.worker][opfs-write-abort:${filename}]`, abortErr);
+          });
+        }
       }
       return { ok: true, quotaExceeded: false };
     }
@@ -244,20 +271,6 @@ async function readOpfsFileSync(jobId: string, filename: string): Promise<Uint8A
   return new Uint8Array(await file.arrayBuffer());
 }
 
-function isPngSignature(header: Uint8Array): boolean {
-  return (
-    header.byteLength >= 8 &&
-    header[0] === 0x89 &&
-    header[1] === 0x50 &&
-    header[2] === 0x4e &&
-    header[3] === 0x47 &&
-    header[4] === 0x0d &&
-    header[5] === 0x0a &&
-    header[6] === 0x1a &&
-    header[7] === 0x0a
-  );
-}
-
 async function decodeFullResRgba(
   file: File,
   targetWidth: number,
@@ -265,32 +278,61 @@ async function decodeFullResRgba(
   heicRgbaBuffer?: ArrayBuffer,
   onStatus?: (code: WorkerStatusCode) => void,
 ): Promise<Uint8Array> {
+  assertSafeInputDimensions({ width: targetWidth, height: targetHeight }, file.name);
+
   if (heicRgbaBuffer) {
+    const expectedBytes = targetWidth * targetHeight * 4;
+    if (heicRgbaBuffer.byteLength !== expectedBytes) {
+      throw new ImageDecodeError(
+        'DECODE_HEIC_FAILED',
+        `HEIC RGBA buffer size mismatch (${heicRgbaBuffer.byteLength} != ${expectedBytes})`,
+      );
+    }
     return new Uint8Array(heicRgbaBuffer);
   }
 
-  // Fast lossless pure-Rust PNG decode when dimensions match target (no resize needed):
+  // Pre-decode security checks (SVG, chunked CMYK, 64 MP decompression bomb ceiling, strict HEIC gating)
+  const inspected = await inspectImageBeforeDecode(file);
+
+  // Fast lossless pure-Rust PNG decode when dimensions match target and PNG has NO eXIf orientation chunk:
   // bypasses premultiplied OffscreenCanvas 2D readback & Brave/Firefox canvas fingerprinting noise!
-  try {
-    const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-    if (isPngSignature(head)) {
+  if (isPngSignature(inspected.header) && !pngHasExifChunk(inspected.header)) {
+    try {
       const pngBytes = new Uint8Array(await file.arrayBuffer());
-      return decode_png_rgba(pngBytes, targetWidth, targetHeight);
+      if (!pngHasExifChunk(pngBytes)) {
+        return decode_png_rgba(pngBytes, targetWidth, targetHeight);
+      }
+    } catch (pngErr) {
+      // Dimension mismatch (downscaled PNG), APNG, eXIf PNG, or unusual PNG falls back seamlessly to native decode
+      console.debug('[optical.worker][pure-rust-png-fallback]', pngErr);
     }
-  } catch (pngErr) {
-    // Dimension mismatch (downscaled PNG), APNG, or unusual PNG falls back seamlessly to native decode
-    console.debug('[optical.worker][pure-rust-png-fallback]', pngErr);
   }
 
   let bitmap: ImageBitmap | null = null;
   try {
+    const shouldResize =
+      inspected.orientedDimensions !== null &&
+      (inspected.orientedDimensions.width !== targetWidth ||
+        inspected.orientedDimensions.height !== targetHeight);
     bitmap = await createImageBitmap(file, {
       imageOrientation: 'from-image',
       premultiplyAlpha: 'none',
       colorSpaceConversion: 'default',
+      ...(shouldResize
+        ? {
+            resizeWidth: targetWidth,
+            resizeHeight: targetHeight,
+            resizeQuality: 'high',
+          }
+        : {}),
     });
-  } catch {
-    // Fallback to lazy WASM HEIC decoder if browser lacks native HEIC support
+  } catch (nativeErr) {
+    // Strictly gate LGPL-3.0 libheif-js WASM fallback on HEIC magic bytes / extension (AGENTS.md §2)
+    if (!inspected.isHeic) {
+      throw new ImageDecodeError('DECODE_CORRUPT', `Native image decode failed: ${file.name}`, {
+        cause: nativeErr,
+      });
+    }
     const decoded = await decodeHeicViaLazyWasm(
       file,
       Math.max(targetWidth, targetHeight),
@@ -300,17 +342,18 @@ async function decodeFullResRgba(
       return new Uint8Array(decoded.rgba.buffer, decoded.rgba.byteOffset, decoded.rgba.byteLength);
     }
     const srcImg = new ImageData(
-      new Uint8ClampedArray(decoded.rgba),
+      decoded.rgba as Uint8ClampedArray<ArrayBuffer>,
       decoded.workingWidth,
       decoded.workingHeight,
     );
     bitmap = await createImageBitmap(srcImg, { premultiplyAlpha: 'none' });
   }
 
+  const w = Math.max(1, targetWidth);
+  const h = Math.max(1, targetHeight);
+  const canvas = new OffscreenCanvas(w, h);
   try {
-    const w = Math.max(1, targetWidth);
-    const h = Math.max(1, targetHeight);
-    const canvas = new OffscreenCanvas(w, h);
+    assertSafeInputDimensions({ width: bitmap.width, height: bitmap.height }, file.name);
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) {
       throw new Error('Failed to obtain OffscreenCanvas 2D context in optical worker');
@@ -319,11 +362,11 @@ async function decodeFullResRgba(
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
+    return new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
+  } finally {
     // Shrink canvas backing store promptly so worker releases GPU/bitmap surface memory before WASM
     canvas.width = 0;
     canvas.height = 0;
-    return new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
-  } finally {
     bitmap.close();
   }
 }
@@ -552,6 +595,8 @@ async function handleProcessMatte(
 ): Promise<void> {
   const startedAt = performance.now();
   try {
+    assertValidOpfsId(req.jobId, 'jobId');
+    assertValidOpfsId(req.itemId, 'itemId');
     await ensureWasmInitialized();
     postStatus(req.requestId, 'OPTICAL_MATTING', req.itemId);
 
@@ -593,7 +638,8 @@ async function handleProcessMatte(
     });
   } catch (err) {
     console.error(`[optical.worker][${req.itemId}]`, err);
-    postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
+    const code: BatchErrorCode = err instanceof ImageDecodeError ? err.code : 'OPTICAL_FAILED';
+    postWorkerError(req.requestId, code, err, req.itemId);
   }
 }
 
@@ -602,6 +648,8 @@ async function handleExportItem(
 ): Promise<void> {
   const startedAt = performance.now();
   try {
+    assertValidOpfsId(req.jobId, 'jobId');
+    assertValidOpfsId(req.itemId, 'itemId');
     await ensureWasmInitialized();
     postStatus(req.requestId, 'ENCODING_OUTPUT', req.itemId);
 
@@ -654,12 +702,41 @@ async function handleExportItem(
   }
 }
 
+function deduplicateSanitizedZipName(
+  rawName: string,
+  format: ExportPreset['format'],
+  usedLower: Set<string>,
+): string {
+  const clean = sanitizeZipEntryName(rawName, format);
+  const dotIdx = clean.lastIndexOf('.');
+  const stem = dotIdx > 0 ? clean.slice(0, dotIdx) : clean;
+  const ext = dotIdx > 0 ? clean.slice(dotIdx) : `.${format}`;
+  let candidate = `${stem}${ext}`;
+  let suffix = 2;
+  while (usedLower.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${suffix}${ext}`;
+    suffix += 1;
+  }
+  usedLower.add(candidate.toLowerCase());
+  return candidate;
+}
+
 async function handleBuildZip(
   req: Extract<OpticalWorkerRequest, { type: 'BUILD_ZIP' }>,
 ): Promise<void> {
   const startedAt = performance.now();
   const zipFilename = 'export.zip';
   try {
+    assertValidOpfsId(req.jobId, 'jobId');
+    const usedNames = new Set<string>();
+    const validatedEntries = req.entries.map((entry) => {
+      assertValidOpfsId(entry.itemId, 'itemId');
+      return {
+        ...entry,
+        archiveName: deduplicateSanitizedZipName(entry.archiveName, req.preset.format, usedNames),
+      };
+    });
+
     await ensureWasmInitialized();
     postStatus(req.requestId, 'ENCODING_OUTPUT');
 
@@ -672,7 +749,7 @@ async function handleBuildZip(
 
     // Yield one image at a time so peak RAM stays O(1) (~1 decoded image max)
     async function* entryStream() {
-      for (const entry of req.entries) {
+      for (const entry of validatedEntries) {
         const basePng = await readOpfsFileSync(req.jobId, `${entry.itemId}.base.png`);
         const bytes = identityPng
           ? basePng
@@ -700,16 +777,18 @@ async function handleBuildZip(
       }
     }
 
+    // Acquire OPFS output handle BEFORE constructing the ZIP stream/reader
     const dir = await getJobDir(req.jobId, true);
     const handle = (await dir.getFileHandle(zipFilename, {
       create: true,
     })) as OpfsFileHandleWithSync;
-    const zipStream = makeZip(entryStream(), { compress: false });
-    const reader = zipStream.getReader();
     let totalBytes = 0;
 
     if (typeof handle.createSyncAccessHandle === 'function') {
       const sync = await handle.createSyncAccessHandle();
+      const zipStream = makeZip(entryStream(), { compress: false });
+      const reader = zipStream.getReader();
+      let completed = false;
       try {
         sync.truncate(0);
         while (true) {
@@ -721,29 +800,51 @@ async function handleBuildZip(
           }
         }
         sync.flush();
+        completed = true;
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        try {
+          sync.truncate(0);
+          sync.flush();
+        } catch {
+          // Best-effort cleanup of truncated export.zip
+        }
+        throw err;
       } finally {
+        if (!completed) {
+          await reader.cancel().catch(() => {});
+        }
         reader.releaseLock();
         sync.close();
       }
     } else if (typeof handle.createWritable === 'function') {
       const writable = await handle.createWritable();
+      const zipStream = makeZip(entryStream(), { compress: false });
+      const reader = zipStream.getReader();
+      let committed = false;
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
-            copy.set(value);
-            await writable.write(copy.buffer);
+            await writable.write(toTransferableBuffer(value));
             totalBytes += value.byteLength;
           }
         }
+        await writable.close();
+        committed = true;
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
       } finally {
         reader.releaseLock();
-        await writable.close();
+        if (!committed) {
+          await writable.abort().catch((abortErr) => {
+            console.warn(`[optical.worker][build-zip-abort:${req.jobId}]`, abortErr);
+          });
+        }
       }
     } else {
-      reader.releaseLock();
       throw new Error('OPFS writable handle unavailable for disk-streamed ZIP');
     }
 
@@ -755,7 +856,7 @@ async function handleBuildZip(
         jobId: req.jobId,
         zipFilename,
         zipBytes: totalBytes,
-        fileCount: req.entries.length,
+        fileCount: validatedEntries.length,
         elapsedMs: performance.now() - startedAt,
       },
     });
@@ -766,11 +867,114 @@ async function handleBuildZip(
   }
 }
 
+async function handleRenderOriginalPreview(
+  req: Extract<OpticalWorkerRequest, { type: 'RENDER_ORIGINAL_PREVIEW' }>,
+): Promise<void> {
+  try {
+    const inspected = await inspectImageBeforeDecode(req.file);
+    const maxEdge = Math.max(1, Math.min(4096, Math.round(req.maxLongEdgePx || 2048)));
+    const preClamped = inspected.orientedDimensions
+      ? clampImageDimensions(
+          inspected.orientedDimensions.width,
+          inspected.orientedDimensions.height,
+          maxEdge,
+        )
+      : null;
+
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(req.file, {
+        imageOrientation: 'from-image',
+        premultiplyAlpha: 'none',
+        colorSpaceConversion: 'default',
+        ...(preClamped?.downscaled
+          ? {
+              resizeWidth: preClamped.width,
+              resizeHeight: preClamped.height,
+              resizeQuality: 'high',
+            }
+          : {}),
+      });
+    } catch (nativeErr) {
+      if (!inspected.isHeic) {
+        throw new ImageDecodeError(
+          'DECODE_CORRUPT',
+          `Native preview decode failed: ${req.file.name}`,
+          {
+            cause: nativeErr,
+          },
+        );
+      }
+      const decoded = await decodeHeicViaLazyWasm(req.file, maxEdge, (code) =>
+        postStatus(req.requestId, code),
+      );
+      const srcImg = new ImageData(
+        decoded.rgba as Uint8ClampedArray<ArrayBuffer>,
+        decoded.workingWidth,
+        decoded.workingHeight,
+      );
+      bitmap = await createImageBitmap(srcImg, { premultiplyAlpha: 'none' });
+    }
+
+    const clamped = clampImageDimensions(bitmap.width, bitmap.height, maxEdge);
+    const outW = Math.max(1, clamped.width);
+    const outH = Math.max(1, clamped.height);
+    const canvas = new OffscreenCanvas(outW, outH);
+    try {
+      assertSafeInputDimensions({ width: bitmap.width, height: bitmap.height }, req.file.name);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Failed to obtain OffscreenCanvas 2D context for preview');
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height, 0, 0, outW, outH);
+
+      // Use compact JPEG for opaque photo formats (JPEG/HEIC), PNG for formats that may contain alpha
+      const isOpaquePhoto =
+        inspected.isHeic ||
+        (inspected.header.length >= 2 &&
+          inspected.header[0] === 0xff &&
+          inspected.header[1] === 0xd8);
+      const mimeType: 'image/png' | 'image/jpeg' = isOpaquePhoto ? 'image/jpeg' : 'image/png';
+      const blob = await canvas.convertToBlob({
+        type: mimeType,
+        quality: mimeType === 'image/jpeg' ? 0.92 : undefined,
+      });
+      const previewBuffer = await blob.arrayBuffer();
+
+      post(
+        {
+          type: 'ORIGINAL_PREVIEW_RESULT',
+          requestId: req.requestId,
+          result: {
+            previewBuffer,
+            mimeType,
+            width: outW,
+            height: outH,
+          },
+        },
+        [previewBuffer],
+      );
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+      bitmap.close();
+    }
+  } catch (err) {
+    console.error(`[optical.worker][preview:${req.file.name}]`, err);
+    const code: BatchErrorCode = err instanceof ImageDecodeError ? err.code : 'OPTICAL_FAILED';
+    postWorkerError(req.requestId, code, err);
+  }
+}
+
 async function handleOpenBrushSession(
   req: Extract<OpticalWorkerRequest, { type: 'OPEN_BRUSH_SESSION' }>,
 ): Promise<void> {
   const startedAt = performance.now();
   try {
+    assertValidOpfsId(req.jobId, 'jobId');
+    assertValidOpfsId(req.itemId, 'itemId');
     await ensureWasmInitialized();
     disposeBrushSession();
     postStatus(req.requestId, 'OPTICAL_MATTING', req.itemId);
@@ -871,6 +1075,8 @@ async function handleCommitBrushSession(
 ): Promise<void> {
   const startedAt = performance.now();
   try {
+    assertValidOpfsId(req.jobId, 'jobId');
+    assertValidOpfsId(req.itemId, 'itemId');
     if (!activeBrushSession) {
       throw new Error('No active BrushSession to commit');
     }
@@ -898,44 +1104,52 @@ async function handleCommitBrushSession(
   }
 }
 
-self.onmessage = async (event: MessageEvent<OpticalWorkerRequest>) => {
+// Serialize all incoming worker requests via a Promise queue chain to prevent concurrent WASM/OPFS races
+self.onmessage = (event: MessageEvent<OpticalWorkerRequest>) => {
   const message = event.data;
-
-  if (message.type === 'HEALTH_CHECK') {
-    try {
-      await ensureWasmInitialized();
-      const encoderFlags = self_test_encoders();
-      post({
-        type: 'HEALTH_RESULT',
-        requestId: message.requestId,
-        report: {
-          status: 'WASM_READY',
-          coreVersion: core_version(),
-          simd128Enabled: simd128_enabled(),
-          pngEncoderOk: (encoderFlags & 1) === 1,
-          jpgEncoderOk: (encoderFlags & 2) === 2,
-        },
-      });
-    } catch (err) {
-      console.error('[optical.worker][health]', err);
-      postWorkerError(message.requestId, 'OPTICAL_FAILED', err);
-    }
-  } else if (message.type === 'PROCESS_MATTE') {
-    await handleProcessMatte(message);
-  } else if (message.type === 'EXPORT_ITEM') {
-    await handleExportItem(message);
-  } else if (message.type === 'BUILD_ZIP') {
-    await handleBuildZip(message);
-  } else if (message.type === 'OPEN_BRUSH_SESSION') {
-    await handleOpenBrushSession(message);
-  } else if (message.type === 'APPLY_BRUSH_STROKE') {
-    handleApplyBrushStroke(message);
-  } else if (message.type === 'UNDO_BRUSH_STROKE') {
-    handleUndoBrushStroke(message);
-  } else if (message.type === 'COMMIT_BRUSH_SESSION') {
-    await handleCommitBrushSession(message);
-  } else if (message.type === 'CLOSE_BRUSH_SESSION') {
-    disposeBrushSession();
-    post({ type: 'BRUSH_CLOSED', requestId: message.requestId });
-  }
+  messageQueue = messageQueue
+    .then(async () => {
+      if (message.type === 'HEALTH_CHECK') {
+        try {
+          await ensureWasmInitialized();
+          const encoderFlags = self_test_encoders();
+          post({
+            type: 'HEALTH_RESULT',
+            requestId: message.requestId,
+            report: {
+              status: 'WASM_READY',
+              coreVersion: core_version(),
+              simd128Enabled: simd128_enabled(),
+              pngEncoderOk: (encoderFlags & 1) === 1,
+              jpgEncoderOk: (encoderFlags & 2) === 2,
+            },
+          });
+        } catch (err) {
+          console.error('[optical.worker][health]', err);
+          postWorkerError(message.requestId, 'OPTICAL_FAILED', err);
+        }
+      } else if (message.type === 'PROCESS_MATTE') {
+        await handleProcessMatte(message);
+      } else if (message.type === 'EXPORT_ITEM') {
+        await handleExportItem(message);
+      } else if (message.type === 'BUILD_ZIP') {
+        await handleBuildZip(message);
+      } else if (message.type === 'OPEN_BRUSH_SESSION') {
+        await handleOpenBrushSession(message);
+      } else if (message.type === 'APPLY_BRUSH_STROKE') {
+        handleApplyBrushStroke(message);
+      } else if (message.type === 'UNDO_BRUSH_STROKE') {
+        handleUndoBrushStroke(message);
+      } else if (message.type === 'COMMIT_BRUSH_SESSION') {
+        await handleCommitBrushSession(message);
+      } else if (message.type === 'CLOSE_BRUSH_SESSION') {
+        disposeBrushSession();
+        post({ type: 'BRUSH_CLOSED', requestId: message.requestId });
+      } else if (message.type === 'RENDER_ORIGINAL_PREVIEW') {
+        await handleRenderOriginalPreview(message);
+      }
+    })
+    .catch((err) => {
+      console.error('[optical.worker][queue]', err);
+    });
 };

@@ -2,17 +2,26 @@ import { describe, expect, it } from 'vitest';
 import {
   acquireJobLock,
   type BatchOpfsAdapter,
+  isValidOpfsId,
   jobLockName,
   type LockProvider,
+  MAX_CHECKPOINT_ITEMS,
+  purgeJobSession,
   RECOVERY_WINDOW_MS,
   scanAndCleanBatchSessions,
+  validateJobCheckpoint,
 } from './opfsSession';
 import type { JobCheckpoint } from './types';
 
-function createMemoryLocks(): LockProvider {
+function createMemoryLocks(): LockProvider & { held: Set<string> } {
   const held = new Set<string>();
   return {
-    async request(name, _options, callback) {
+    held,
+    async request(name, options, callback) {
+      if (options.ifAvailable && held.has(name)) {
+        await callback(null);
+        return;
+      }
       held.add(name);
       try {
         await callback({ name });
@@ -155,5 +164,126 @@ describe('opfsSession', () => {
     await activeLock.release();
     const afterRelease = await locks.query();
     expect(afterRelease.held ?? []).toHaveLength(0);
+  });
+
+  it('closes multi-tab GC TOCTOU race by acquiring per-job exclusive ifAvailable lock', async () => {
+    const now = 1_700_000_000_000;
+    const locks = createMemoryLocks();
+    const { adapter, deleted } = createMemoryStorage({
+      job_raced: {
+        // Tab A just created directory and has not written checkpoint.json yet
+        checkpoint: null,
+        files: [],
+      },
+    });
+
+    // Simulate Tab A acquiring lock AFTER Tab B's initial query() returns but BEFORE listJobIds() completes
+    const racedAdapter: BatchOpfsAdapter = {
+      ...adapter,
+      async listJobIds() {
+        locks.held.add(jobLockName('job_raced'));
+        return adapter.listJobIds();
+      },
+    };
+
+    const scan = await scanAndCleanBatchSessions({
+      storage: racedAdapter,
+      lockProvider: locks,
+      now,
+    });
+
+    expect(scan.skippedLockedJobIds).toEqual(['job_raced']);
+    expect(scan.purgedJobIds).toEqual([]);
+    expect(deleted).toEqual([]);
+
+    // purgeJobSession also refuses to delete if lock becomes held after query()
+    const racingLocks: LockProvider = {
+      async query() {
+        // Empty snapshot right before request()
+        return { held: [] };
+      },
+      async request(name, options, cb) {
+        if (options.ifAvailable && locks.held.has(name)) {
+          await cb(null);
+          return;
+        }
+        await cb({ name });
+      },
+    };
+    const purged = await purgeJobSession('job_raced', {
+      storage: adapter,
+      lockProvider: racingLocks,
+    });
+    expect(purged).toBe(false);
+    expect(deleted).toEqual([]);
+  });
+
+  it('enforces strict OPFS ID allowlist and checkpoint schema validation', async () => {
+    expect(isValidOpfsId('job_12345_ab')).toBe(true);
+    expect(isValidOpfsId('../escape')).toBe(false);
+    expect(isValidOpfsId('job/nested')).toBe(false);
+    expect(isValidOpfsId('')).toBe(false);
+    expect(isValidOpfsId('a'.repeat(65))).toBe(false);
+
+    const baseValid = {
+      jobId: 'job_ok',
+      createdAt: 1000,
+      updatedAt: 2000,
+      downloaded: false,
+      totalCount: 1,
+      completedItems: [makeItem('item_1', 'shirt.png')],
+    };
+
+    expect(validateJobCheckpoint(baseValid, 'job_ok')).not.toBeNull();
+    // Mismatched jobId
+    expect(validateJobCheckpoint(baseValid, 'job_other')).toBeNull();
+    // Non-finite updatedAt (e.g. JSON 1e999 -> Infinity)
+    expect(
+      validateJobCheckpoint({ ...baseValid, updatedAt: Number.POSITIVE_INFINITY }, 'job_ok'),
+    ).toBeNull();
+    // Null element inside completedItems
+    expect(validateJobCheckpoint({ ...baseValid, completedItems: [null] }, 'job_ok')).toBeNull();
+    // Missing bbox / invalid itemId
+    expect(
+      validateJobCheckpoint(
+        { ...baseValid, completedItems: [{ ...makeItem('../bad', 'x.png') }] },
+        'job_ok',
+      ),
+    ).toBeNull();
+    // Exceeds MAX_CHECKPOINT_ITEMS
+    const tooMany = Array.from({ length: MAX_CHECKPOINT_ITEMS + 1 }, (_, i) =>
+      makeItem(`i_${i}`, `f_${i}.png`),
+    );
+    expect(validateJobCheckpoint({ ...baseValid, completedItems: tooMany }, 'job_ok')).toBeNull();
+
+    // Corrupt checkpoint inside scanAndCleanBatchSessions is purged without crashing GC for valid jobs
+    const now = 1_700_000_000_000;
+    const { adapter, deleted } = createMemoryStorage({
+      job_bad_items: {
+        checkpoint: {
+          jobId: 'job_bad_items',
+          createdAt: now - 10_000,
+          updatedAt: Number.POSITIVE_INFINITY,
+          downloaded: false,
+          totalCount: 1,
+          completedItems: [null as unknown as ReturnType<typeof makeItem>],
+        },
+        files: [],
+      },
+      job_good: {
+        checkpoint: {
+          jobId: 'job_good',
+          createdAt: now - 10_000,
+          updatedAt: now - 5_000,
+          downloaded: false,
+          totalCount: 1,
+          completedItems: [makeItem('g1', 'good.png')],
+        },
+        files: ['g1.base.png'],
+      },
+    });
+    const scan = await scanAndCleanBatchSessions({ storage: adapter, lockProvider: null, now });
+    expect(deleted).toEqual(['job_bad_items']);
+    expect(scan.recoverable.map((r) => r.jobId)).toEqual(['job_good']);
   });
 });

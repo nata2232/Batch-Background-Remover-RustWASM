@@ -10,6 +10,8 @@ export interface InitialBrushBuffers {
   workRgbaBuffer: ArrayBuffer;
 }
 
+export type BrushInitialBuffers = InitialBrushBuffers;
+
 class BrushBufferStore {
   private nextToken = 1;
   private activeToken: number | null = null;
@@ -22,6 +24,17 @@ class BrushBufferStore {
     this.activeToken = token;
     this.buffers = data;
     return token;
+  }
+
+  /**
+   * Non-destructive read for React 19 StrictMode-safe canvas initialization:
+   * buffers stay available across double-invoked mount effects and are freed on `clear()`.
+   */
+  peekInitialBuffers(token: number): InitialBrushBuffers | null {
+    if (this.activeToken !== token || !this.buffers) {
+      return null;
+    }
+    return this.buffers;
   }
 
   takeInitialBuffers(token: number): InitialBrushBuffers | null {

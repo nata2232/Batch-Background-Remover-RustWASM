@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   classifyHardware,
   DESKTOP_MAX_LONG_EDGE_PX,
@@ -6,6 +6,7 @@ import {
   LOW_QUOTA_THRESHOLD_BYTES,
   MIN_TIER1_STORAGE_BUFFER_BYTES,
   MOBILE_MAX_LONG_EDGE_PX,
+  probeHardware,
 } from './hardwareProbe';
 
 describe('classifyHardware', () => {
@@ -112,5 +113,58 @@ describe('classifyHardware', () => {
       storageAvailableBytes: 2 * 1024 * 1024 * 1024,
     });
     expect(noOpfs.isLowQuotaIncognito).toBe(true);
+  });
+
+  it('uses unique per-probe OPFS filenames without deleting shared __probe directory recursively', async () => {
+    const createdFiles: string[] = [];
+    const removedFiles: string[] = [];
+    const rootRemoveEntry = vi.fn(async () => {});
+
+    const probeDir = {
+      async getFileHandle(name: string) {
+        createdFiles.push(name);
+        return {
+          async createWritable() {
+            return {
+              write: vi.fn(async () => {}),
+              close: vi.fn(async () => {}),
+              abort: vi.fn(async () => {}),
+            };
+          },
+        };
+      },
+      async removeEntry(name: string) {
+        removedFiles.push(name);
+      },
+    };
+
+    const origStorage = navigator.storage;
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: async () => ({ quota: 2 * 1024 * 1024 * 1024, usage: 0 }),
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => probeDir,
+          removeEntry: rootRemoveEntry,
+        }),
+      },
+    });
+
+    try {
+      const [cap1, cap2] = await Promise.all([probeHardware(), probeHardware()]);
+      expect(cap1.opfsSupported).toBe(true);
+      expect(cap2.opfsSupported).toBe(true);
+      expect(createdFiles).toHaveLength(2);
+      expect(createdFiles[0]).toMatch(/^probe-.+\.tmp$/);
+      expect(createdFiles[1]).toMatch(/^probe-.+\.tmp$/);
+      expect(createdFiles[0]).not.toBe(createdFiles[1]);
+      expect(removedFiles.sort()).toEqual([...createdFiles].sort());
+      expect(rootRemoveEntry).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'storage', {
+        configurable: true,
+        value: origStorage,
+      });
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { brushBufferStore } from './brushBufferStore';
 import { InferenceBridge, InferenceWorkerError, type WorkerLike } from './inferenceBridge';
 import { OpticalBridge, OpticalWorkerError } from './opticalBridge';
 import type { OpticalWorkerRequest, OpticalWorkerResponse } from './types';
@@ -6,6 +7,7 @@ import type { OpticalWorkerRequest, OpticalWorkerResponse } from './types';
 class FakeWorker implements WorkerLike {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent) => void) | null = null;
   terminated = false;
   posted: unknown[] = [];
   onPost: ((msg: unknown, worker: FakeWorker) => void) | null = null;
@@ -26,9 +28,13 @@ class FakeWorker implements WorkerLike {
   emitError(message = 'worker crashed'): void {
     this.onerror?.({ message } as ErrorEvent);
   }
+
+  emitMessageError(): void {
+    this.onmessageerror?.({} as MessageEvent);
+  }
 }
 
-describe('OpticalBridge resilience and worker recycling', () => {
+describe('OpticalBridge resilience, preview contract and worker recycling', () => {
   it('terminates crashed worker on onerror and automatically respawns a fresh worker on next call', async () => {
     const created: FakeWorker[] = [];
     const bridge = new OpticalBridge({
@@ -65,6 +71,48 @@ describe('OpticalBridge resilience and worker recycling', () => {
     expect(health.status).toBe('WASM_READY');
     expect(created).toHaveLength(2);
     expect(created[1]?.terminated).toBe(false);
+    bridge.terminate();
+  });
+
+  it('recycles worker on onmessageerror and recovers on next call', async () => {
+    const created: FakeWorker[] = [];
+    const bridge = new OpticalBridge({
+      workerFactory: () => {
+        const w = new FakeWorker();
+        created.push(w);
+        w.onPost = (raw) => {
+          const req = raw as OpticalWorkerRequest;
+          if (created.length === 1) {
+            w.emitMessageError();
+          } else if (req.type === 'RENDER_ORIGINAL_PREVIEW') {
+            w.emitMessage({
+              type: 'ORIGINAL_PREVIEW_RESULT',
+              requestId: req.requestId,
+              result: {
+                previewBuffer: new Uint8Array([0xff, 0xd8, 0xff]).buffer,
+                mimeType: 'image/jpeg',
+                width: 1200,
+                height: 800,
+              },
+            } satisfies OpticalWorkerResponse);
+          }
+        };
+        return w;
+      },
+    });
+
+    const dummyFile = new File([new Uint8Array([1, 2, 3])], 'photo.heic', { type: 'image/heic' });
+    await expect(
+      bridge.renderOriginalPreview({ file: dummyFile, maxLongEdgePx: 2048 }),
+    ).rejects.toBeInstanceOf(OpticalWorkerError);
+    expect(created[0]?.terminated).toBe(true);
+
+    const preview = await bridge.renderOriginalPreview({ file: dummyFile, maxLongEdgePx: 2048 });
+    expect(preview.mimeType).toBe('image/jpeg');
+    expect(preview.width).toBe(1200);
+    expect(preview.height).toBe(800);
+    expect(preview.previewBuffer.byteLength).toBe(3);
+    expect(created).toHaveLength(2);
     bridge.terminate();
   });
 
@@ -222,10 +270,11 @@ describe('OpticalBridge resilience and worker recycling', () => {
   });
 });
 
-describe('InferenceBridge crash and timeout recovery', () => {
-  it('recreates worker after crash and delivers DEVICE_LOST callback', async () => {
+describe('InferenceBridge crash, fatalWasmTrap, onmessageerror, and recycle sync', () => {
+  it('tracks initializedModelId, notifies onWorkerRecycled on crash/fatalWasmTrap/messageerror, and delivers DEVICE_LOST', async () => {
     const created: FakeWorker[] = [];
     const onLost = vi.fn();
+    const onRecycled = vi.fn();
     const bridge = new InferenceBridge({
       initTimeoutMs: 50,
       workerFactory: () => {
@@ -242,38 +291,107 @@ describe('InferenceBridge crash and timeout recovery', () => {
               modelId: 'birefnet-lite',
               activeProvider: 'webgpu',
             });
+          } else if (req.type === 'SEGMENT_IMAGE' && created.length === 2) {
+            w.emitMessage({
+              type: 'WORKER_ERROR',
+              requestId: req.requestId,
+              code: 'INFERENCE_FAILED',
+              fatalWasmTrap: true,
+            });
+          } else if (req.type === 'SEGMENT_IMAGE' && created.length === 3) {
+            w.emitMessageError();
           }
         };
         return w;
       },
     });
     bridge.setOnDeviceLost(onLost);
+    bridge.setOnWorkerRecycled(onRecycled);
+
+    expect(bridge.getInitializedModelId()).toBeNull();
 
     await expect(
       bridge.initModel({
         modelId: 'birefnet-lite',
         modelBytes: new ArrayBuffer(8),
-        ortWasmBaseUrl: '/ort/',
+        ortWasmBaseUrl: '/ort/v1.25.1/',
         preferredProvider: 'webgpu',
         crossOriginIsolated: true,
         threads: 4,
       }),
     ).rejects.toBeInstanceOf(InferenceWorkerError);
     expect(created[0]?.terminated).toBe(true);
+    expect(bridge.getInitializedModelId()).toBeNull();
+    expect(onRecycled).toHaveBeenCalledTimes(1);
 
     const ready = await bridge.initModel({
       modelId: 'birefnet-lite',
       modelBytes: new ArrayBuffer(8),
-      ortWasmBaseUrl: '/ort/',
+      ortWasmBaseUrl: '/ort/v1.25.1/',
       preferredProvider: 'webgpu',
       crossOriginIsolated: true,
       threads: 4,
     });
     expect(ready.activeProvider).toBe('webgpu');
+    expect(bridge.getInitializedModelId()).toBe('birefnet-lite');
     expect(created).toHaveLength(2);
 
     created[1]?.emitMessage({ type: 'DEVICE_LOST', code: 'WEBGPU_DEVICE_LOST' });
     expect(onLost).toHaveBeenCalledTimes(1);
+
+    // Fatal WASM trap recycles worker, resets initializedModelId, and fires onWorkerRecycled
+    const dummyFile = new File([new Uint8Array([1, 2, 3])], 'a.png', { type: 'image/png' });
+    await expect(
+      bridge.segmentImage({
+        itemId: 'item_1',
+        file: dummyFile,
+        maxLongEdgePx: 4096,
+        preserveExistingAlpha: true,
+        enablePass2: false,
+      }),
+    ).rejects.toBeInstanceOf(InferenceWorkerError);
+    expect(created[1]?.terminated).toBe(true);
+    expect(bridge.getInitializedModelId()).toBeNull();
+    expect(onRecycled).toHaveBeenCalledTimes(2);
+
+    // onmessageerror also recycles worker cleanly
+    await expect(
+      bridge.segmentImage({
+        itemId: 'item_2',
+        file: dummyFile,
+        maxLongEdgePx: 4096,
+        preserveExistingAlpha: true,
+        enablePass2: false,
+      }),
+    ).rejects.toBeInstanceOf(InferenceWorkerError);
+    expect(created[2]?.terminated).toBe(true);
+    expect(onRecycled).toHaveBeenCalledTimes(3);
+
     bridge.terminate();
+  });
+});
+
+describe('brushBufferStore StrictMode safety', () => {
+  it('supports non-destructive peekInitialBuffers alongside legacy takeInitialBuffers', () => {
+    const token = brushBufferStore.storeInitialBuffers({
+      width: 4,
+      height: 4,
+      origRgbaBuffer: new ArrayBuffer(64),
+      workRgbaBuffer: new ArrayBuffer(64),
+    });
+
+    // StrictMode double-mount reads the exact same buffers twice without blanking
+    const firstPeek = brushBufferStore.peekInitialBuffers(token);
+    const secondPeek = brushBufferStore.peekInitialBuffers(token);
+    expect(firstPeek).not.toBeNull();
+    expect(secondPeek).toBe(firstPeek);
+    expect(brushBufferStore.peekInitialBuffers(token + 99)).toBeNull();
+
+    // Legacy destructive take still works and clears stored reference
+    const taken = brushBufferStore.takeInitialBuffers(token);
+    expect(taken).toBe(firstPeek);
+    expect(brushBufferStore.peekInitialBuffers(token)).toBeNull();
+
+    brushBufferStore.clear();
   });
 });

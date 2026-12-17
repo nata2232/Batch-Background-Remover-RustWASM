@@ -462,4 +462,426 @@ describe('BatchOrchestrator', () => {
 
     orchestrator.dispose();
   });
+
+  it('re-initializes model automatically after inference worker crash/recycle so subsequent items succeed', async () => {
+    const { adapter } = makeMemoryOpfs();
+    let initializedModel: 'birefnet-lite' | null = null;
+    let segCalls = 0;
+
+    const ensureModelReady = vi.fn(async () => {
+      initializedModel = 'birefnet-lite';
+      return true;
+    });
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      getInitializedModelId: () => initializedModel,
+      segmentImage: vi.fn(async ({ itemId }) => {
+        segCalls += 1;
+        if (segCalls === 1) {
+          // Simulate worker crash & recycle clearing initializedModel
+          initializedModel = null;
+          throw new InferenceWorkerError('INFERENCE_FAILED');
+        }
+        if (!initializedModel) {
+          throw new InferenceWorkerError('INFERENCE_FAILED');
+        }
+        return {
+          itemId,
+          originalWidth: 400,
+          originalHeight: 400,
+          width: 400,
+          height: 400,
+          maskWidth: 320,
+          maskHeight: 320,
+          maskBuffer: new Float32Array(4).buffer,
+          warnings: [],
+          pass2Applied: false,
+          pass2IoU: null,
+          hadExistingAlpha: false,
+          elapsedMs: 25,
+          activeProvider: 'webgpu' as const,
+          fallbackTriggered: false,
+        };
+      }),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => ({
+        itemId,
+        jobId,
+        width: 400,
+        height: 400,
+        bbox: { x: 0, y: 0, width: 400, height: 400 },
+        thumbWidth: 300,
+        thumbHeight: 300,
+        thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+        basePngBytes: 1000,
+        maskLz4Bytes: 100,
+        specklesRemoved: 0,
+        savedToOpfs: true,
+        elapsedMs: 10,
+      })),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady,
+      createThumbUrl: () => 'blob:thumb',
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    await orchestrator.enqueueFiles([makeFile('crashes.png'), makeFile('recovers.png')]);
+
+    const snap = orchestrator.getSnapshot();
+    expect(snap.status).toBe('done');
+    expect(snap.failedCount).toBe(1);
+    expect(snap.completedCount).toBe(1);
+    expect(snap.items[0]?.status).toBe('error');
+    expect(snap.items[1]?.status).toBe('done');
+    // ensureModelReady called initially AND again before item 2 after worker recycle
+    expect(ensureModelReady).toHaveBeenCalledTimes(2);
+    orchestrator.dispose();
+  });
+
+  it('deletes old OPFS job directory on clearBatch even after mid-batch QuotaExceededError and only flushes RAM items on mixed export', async () => {
+    const deletedJobs: string[] = [];
+    const { adapter } = makeMemoryOpfs();
+    adapter.deleteJobDir = async (jobId) => {
+      deletedJobs.push(jobId);
+    };
+
+    let matteCount = 0;
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId }) => ({
+        itemId,
+        originalWidth: 400,
+        originalHeight: 400,
+        width: 400,
+        height: 400,
+        maskWidth: 320,
+        maskHeight: 320,
+        maskBuffer: new Float32Array(4).buffer,
+        warnings: [],
+        pass2Applied: false,
+        pass2IoU: null,
+        hadExistingAlpha: false,
+        elapsedMs: 10,
+        activeProvider: 'webgpu' as const,
+        fallbackTriggered: false,
+      })),
+    };
+
+    const buildZip = vi.fn(async (req) => ({
+      jobId: req.jobId,
+      zipFilename: 'export.zip',
+      zipBytes: 64,
+      fileCount: req.entries.length,
+      elapsedMs: 5,
+    }));
+    const exportItem = vi.fn(async ({ itemId }) => ({
+      itemId,
+      format: 'png' as const,
+      outputBuffer: new Uint8Array([1, 2, 3, 4]).buffer,
+      elapsedMs: 2,
+    }));
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => {
+        matteCount += 1;
+        const hitQuota = matteCount >= 3;
+        return {
+          itemId,
+          jobId,
+          width: 400,
+          height: 400,
+          bbox: { x: 0, y: 0, width: 400, height: 400 },
+          thumbWidth: 300,
+          thumbHeight: 300,
+          thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+          basePngBytes: 1000,
+          maskLz4Bytes: 100,
+          specklesRemoved: 0,
+          savedToOpfs: !hitQuota,
+          quotaExceeded: hitQuota,
+          basePngBuffer: hitQuota ? new Uint8Array([9, 8, 7]).buffer : undefined,
+          elapsedMs: 10,
+        };
+      }),
+      exportItem,
+      buildZip,
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => 'blob:thumb',
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+      downloadFn: vi.fn(),
+    });
+
+    await orchestrator.enqueueFiles([
+      makeFile('opfs1.png'),
+      makeFile('opfs2.png'),
+      makeFile('ram1.png'),
+      makeFile('ram2.png'),
+    ]);
+
+    const snapBeforeExport = orchestrator.getSnapshot();
+    const oldJobId = snapBeforeExport.jobId;
+    expect(snapBeforeExport.isBoundedMemoryMode).toBe(true);
+    expect(snapBeforeExport.quotaExceededMidBatch).toBe(true);
+
+    await orchestrator.exportCompleted(DEFAULT_TRANSPARENT_PNG_PRESET);
+    // OPFS items exported via disk buildZip, NOT RAM exportItem
+    expect(buildZip).toHaveBeenCalledTimes(1);
+    expect(exportItem).toHaveBeenCalledTimes(2);
+    const snapAfterExport = orchestrator.getSnapshot();
+    expect(snapAfterExport.items[0]?.chunkFlushed).toBe(false);
+    expect(snapAfterExport.items[1]?.chunkFlushed).toBe(false);
+    expect(snapAfterExport.items[2]?.chunkFlushed).toBe(true);
+    expect(snapAfterExport.items[3]?.chunkFlushed).toBe(true);
+
+    // clearBatch() MUST delete oldJobId from OPFS even though isBoundedMemoryMode === true
+    await orchestrator.clearBatch();
+    expect(deletedJobs).toContain(oldJobId);
+    orchestrator.dispose();
+  });
+
+  it('discards stale completions on mid-run clearBatch() and prevents concurrent startOrResume() re-entry', async () => {
+    const { adapter } = makeMemoryOpfs();
+    let resolveFirstSeg: () => void = () => {};
+    let notifyFirstSegStarted: () => void = () => {};
+    const firstSegStarted = new Promise<void>((r) => {
+      notifyFirstSegStarted = r;
+    });
+    const createdThumbs: string[] = [];
+    const revokedThumbs: string[] = [];
+
+    let ensureModelCalls = 0;
+    let resolveModelReady: () => void = () => {};
+    let notifyModelReadyStarted: () => void = () => {};
+    const modelReadyStarted = new Promise<void>((r) => {
+      notifyModelReadyStarted = r;
+    });
+    const ensureModelReady = vi.fn(async () => {
+      ensureModelCalls += 1;
+      if (ensureModelCalls === 1) {
+        notifyModelReadyStarted();
+        await new Promise<void>((r) => {
+          resolveModelReady = r;
+        });
+      }
+      return true;
+    });
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId, file }) => {
+        if (file.name === 'stale.png') {
+          notifyFirstSegStarted();
+          await new Promise<void>((r) => {
+            resolveFirstSeg = r;
+          });
+        }
+        return {
+          itemId,
+          originalWidth: 200,
+          originalHeight: 200,
+          width: 200,
+          height: 200,
+          maskWidth: 320,
+          maskHeight: 320,
+          maskBuffer: new Float32Array(4).buffer,
+          warnings: [],
+          pass2Applied: false,
+          pass2IoU: null,
+          hadExistingAlpha: false,
+          elapsedMs: 10,
+          activeProvider: 'webgpu' as const,
+          fallbackTriggered: false,
+        };
+      }),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => ({
+        itemId,
+        jobId,
+        width: 200,
+        height: 200,
+        bbox: { x: 0, y: 0, width: 200, height: 200 },
+        thumbWidth: 200,
+        thumbHeight: 200,
+        thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+        basePngBytes: 500,
+        maskLz4Bytes: 50,
+        specklesRemoved: 0,
+        savedToOpfs: true,
+        elapsedMs: 5,
+      })),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady,
+      createThumbUrl: () => {
+        const u = `blob:t-${createdThumbs.length + 1}`;
+        createdThumbs.push(u);
+        return u;
+      },
+      revokeThumbUrl: (u) => revokedThumbs.push(u),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    // Enqueue first file and concurrently call startOrResume() while awaiting ensureModelReady
+    const p1 = orchestrator.enqueueFiles([makeFile('stale.png')]);
+    const pDup = orchestrator.startOrResume();
+    await modelReadyStarted;
+    expect(ensureModelCalls).toBe(1); // Starting guard prevented concurrent re-entry
+
+    resolveModelReady();
+    await firstSegStarted;
+
+    // Clear batch mid-segmentImage of stale.png, then immediately enqueue fresh.png
+    await orchestrator.clearBatch();
+    const pFresh = orchestrator.enqueueFiles([makeFile('fresh.png')]);
+
+    // Now release the stale segmentImage promise
+    resolveFirstSeg();
+    await Promise.all([p1, pDup, pFresh]);
+    // Allow microtasks for kicked next generation if needed
+    await new Promise((r) => setTimeout(r, 15));
+
+    const snap = orchestrator.getSnapshot();
+    expect(snap.status).toBe('done');
+    expect(snap.items).toHaveLength(1);
+    expect(snap.items[0]?.filename).toBe('fresh.png');
+    expect(snap.items[0]?.status).toBe('done');
+    // Stale item never created a leaked thumbUrl
+    expect(createdThumbs).toHaveLength(1);
+    expect(revokedThumbs).toHaveLength(0);
+
+    orchestrator.dispose();
+  });
+
+  it('handles quotaExceeded fallback cleanly inside reprocessItem() and applyBrushCommit()', async () => {
+    const { adapter } = makeMemoryOpfs();
+    let call = 0;
+
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId }) => ({
+        itemId,
+        originalWidth: 300,
+        originalHeight: 300,
+        width: 300,
+        height: 300,
+        maskWidth: 320,
+        maskHeight: 320,
+        maskBuffer: new Float32Array(4).buffer,
+        warnings: [],
+        pass2Applied: false,
+        pass2IoU: null,
+        hadExistingAlpha: false,
+        elapsedMs: 10,
+        activeProvider: 'webgpu' as const,
+        fallbackTriggered: false,
+      })),
+    };
+
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => {
+        call += 1;
+        const hitQuota = call >= 2;
+        return {
+          itemId,
+          jobId,
+          width: 300,
+          height: 300,
+          bbox: { x: 0, y: 0, width: 300, height: 300 },
+          thumbWidth: 300,
+          thumbHeight: 300,
+          thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+          basePngBytes: 1000,
+          maskLz4Bytes: 100,
+          specklesRemoved: 0,
+          savedToOpfs: !hitQuota,
+          quotaExceeded: hitQuota,
+          basePngBuffer: hitQuota ? new Uint8Array([7, 8, 9]).buffer : undefined,
+          elapsedMs: 10,
+        };
+      }),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady: async () => true,
+      createThumbUrl: () => 'blob:thumb',
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    await orchestrator.enqueueFiles([makeFile('shot.png')]);
+    const itemId = orchestrator.getSnapshot().items[0]?.itemId ?? '';
+    expect(orchestrator.getSnapshot().isBoundedMemoryMode).toBe(false);
+
+    // Reprocess hits quota -> switches to bounded memory mode and records QUOTA_EXCEEDED warning
+    const updated = await orchestrator.reprocessItem(itemId, {
+      mode: 'solid_graphic',
+      solidTolerance: 1.35,
+      removeInteriorHoles: false,
+    });
+    expect(updated?.warnings).toContain('QUOTA_EXCEEDED');
+    expect(orchestrator.getSnapshot().isBoundedMemoryMode).toBe(true);
+    expect(orchestrator.getSnapshot().quotaExceededMidBatch).toBe(true);
+
+    // applyBrushCommit also handles quotaExceeded flag
+    await orchestrator.applyBrushCommit(itemId, {
+      itemId,
+      jobId: orchestrator.getSnapshot().jobId,
+      width: 300,
+      height: 300,
+      bbox: { x: 0, y: 0, width: 250, height: 250 },
+      thumbWidth: 300,
+      thumbHeight: 300,
+      thumbPngBuffer: new Uint8Array([4, 5, 6]).buffer,
+      basePngBytes: 900,
+      maskLz4Bytes: 90,
+      specklesRemoved: 0,
+      savedToOpfs: false,
+      quotaExceeded: true,
+      basePngBuffer: new Uint8Array([1, 1, 1]).buffer,
+      elapsedMs: 8,
+    });
+    expect(orchestrator.getSnapshot().items[0]?.warnings).toContain('QUOTA_EXCEEDED');
+    expect(orchestrator.getInMemoryBasePng(itemId)?.byteLength).toBe(3);
+
+    orchestrator.dispose();
+  });
 });

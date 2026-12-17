@@ -24,6 +24,7 @@ export class InferenceWorkerError extends Error {
 export interface WorkerLike {
   onmessage: ((event: MessageEvent) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
+  onmessageerror?: ((event: MessageEvent) => void) | null;
   postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
 }
@@ -43,9 +44,11 @@ interface PendingRequest<T> {
 
 export class InferenceBridge {
   private worker: WorkerLike | null = null;
+  private initializedModelId: ModelId | null = null;
   private reqCounter = 0;
   private readonly pending = new Map<string, PendingRequest<unknown>>();
   private onDeviceLostCallback: (() => void) | null = null;
+  private onWorkerRecycledCallback: (() => void) | null = null;
   private readonly workerFactory: () => WorkerLike;
   private readonly initTimeoutMs: number;
   private readonly segmentTimeoutMs: number;
@@ -65,6 +68,14 @@ export class InferenceBridge {
     this.onDeviceLostCallback = cb;
   }
 
+  setOnWorkerRecycled(cb: (() => void) | null): void {
+    this.onWorkerRecycledCallback = cb;
+  }
+
+  getInitializedModelId(): ModelId | null {
+    return this.initializedModelId;
+  }
+
   private clearTimer(entry: PendingRequest<unknown>): void {
     if (entry.timerId !== null) {
       clearTimeout(entry.timerId);
@@ -73,6 +84,7 @@ export class InferenceBridge {
   }
 
   private failAndRecycleWorker(code: BatchErrorCode): void {
+    const hadWorkerOrModel = this.worker !== null || this.initializedModelId !== null;
     if (this.worker) {
       try {
         this.worker.terminate();
@@ -81,10 +93,20 @@ export class InferenceBridge {
       }
       this.worker = null;
     }
+    this.initializedModelId = null;
+
     for (const [id, entry] of this.pending.entries()) {
       this.pending.delete(id);
       this.clearTimer(entry);
       entry.reject(new InferenceWorkerError(code));
+    }
+
+    if (hadWorkerOrModel && this.onWorkerRecycledCallback) {
+      try {
+        this.onWorkerRecycledCallback();
+      } catch (cbErr) {
+        console.warn('[inferenceBridge][on-worker-recycled]', cbErr);
+      }
     }
   }
 
@@ -109,16 +131,29 @@ export class InferenceBridge {
         this.pending.delete(msg.requestId);
         this.clearTimer(entry);
         if (msg.type === 'MODEL_READY') {
+          this.initializedModelId = msg.modelId;
           entry.resolve({ modelId: msg.modelId, activeProvider: msg.activeProvider });
         } else if (msg.type === 'SEGMENT_RESULT') {
           entry.resolve(msg.result);
         } else if (msg.type === 'WORKER_ERROR') {
+          const shouldRecycle = Boolean(msg.fatalWasmTrap);
           entry.reject(new InferenceWorkerError(msg.code));
+          if (shouldRecycle) {
+            console.warn(
+              '[inferenceBridge][wasm-trap] Recycling inference worker after fatal WASM trap',
+            );
+            this.failAndRecycleWorker(msg.code);
+          }
         }
       };
 
       worker.onerror = (errEvent) => {
         console.error('[inferenceBridge][worker-crash]', errEvent);
+        this.failAndRecycleWorker('INFERENCE_FAILED');
+      };
+
+      worker.onmessageerror = (errEvent) => {
+        console.error('[inferenceBridge][message-error]', errEvent);
         this.failAndRecycleWorker('INFERENCE_FAILED');
       };
     }
@@ -173,6 +208,7 @@ export class InferenceBridge {
     threads: number;
     onStatus?: (code: WorkerStatusCode) => void;
   }): Promise<{ modelId: ModelId; activeProvider: ExecutionProvider }> {
+    this.initializedModelId = null;
     const requestId = this.nextRequestId('init');
     return this.registerRequest(requestId, this.initTimeoutMs, params.onStatus, (worker) => {
       const req: InferenceWorkerRequest = {

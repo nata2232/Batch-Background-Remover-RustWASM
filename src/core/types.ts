@@ -187,6 +187,13 @@ export interface OpticalBuildZipResult {
   elapsedMs: number;
 }
 
+export interface OpticalOriginalPreviewResult {
+  previewBuffer: ArrayBuffer;
+  mimeType: 'image/png' | 'image/jpeg';
+  width: number;
+  height: number;
+}
+
 export type OpticalWorkerRequest =
   | {
       type: 'HEALTH_CHECK';
@@ -261,6 +268,12 @@ export type OpticalWorkerRequest =
   | {
       type: 'CLOSE_BRUSH_SESSION';
       requestId: string;
+    }
+  | {
+      type: 'RENDER_ORIGINAL_PREVIEW';
+      requestId: string;
+      file: File;
+      maxLongEdgePx: number;
     };
 
 export type OpticalWorkerResponse =
@@ -303,6 +316,11 @@ export type OpticalWorkerResponse =
   | {
       type: 'BRUSH_CLOSED';
       requestId: string;
+    }
+  | {
+      type: 'ORIGINAL_PREVIEW_RESULT';
+      requestId: string;
+      result: OpticalOriginalPreviewResult;
     }
   | {
       type: 'WORKER_ERROR';

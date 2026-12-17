@@ -11,6 +11,7 @@ import type {
   OpticalExportResult,
   OpticalHealthReport,
   OpticalMatteResult,
+  OpticalOriginalPreviewResult,
   OpticalWorkerRequest,
   OpticalWorkerResponse,
   OpticalZipEntry,
@@ -164,6 +165,8 @@ export class OpticalBridge {
         } else if (msg.type === 'BRUSH_CLOSED') {
           this.brushSessionOpen = false;
           entry.resolve(undefined);
+        } else if (msg.type === 'ORIGINAL_PREVIEW_RESULT') {
+          entry.resolve(msg.result);
         } else if (msg.type === 'WORKER_ERROR') {
           const shouldRecycle = Boolean(msg.fatalWasmTrap);
           entry.reject(new OpticalWorkerError(msg.code));
@@ -176,6 +179,11 @@ export class OpticalBridge {
 
       worker.onerror = (errEvent) => {
         console.error('[opticalBridge][worker-crash]', errEvent);
+        this.failAndRecycleWorker('OPTICAL_FAILED');
+      };
+
+      worker.onmessageerror = (errEvent) => {
+        console.error('[opticalBridge][message-error]', errEvent);
         this.failAndRecycleWorker('OPTICAL_FAILED');
       };
     }
@@ -419,6 +427,27 @@ export class OpticalBridge {
     const requestId = this.nextRequestId('brush_close');
     return this.registerRequest(requestId, this.healthTimeoutMs, undefined, (worker) => {
       worker.postMessage({ type: 'CLOSE_BRUSH_SESSION', requestId } satisfies OpticalWorkerRequest);
+    });
+  }
+
+  /**
+   * Decodes HEIC / animated / EXIF-rotated / oversized original files inside `optical.worker.ts`
+   * and returns a clamped preview buffer transferred zero-copy for `CompareViewport`.
+   */
+  renderOriginalPreview(params: {
+    file: File;
+    maxLongEdgePx: number;
+    onStatus?: (code: WorkerStatusCode) => void;
+  }): Promise<OpticalOriginalPreviewResult> {
+    const requestId = this.nextRequestId('preview');
+    return this.registerRequest(requestId, this.requestTimeoutMs, params.onStatus, (worker) => {
+      const req: OpticalWorkerRequest = {
+        type: 'RENDER_ORIGINAL_PREVIEW',
+        requestId,
+        file: params.file,
+        maxLongEdgePx: params.maxLongEdgePx,
+      };
+      worker.postMessage(req);
     });
   }
 
