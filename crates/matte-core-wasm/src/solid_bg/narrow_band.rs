@@ -2,6 +2,7 @@
 //! (`BandCoreMap` in-place), Exact 2-Color Core-Guided Unmixing (`B -> F_core`), JPEG DCT Gibbs
 //! dark ringing suppression, and Outer Boundary Halo-Dust Cleanup.
 
+use super::ai_shield::{AiToneShield, SHIELD_RAMP_AI_MIN, SHIELD_RAMP_AI_SPAN};
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32, UnmixContext};
 use super::{
     band_step_of, is_band_or_wall, SolidPresetParams, STATE_BAND_MAX, STATE_BG, STATE_FG,
@@ -173,8 +174,13 @@ fn for_each_band_node(band_nodes: Option<&[u32]>, state: &[u8], mut f: impl FnMu
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn seed_band_pixel(
     ni: usize,
+    nx: usize,
+    ny: usize,
+    coarse_alpha: &[u8],
+    shield: &AiToneShield,
     state: &mut [u8],
     cur_front: &mut Vec<u32>,
     band_nodes: &mut Vec<u32>,
@@ -182,6 +188,9 @@ fn seed_band_pixel(
     dense_threshold: usize,
 ) {
     if state[ni] != STATE_FG {
+        return;
+    }
+    if shield.locks_solid_fg(nx, ny, coarse_alpha[ni]) {
         return;
     }
     state[ni] = 1;
@@ -349,6 +358,7 @@ fn propagate_band_cores(
 pub(super) fn run_narrow_band_unmix_in_place(
     rgba: &mut [u8],
     coarse_alpha: &[u8],
+    shield: &AiToneShield,
     width: usize,
     height: usize,
     state: &mut [u8],
@@ -396,6 +406,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if (flags & 1) != 0 {
             seed_band_pixel(
                 row + xl - 1,
+                xl - 1,
+                y,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -406,6 +420,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if (flags & 2) != 0 {
             seed_band_pixel(
                 row + xr + 1,
+                xr + 1,
+                y,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -414,11 +432,16 @@ pub(super) fn run_narrow_band_unmix_in_place(
             );
         }
         if (flags & 4) != 0 {
+            let up_y = y - 1;
             let up_row = row - width;
             for x in xl..=xr {
                 if state[up_row + x] == STATE_FG {
                     seed_band_pixel(
                         up_row + x,
+                        x,
+                        up_y,
+                        coarse_alpha,
+                        shield,
                         state,
                         &mut cur_front,
                         &mut band_nodes,
@@ -429,11 +452,16 @@ pub(super) fn run_narrow_band_unmix_in_place(
             }
         }
         if (flags & 8) != 0 {
+            let dn_y = y + 1;
             let dn_row = row + width;
             for x in xl..=xr {
                 if state[dn_row + x] == STATE_FG {
                     seed_band_pixel(
                         dn_row + x,
+                        x,
+                        dn_y,
+                        coarse_alpha,
+                        shield,
                         state,
                         &mut cur_front,
                         &mut band_nodes,
@@ -453,6 +481,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if y > 0 {
             seed_band_pixel(
                 idx - width,
+                x,
+                y - 1,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -463,6 +495,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if y + 1 < height {
             seed_band_pixel(
                 idx + width,
+                x,
+                y + 1,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -473,6 +509,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if x > 0 {
             seed_band_pixel(
                 idx - 1,
+                x - 1,
+                y,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -483,6 +523,10 @@ pub(super) fn run_narrow_band_unmix_in_place(
         if x + 1 < width {
             seed_band_pixel(
                 idx + 1,
+                x + 1,
+                y,
+                coarse_alpha,
+                shield,
                 state,
                 &mut cur_front,
                 &mut band_nodes,
@@ -514,8 +558,11 @@ pub(super) fn run_narrow_band_unmix_in_place(
             let y = idx / width;
             let x = idx - y * width;
 
-            let mut try_visit = |ni: usize| {
+            let mut try_visit = |ni: usize, nx: usize, ny: usize| {
                 if state[ni] == STATE_FG {
+                    if shield.locks_solid_fg(nx, ny, coarse_alpha[ni]) {
+                        return;
+                    }
                     let px = pixels[ni];
                     let ni_u32 = ni as u32;
                     if nd >= 2 && is_solid_wall_pixel(px, &unmix, bg_i32) {
@@ -532,16 +579,16 @@ pub(super) fn run_narrow_band_unmix_in_place(
             };
 
             if y > 0 {
-                try_visit(idx - width);
+                try_visit(idx - width, x, y - 1);
             }
             if y + 1 < height {
-                try_visit(idx + width);
+                try_visit(idx + width, x, y + 1);
             }
             if x > 0 {
-                try_visit(idx - 1);
+                try_visit(idx - 1, x - 1, y);
             }
             if x + 1 < width {
-                try_visit(idx + 1);
+                try_visit(idx + 1, x + 1, y);
             }
         }
         cur_front.clear();
@@ -767,11 +814,30 @@ pub(super) fn run_narrow_band_unmix_in_place(
             a_val = a_val * (1.0 - release_w) + release_w;
         }
 
+        // Same-color AI-Confirmed Subject Shield: prevent Color-to-Alpha from erasing dark/light
+        // shaded subject tones (e.g. charcoal crow feathers on #000, white shirt folds on #FFF)
+        // while keeping a smooth anti-aliased silhouette ramp from `coarse_alpha`.
+        let mut shield_rescued = false;
+        if shield.is_active() && f32::from(ai_a) > SHIELD_RAMP_AI_MIN {
+            let y = i / width;
+            let x = i - y * width;
+            if shield.in_dilated_zone(x, y) {
+                let ai_soft =
+                    ((f32::from(ai_a) - SHIELD_RAMP_AI_MIN) / SHIELD_RAMP_AI_SPAN).clamp(0.0, 1.0);
+                if ai_soft > a_val {
+                    a_val = ai_soft;
+                    shield_rescued = true;
+                }
+            }
+        }
+
         let a_u8 = (a_val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         out_alpha[i] = a_u8;
 
         if a_u8 == 0 {
             out_px[i] = [0, 0, 0, 0];
+        } else if shield_rescued {
+            out_px[i] = [sr, sg, sb, a_u8];
         } else if used_two_color {
             if raw_alpha < 0.96 || a_u8 < 252 {
                 out_px[i] = [pure_core_rgb[0], pure_core_rgb[1], pure_core_rgb[2], a_u8];
@@ -799,6 +865,7 @@ pub(super) fn run_narrow_band_unmix_in_place(
     drop(band_cores);
 
     // Phase 6: Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (band pixels ONLY, < 1ms)
+    let shield_active = shield.is_active();
     for_each_band_node(band_nodes_opt, state, |idx_u32| {
         let i = idx_u32 as usize;
         let a = out_alpha[i];
@@ -807,6 +874,9 @@ pub(super) fn run_narrow_band_unmix_in_place(
         }
         let y = i / width;
         let x = i - y * width;
+        if shield_active && coarse_alpha[i] >= 120 && shield.in_dilated_zone(x, y) {
+            return;
+        }
         let touches_zero = (y > 0 && out_alpha[i - width] == 0)
             || (y + 1 < height && out_alpha[i + width] == 0)
             || (x > 0 && out_alpha[i - 1] == 0)

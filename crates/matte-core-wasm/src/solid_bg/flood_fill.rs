@@ -2,6 +2,7 @@
 //! 1px crop-frame rescue) and component-level interior hole classification with
 //! strict AI consensus (`mean_ai < 15`) and Shaded-White Specular Highlight Guard.
 
+use super::ai_shield::AiToneShield;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32};
 use super::{STATE_BG, STATE_FG, STATE_HOLE_VISITED};
 
@@ -27,13 +28,16 @@ pub(super) fn is_strict_bg_pixel(
 }
 
 /// High-speed Scanline Span Flood Fill from all 4 borders at full native resolution.
-/// Const-generic `CHECK_CHROMA` + slice-zipped neighbor scans eliminate per-pixel bounds
-/// checks across the 16.7M pixel loop (`< 65ms` at 3840x4352).
+/// Const-generic `CHECK_CHROMA` + `USE_SHIELD` + slice-zipped neighbor scans eliminate per-pixel
+/// bounds checks and keep zero overhead when `AiToneShield` is inactive (`< 65ms` at 3840x4352).
 #[inline(never)]
-pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool, const USE_SHIELD: bool>(
     width: usize,
     height: usize,
     pixels: &[[u8; 4]],
+    coarse_alpha: &[u8],
+    shield: &AiToneShield,
     state: &mut [u8],
     bg_i32: [i32; 3],
     tight_bg_tol_sq_i32: i32,
@@ -42,19 +46,28 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
     let Some(n) = width.checked_mul(height) else {
         return Vec::new();
     };
-    if pixels.len() < n || state.len() < n || n == 0 {
+    if pixels.len() < n || coarse_alpha.len() < n || state.len() < n || n == 0 {
         return Vec::new();
     }
     let pixels = &pixels[..n];
+    let coarse_alpha = &coarse_alpha[..n];
     let state = &mut state[..n];
 
     #[inline(always)]
-    fn matches_bg<const CHK: bool>(
+    #[allow(clippy::too_many_arguments)]
+    fn matches_bg<const CHK: bool, const SHD: bool>(
+        x: usize,
+        y: usize,
         px: [u8; 4],
+        ai: u8,
+        shield: &AiToneShield,
         bg_i32: [i32; 3],
         tol_sq: i32,
         max_ch: u8,
     ) -> bool {
+        if SHD && shield.blocks_bg_flood(x, y, ai) {
+            return false;
+        }
         if rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32) > tol_sq {
             return false;
         }
@@ -72,29 +85,47 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
 
     for x in 0..width {
         if state[x] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(pixels[x], bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
-        {
-            span_stack.push((0, x as u32));
-            top_hits += 1;
-        }
-        let bot = (height - 1) * width + x;
-        if state[bot] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(
-                pixels[bot],
+            && matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                x,
+                0,
+                pixels[x],
+                coarse_alpha[x],
+                shield,
                 bg_i32,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
             )
         {
-            span_stack.push(((height - 1) as u32, x as u32));
+            span_stack.push((0, x as u32));
+            top_hits += 1;
+        }
+        let bot_y = height - 1;
+        let bot = bot_y * width + x;
+        if state[bot] == STATE_FG
+            && matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                x,
+                bot_y,
+                pixels[bot],
+                coarse_alpha[bot],
+                shield,
+                bg_i32,
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+            )
+        {
+            span_stack.push((bot_y as u32, x as u32));
             bot_hits += 1;
         }
     }
     for y in 1..height.saturating_sub(1) {
         let left = y * width;
         if state[left] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(
+            && matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                0,
+                y,
                 pixels[left],
+                coarse_alpha[left],
+                shield,
                 bg_i32,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
@@ -103,16 +134,21 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
             span_stack.push((y as u32, 0));
             left_hits += 1;
         }
-        let right = left + width - 1;
+        let right_x = width - 1;
+        let right = left + right_x;
         if state[right] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(
+            && matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                right_x,
+                y,
                 pixels[right],
+                coarse_alpha[right],
+                shield,
                 bg_i32,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
             )
         {
-            span_stack.push((y as u32, (width - 1) as u32));
+            span_stack.push((y as u32, right_x as u32));
             right_hits += 1;
         }
     }
@@ -125,8 +161,12 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
             let row = inset * width;
             let hits = (inset..width - inset)
                 .filter(|&x| {
-                    matches_bg::<CHECK_CHROMA>(
+                    matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        x,
+                        inset,
                         pixels[row + x],
+                        coarse_alpha[row + x],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -135,8 +175,12 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
                 .count();
             if hits * 4 >= (width - inset * 2) * 3 {
                 for x in inset..width - inset {
-                    if matches_bg::<CHECK_CHROMA>(
+                    if matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        x,
+                        inset,
                         pixels[row + x],
+                        coarse_alpha[row + x],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -151,8 +195,12 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
             let row = by * width;
             let hits = (inset..width - inset)
                 .filter(|&x| {
-                    matches_bg::<CHECK_CHROMA>(
+                    matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        x,
+                        by,
                         pixels[row + x],
+                        coarse_alpha[row + x],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -161,8 +209,12 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
                 .count();
             if hits * 4 >= (width - inset * 2) * 3 {
                 for x in inset..width - inset {
-                    if matches_bg::<CHECK_CHROMA>(
+                    if matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        x,
+                        by,
                         pixels[row + x],
+                        coarse_alpha[row + x],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -175,8 +227,13 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
         if left_hits * 20 < height * 3 {
             let hits = (inset..height - inset)
                 .filter(|&y| {
-                    matches_bg::<CHECK_CHROMA>(
-                        pixels[y * width + inset],
+                    let idx = y * width + inset;
+                    matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        inset,
+                        y,
+                        pixels[idx],
+                        coarse_alpha[idx],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -185,8 +242,13 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
                 .count();
             if hits * 4 >= (height - inset * 2) * 3 {
                 for y in inset..height - inset {
-                    if matches_bg::<CHECK_CHROMA>(
-                        pixels[y * width + inset],
+                    let idx = y * width + inset;
+                    if matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        inset,
+                        y,
+                        pixels[idx],
+                        coarse_alpha[idx],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -200,8 +262,13 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
             let rx = width - 1 - inset;
             let hits = (inset..height - inset)
                 .filter(|&y| {
-                    matches_bg::<CHECK_CHROMA>(
-                        pixels[y * width + rx],
+                    let idx = y * width + rx;
+                    matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        rx,
+                        y,
+                        pixels[idx],
+                        coarse_alpha[idx],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -210,8 +277,13 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
                 .count();
             if hits * 4 >= (height - inset * 2) * 3 {
                 for y in inset..height - inset {
-                    if matches_bg::<CHECK_CHROMA>(
-                        pixels[y * width + rx],
+                    let idx = y * width + rx;
+                    if matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+                        rx,
+                        y,
+                        pixels[idx],
+                        coarse_alpha[idx],
+                        shield,
                         bg_i32,
                         tight_bg_tol_sq_i32,
                         max_bg_chroma_u8,
@@ -232,8 +304,12 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
         if state[row + sx] == STATE_BG {
             continue;
         }
-        if !matches_bg::<CHECK_CHROMA>(
+        if !matches_bg::<CHECK_CHROMA, USE_SHIELD>(
+            sx,
+            y,
             pixels[row + sx],
+            coarse_alpha[row + sx],
+            shield,
             bg_i32,
             tight_bg_tol_sq_i32,
             max_bg_chroma_u8,
@@ -243,30 +319,79 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
 
         let row_state = &state[row..row + width];
         let row_px = &pixels[row..row + width];
+        let row_ai = if USE_SHIELD {
+            &coarse_alpha[row..row + width]
+        } else {
+            &[]
+        };
 
         let mut xl = sx;
-        while xl > 0
-            && row_state[xl - 1] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(
-                row_px[xl - 1],
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-            )
-        {
-            xl -= 1;
+        if USE_SHIELD {
+            while xl > 0
+                && row_state[xl - 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA, true>(
+                    xl - 1,
+                    y,
+                    row_px[xl - 1],
+                    row_ai[xl - 1],
+                    shield,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xl -= 1;
+            }
+        } else {
+            while xl > 0
+                && row_state[xl - 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA, false>(
+                    0,
+                    0,
+                    row_px[xl - 1],
+                    0,
+                    shield,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xl -= 1;
+            }
         }
         let mut xr = sx;
-        while xr + 1 < width
-            && row_state[xr + 1] == STATE_FG
-            && matches_bg::<CHECK_CHROMA>(
-                row_px[xr + 1],
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-            )
-        {
-            xr += 1;
+        if USE_SHIELD {
+            while xr + 1 < width
+                && row_state[xr + 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA, true>(
+                    xr + 1,
+                    y,
+                    row_px[xr + 1],
+                    row_ai[xr + 1],
+                    shield,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xr += 1;
+            }
+        } else {
+            while xr + 1 < width
+                && row_state[xr + 1] == STATE_FG
+                && matches_bg::<CHECK_CHROMA, false>(
+                    0,
+                    0,
+                    row_px[xr + 1],
+                    0,
+                    shield,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                )
+            {
+                xr += 1;
+            }
         }
 
         let mut flags = 0u8;
@@ -280,28 +405,70 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
         state[row + xl..=row + xr].fill(STATE_BG);
 
         if y > 0 {
+            let up_y_usize = y - 1;
             let up_start = row - width + xl;
             let up_end = row - width + xr;
-            let up_y = (y - 1) as u32;
+            let up_y = up_y_usize as u32;
             let mut in_run = false;
             let mut saw_non_bg = false;
-            for (x_cur, (&st, &px)) in (xl as u32..).zip(
-                state[up_start..=up_end]
-                    .iter()
-                    .zip(&pixels[up_start..=up_end]),
-            ) {
-                if st == STATE_BG {
-                    in_run = false;
-                } else if st == STATE_FG
-                    && matches_bg::<CHECK_CHROMA>(px, bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
-                {
-                    if !in_run {
-                        span_stack.push((up_y, x_cur));
-                        in_run = true;
+            if USE_SHIELD {
+                for (x_cur, ((&st, &px), &ai)) in (xl..=xr).zip(
+                    state[up_start..=up_end]
+                        .iter()
+                        .zip(&pixels[up_start..=up_end])
+                        .zip(&coarse_alpha[up_start..=up_end]),
+                ) {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA, true>(
+                            x_cur,
+                            up_y_usize,
+                            px,
+                            ai,
+                            shield,
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                        )
+                    {
+                        if !in_run {
+                            span_stack.push((up_y, x_cur as u32));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
                     }
-                } else {
-                    in_run = false;
-                    saw_non_bg = true;
+                }
+            } else {
+                for (x_cur, (&st, &px)) in (xl as u32..).zip(
+                    state[up_start..=up_end]
+                        .iter()
+                        .zip(&pixels[up_start..=up_end]),
+                ) {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA, false>(
+                            0,
+                            0,
+                            px,
+                            0,
+                            shield,
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                        )
+                    {
+                        if !in_run {
+                            span_stack.push((up_y, x_cur));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
+                    }
                 }
             }
             if saw_non_bg {
@@ -309,28 +476,70 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool>(
             }
         }
         if y + 1 < height {
+            let dn_y_usize = y + 1;
             let dn_start = row + width + xl;
             let dn_end = row + width + xr;
-            let dn_y = (y + 1) as u32;
+            let dn_y = dn_y_usize as u32;
             let mut in_run = false;
             let mut saw_non_bg = false;
-            for (x_cur, (&st, &px)) in (xl as u32..).zip(
-                state[dn_start..=dn_end]
-                    .iter()
-                    .zip(&pixels[dn_start..=dn_end]),
-            ) {
-                if st == STATE_BG {
-                    in_run = false;
-                } else if st == STATE_FG
-                    && matches_bg::<CHECK_CHROMA>(px, bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
-                {
-                    if !in_run {
-                        span_stack.push((dn_y, x_cur));
-                        in_run = true;
+            if USE_SHIELD {
+                for (x_cur, ((&st, &px), &ai)) in (xl..=xr).zip(
+                    state[dn_start..=dn_end]
+                        .iter()
+                        .zip(&pixels[dn_start..=dn_end])
+                        .zip(&coarse_alpha[dn_start..=dn_end]),
+                ) {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA, true>(
+                            x_cur,
+                            dn_y_usize,
+                            px,
+                            ai,
+                            shield,
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                        )
+                    {
+                        if !in_run {
+                            span_stack.push((dn_y, x_cur as u32));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
                     }
-                } else {
-                    in_run = false;
-                    saw_non_bg = true;
+                }
+            } else {
+                for (x_cur, (&st, &px)) in (xl as u32..).zip(
+                    state[dn_start..=dn_end]
+                        .iter()
+                        .zip(&pixels[dn_start..=dn_end]),
+                ) {
+                    if st == STATE_BG {
+                        in_run = false;
+                    } else if st == STATE_FG
+                        && matches_bg::<CHECK_CHROMA, false>(
+                            0,
+                            0,
+                            px,
+                            0,
+                            shield,
+                            bg_i32,
+                            tight_bg_tol_sq_i32,
+                            max_bg_chroma_u8,
+                        )
+                    {
+                        if !in_run {
+                            span_stack.push((dn_y, x_cur));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                        saw_non_bg = true;
+                    }
                 }
             }
             if saw_non_bg {
@@ -354,6 +563,7 @@ fn flood_interior_hole_component(
     height: usize,
     pixels: &[[u8; 4]],
     coarse_alpha: &[u8],
+    shield: &AiToneShield,
     state: &mut [u8],
     bg_i32: [i32; 3],
     tight_bg_tol_sq_i32: i32,
@@ -382,6 +592,7 @@ fn flood_interior_hole_component(
         if y > 0 {
             let ni = idx - width;
             if state[ni] == STATE_FG
+                && !shield.blocks_interior_hole(x, y - 1, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
                     bg_i32,
@@ -396,6 +607,7 @@ fn flood_interior_hole_component(
         if y + 1 < height {
             let ni = idx + width;
             if state[ni] == STATE_FG
+                && !shield.blocks_interior_hole(x, y + 1, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
                     bg_i32,
@@ -410,6 +622,7 @@ fn flood_interior_hole_component(
         if x > 0 {
             let ni = idx - 1;
             if state[ni] == STATE_FG
+                && !shield.blocks_interior_hole(x - 1, y, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
                     bg_i32,
@@ -424,6 +637,7 @@ fn flood_interior_hole_component(
         if x + 1 < width {
             let ni = idx + 1;
             if state[ni] == STATE_FG
+                && !shield.blocks_interior_hole(x + 1, y, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
                     bg_i32,
@@ -538,6 +752,7 @@ pub(super) fn detect_interior_holes(
     height: usize,
     pixels: &[[u8; 4]],
     coarse_alpha: &[u8],
+    shield: &AiToneShield,
     state: &mut [u8],
     bg_i32: [i32; 3],
     tight_bg_tol_sq_i32: i32,
@@ -560,6 +775,7 @@ pub(super) fn detect_interior_holes(
     let mut any_kept_interior = false;
 
     if remove_all_interior_holes {
+        let shield_active = shield.is_active();
         for start in 0..n {
             if state[start] == STATE_FG
                 && is_strict_bg_pixel(
@@ -569,12 +785,20 @@ pub(super) fn detect_interior_holes(
                     max_bg_chroma_u8,
                 )
             {
+                if shield_active {
+                    let sy = start / width;
+                    let sx = start - sy * width;
+                    if shield.blocks_interior_hole(sx, sy, coarse_alpha[start]) {
+                        continue;
+                    }
+                }
                 flood_interior_hole_component(
                     start,
                     width,
                     height,
                     pixels,
                     coarse_alpha,
+                    shield,
                     state,
                     bg_i32,
                     tight_bg_tol_sq_i32,
@@ -615,6 +839,7 @@ pub(super) fn detect_interior_holes(
                             height,
                             pixels,
                             coarse_alpha,
+                            shield,
                             state,
                             bg_i32,
                             tight_bg_tol_sq_i32,

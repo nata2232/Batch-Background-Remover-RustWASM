@@ -592,6 +592,225 @@ fn nan_tolerance_defaults_to_balanced_and_dense_band_core_map_handles_intricate_
 }
 
 #[test]
+fn ai_tone_shield_protects_dark_crow_on_black_bg_and_white_garment_on_white_bg_without_false_positives(
+) {
+    // Case 1: Black crow with charcoal feathers [48,48,48] & pure-black #000000 feather grooves
+    // touching a #000000 background, plus high-contrast beige "A" text with inner counter outside AI.
+    let w = 160usize;
+    let h = 160usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut coarse_ai = vec![0u8; w * h];
+
+    // Crow body (x=24..88, y=40..136): charcoal feathers with pure-black grooves touching outer BG
+    for y in 40..136 {
+        for x in 24..88 {
+            coarse_ai[y * w + x] = 254;
+            let i = (y * w + x) * 4;
+            // Pure-black outer rim (x=24..27) & horizontal feather grooves every 12px + black beak block
+            let is_black_groove = x < 28 || (y % 12 < 3) || (x > 74 && y < 60);
+            if is_black_groove {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[48, 48, 48, 255]);
+            }
+        }
+    }
+    // High-contrast beige ring ("O" letter) outside AI mask (x=110..146, y=30..66)
+    for y in 30..66 {
+        for x in 110..146 {
+            let inside_hole = (118..138).contains(&x) && (38..58).contains(&y);
+            if !inside_hole {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[188, 176, 145, 255]);
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+    // Test under the harshest setting: Tight (1.8) + Remove all enclosed BG holes = true
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.8,
+            remove_all_interior_holes: true,
+        },
+    );
+    assert_eq!(out_alpha[5 * w + 5], 0, "exterior black BG must be removed");
+    assert_eq!(
+        out_alpha[48 * w + 128],
+        0,
+        "enclosed letter counter outside AI must be cut when remove_all_interior_holes=true"
+    );
+    assert_eq!(
+        out_alpha[33 * w + 128],
+        255,
+        "beige letter stroke outside AI must stay opaque"
+    );
+    assert_eq!(
+        out_alpha[50 * w + 80],
+        255,
+        "pure-black crow beak touching black BG must be protected by AiToneShield"
+    );
+    assert_eq!(
+        out_alpha[72 * w + 50],
+        255,
+        "pure-black internal feather groove must be protected even with remove_all_interior_holes=true"
+    );
+    assert_eq!(
+        out_alpha[78 * w + 50],
+        255,
+        "dark charcoal feather must stay opaque (never erased by Color-to-Alpha)"
+    );
+    assert_eq!(
+        &out_rgba[(78 * w + 50) * 4..(78 * w + 50) * 4 + 3],
+        &[48, 48, 48],
+        "dark charcoal feather RGB must stay untouched"
+    );
+
+    // Case 2: White shirt with soft shaded folds [210,212,216] touching pure #FFFFFF BG directly
+    let mut w_rgba = vec![255u8; w * h * 4];
+    let mut w_ai = vec![0u8; w * h];
+    for y in 36..132 {
+        for x in 36..124 {
+            w_ai[y * w + x] = 254;
+            let i = (y * w + x) * 4;
+            // Pure-white outer shoulder touching #FFFFFF BG + soft shaded interior folds
+            if (44..116).contains(&x) && (44..124).contains(&y) && (x % 16 < 10) {
+                w_rgba[i..i + 4].copy_from_slice(&[210, 212, 216, 255]);
+            }
+        }
+    }
+    let w_profile = analyze_border_background(&w_rgba, w, h);
+    let (_w_out_rgba, w_out_alpha) = run_solid_graphic_matte(
+        &w_rgba,
+        &w_ai,
+        w,
+        h,
+        w_profile,
+        SolidBgConfig {
+            tolerance: 1.8,
+            remove_all_interior_holes: true,
+        },
+    );
+    assert_eq!(w_out_alpha[4 * w + 4], 0, "exterior white BG must be removed");
+    assert_eq!(
+        w_out_alpha[80 * w + 40],
+        255,
+        "pure-white shirt shoulder touching white BG must be protected by AiToneShield"
+    );
+    assert_eq!(
+        w_out_alpha[80 * w + 80],
+        255,
+        "shaded white shirt interior must stay opaque"
+    );
+
+    // Case 3: Zero false positives on high-contrast black-outlined art with false-positive AI blob
+    // in an open exterior white void (mirrors OOPS! duck head gap).
+    let mut o_rgba = vec![235u8; w * h * 4];
+    for px in o_rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut o_ai = vec![0u8; w * h];
+    for y in 24..136 {
+        for x in 24..136 {
+            o_ai[y * w + x] = 254; // AI falsely covers an open exterior white void too
+        }
+    }
+    // Crisp black outline box only on the right half (x=80..124, y=40..120), leaving x=24..79 open white void
+    for y in 40..120 {
+        for x in 80..124 {
+            let border = !(84..120).contains(&x) || !(44..116).contains(&y);
+            let i = (y * w + x) * 4;
+            if border {
+                o_rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else {
+                o_rgba[i..i + 4].copy_from_slice(&[92, 160, 74, 255]);
+            }
+        }
+    }
+    let o_profile = analyze_border_background(&o_rgba, w, h);
+    let (_o_out_rgba, o_out_alpha) = run_solid_graphic_matte(
+        &o_rgba,
+        &o_ai,
+        w,
+        h,
+        o_profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+    assert_eq!(
+        o_out_alpha[70 * w + 50],
+        0,
+        "open exterior white void with false-positive AI must still be cut to 0"
+    );
+    assert_eq!(o_out_alpha[70 * w + 100], 255, "subject interior must stay opaque");
+
+    // Case 4: Neutral shaded-gray body touching a black-outlined green leaf containing a trapped
+    // white hole (all under coarse_ai=254) -> AiToneShield must NOT cross the black outline/green
+    // leaf into the trapped white hole when remove_all_interior_holes=true!
+    let mut g_rgba = vec![255u8; w * h * 4];
+    let mut g_ai = vec![0u8; w * h];
+    for y in 20..140 {
+        for x in 20..140 {
+            g_ai[y * w + x] = 254;
+        }
+    }
+    // Left half (x=24..72, y=30..130): neutral shaded-gray body [205,205,205] triggering AiToneShield
+    for y in 30..130 {
+        for x in 24..72 {
+            let i = (y * w + x) * 4;
+            g_rgba[i..i + 4].copy_from_slice(&[205, 205, 205, 255]);
+        }
+    }
+    // Right half (x=76..136, y=30..130): black-outlined green leaf enclosing a trapped white hole (x=96..116, y=60..100)
+    for y in 30..130 {
+        for x in 76..136 {
+            let i = (y * w + x) * 4;
+            let outer_border = !(82..130).contains(&x) || !(36..124).contains(&y);
+            let hole_border = (90..122).contains(&x) && (54..106).contains(&y);
+            let in_hole = (96..116).contains(&x) && (60..100).contains(&y);
+            if outer_border || (hole_border && !in_hole) {
+                g_rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            } else if !in_hole {
+                g_rgba[i..i + 4].copy_from_slice(&[92, 155, 78, 255]);
+            }
+        }
+    }
+    let g_profile = analyze_border_background(&g_rgba, w, h);
+    let (_g_out_rgba, g_out_alpha) = run_solid_graphic_matte(
+        &g_rgba,
+        &g_ai,
+        w,
+        h,
+        g_profile,
+        SolidBgConfig {
+            tolerance: 1.7,
+            remove_all_interior_holes: true,
+        },
+    );
+    assert_eq!(
+        g_out_alpha[80 * w + 48],
+        255,
+        "neutral shaded-gray body must remain opaque"
+    );
+    assert_eq!(
+        g_out_alpha[80 * w + 106],
+        0,
+        "trapped white hole inside black-outlined green leaf must still be cut when remove_all_interior_holes=true"
+    );
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

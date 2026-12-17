@@ -1,11 +1,13 @@
 //! Modular Zero-Halo Solid/Canvas Background Matting & Smart Auto Classification engine.
 //!
 //! Submodules:
+//! - [`ai_shield`]: Coarse-grid morphological opening + same-tone AI core shield (`< 1.5ms`).
 //! - [`border_profile`]: 4-edge symmetry/vignette probe & algebraic Color-to-Alpha context.
 //! - [`auto_classifier`]: `< 1ms` 128x128 strided Auto router.
 //! - [`flood_fill`]: Scanline span flood fill (const-generic chroma guard) & interior holes.
 //! - [`narrow_band`]: Narrow-band BFS, in-place `BandCoreMap` propagation & 2-color unmixing.
 
+mod ai_shield;
 pub mod auto_classifier;
 pub mod border_profile;
 mod flood_fill;
@@ -16,6 +18,7 @@ mod tests;
 pub use auto_classifier::classify_auto_matting_mode;
 pub use border_profile::{analyze_border_background, BorderBgProfile};
 
+use ai_shield::AiToneShield;
 use border_profile::UnmixContext;
 use flood_fill::{detect_interior_holes, scanline_flood_fill};
 use narrow_band::run_narrow_band_unmix_in_place;
@@ -214,28 +217,61 @@ pub fn run_solid_graphic_matte_in_place(
 
     let mut state = vec![STATE_FG; n];
 
-    let (bg_spans, interior_bg_pixels) = {
+    let (shield, bg_spans, interior_bg_pixels) = {
         let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba);
-        let spans = if max_bg_chroma_u8 == 255 {
-            scanline_flood_fill::<false>(
+        let shield = AiToneShield::build(
+            width,
+            height,
+            pixels,
+            coarse_alpha,
+            bg_i32,
+            tight_bg_tol_sq_i32,
+        );
+        let spans = match (max_bg_chroma_u8 != 255, shield.is_active()) {
+            (false, false) => scanline_flood_fill::<false, false>(
                 width,
                 height,
                 pixels,
+                coarse_alpha,
+                &shield,
                 &mut state,
                 bg_i32,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
-            )
-        } else {
-            scanline_flood_fill::<true>(
+            ),
+            (false, true) => scanline_flood_fill::<false, true>(
                 width,
                 height,
                 pixels,
+                coarse_alpha,
+                &shield,
                 &mut state,
                 bg_i32,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
-            )
+            ),
+            (true, false) => scanline_flood_fill::<true, false>(
+                width,
+                height,
+                pixels,
+                coarse_alpha,
+                &shield,
+                &mut state,
+                bg_i32,
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+            ),
+            (true, true) => scanline_flood_fill::<true, true>(
+                width,
+                height,
+                pixels,
+                coarse_alpha,
+                &shield,
+                &mut state,
+                bg_i32,
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+            ),
         };
         let is_light_bg = bg_luma >= 180.0;
         let holes = detect_interior_holes(
@@ -243,6 +279,7 @@ pub fn run_solid_graphic_matte_in_place(
             height,
             pixels,
             coarse_alpha,
+            &shield,
             &mut state,
             bg_i32,
             tight_bg_tol_sq_i32,
@@ -251,12 +288,13 @@ pub fn run_solid_graphic_matte_in_place(
             is_light_bg,
             scale,
         );
-        (spans, holes)
+        (shield, spans, holes)
     };
 
     run_narrow_band_unmix_in_place(
         rgba,
         coarse_alpha,
+        &shield,
         width,
         height,
         &mut state,
