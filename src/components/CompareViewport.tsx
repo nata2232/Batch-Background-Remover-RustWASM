@@ -735,139 +735,141 @@ export function CompareViewport({
           )}
         </div>
 
-        {/* Floating Bottom Glass Studio Dock (docked bar on < md, floating pill on >= md) */}
-        <footer className="z-20 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-3 py-2 backdrop-blur-md md:pointer-events-auto md:absolute md:bottom-4 md:left-1/2 md:max-w-[calc(100vw-32px)] md:-translate-x-1/2 md:rounded-2xl md:border md:px-3.5 md:py-2 md:shadow-[var(--shadow-studio-lg)]">
-          <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
-            {/* Before / After Split Slider */}
-            <div className="flex items-center gap-2">
-              <span className="hidden text-[11px] font-medium text-[var(--text-secondary)] sm:inline">
-                {t('COMPARE_BEFORE_LABEL', locale)}
-              </span>
-              <input
-                data-testid="compare-split-slider"
-                type="range"
-                min={0}
-                max={100}
-                value={splitPercent}
-                aria-label={t('COMPARE_SPLIT_HINT', locale)}
-                onChange={(e) => setSplitPercent(Number.parseInt(e.target.value, 10))}
-                className="studio-range w-24 sm:w-28"
+        {/* Floating Bottom Glass Studio Dock (grounded bar on < md, full-width centered 1-row floating pill on >= xl) */}
+        <div className="z-20 shrink-0 md:pointer-events-none md:absolute md:inset-x-4 md:bottom-4 md:flex md:justify-center">
+          <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-3 py-2 backdrop-blur-md md:pointer-events-auto md:w-fit md:max-w-full md:rounded-2xl md:border md:px-3 md:py-1.5 md:shadow-[var(--shadow-studio-lg)]">
+            <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-2 xl:flex-nowrap">
+              {/* Before / After Split Slider */}
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="hidden text-[11px] font-medium whitespace-nowrap text-[var(--text-secondary)] sm:inline">
+                  {t('COMPARE_BEFORE_LABEL', locale)}
+                </span>
+                <input
+                  data-testid="compare-split-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={splitPercent}
+                  aria-label={t('COMPARE_SPLIT_HINT', locale)}
+                  onChange={(e) => setSplitPercent(Number.parseInt(e.target.value, 10))}
+                  className="studio-range w-24"
+                />
+                <span className="font-mono-metrics min-w-[34px] text-right text-[11px] font-semibold text-[var(--text-primary)]">
+                  {splitPercent}%
+                </span>
+                <span className="hidden text-[11px] font-medium whitespace-nowrap text-[var(--status-ok)] sm:inline">
+                  {t('COMPARE_AFTER_LABEL', locale)}
+                </span>
+              </div>
+
+              <span
+                aria-hidden="true"
+                className="hidden h-5 w-px shrink-0 bg-[var(--border-subtle)] xl:block"
               />
-              <span className="font-mono-metrics min-w-[34px] text-right text-[11px] font-semibold text-[var(--text-primary)]">
-                {splitPercent}%
-              </span>
-              <span className="hidden text-[11px] font-medium text-[var(--status-ok)] sm:inline">
-                {t('COMPARE_AFTER_LABEL', locale)}
-              </span>
-            </div>
 
-            <span
-              aria-hidden="true"
-              className="hidden h-5 w-px bg-[var(--border-subtle)] sm:block"
-            />
-
-            {/* Backdrop Swatch Pills */}
-            <fieldset
-              className="flex items-center gap-1 border-0 p-0"
-              aria-label={t('BATCH_BACKDROP_LABEL', locale)}
-            >
-              {BACKDROP_OPTIONS.map(([id, labelKey, shortcut]) => {
-                const active = backdrop === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    data-testid={`compare-backdrop-${id}`}
-                    onClick={() => selectBackdrop(id)}
-                    aria-label={t(labelKey, locale)}
-                    aria-pressed={active}
-                    title={`${t(labelKey, locale)} (${shortcut})`}
-                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold transition"
-                    style={{
-                      borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`h-3.5 w-3.5 shrink-0 rounded-full border border-white/25 ${
-                        id === 'checker' ? 'bg-inspect-checker-sm' : ''
-                      }`}
-                      style={
-                        id === 'black'
-                          ? { backgroundColor: 'var(--inspect-black)' }
-                          : id === 'white'
-                            ? { backgroundColor: 'var(--inspect-white)' }
-                            : id === 'neon'
-                              ? { backgroundColor: 'var(--inspect-neon)' }
-                              : undefined
-                      }
-                    />
-                    <span className="hidden sm:inline">{t(labelKey, locale)}</span>
-                  </button>
-                );
-              })}
-            </fieldset>
-
-            <span
-              aria-hidden="true"
-              className="hidden h-5 w-px bg-[var(--border-subtle)] sm:block"
-            />
-
-            {/* Zoom Controls */}
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                data-testid="compare-zoom-out"
-                onClick={handleZoomOut}
-                aria-label={t('MODAL_ZOOM_OUT', locale)}
-                title={`${t('MODAL_ZOOM_OUT', locale)} (-)`}
-                className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+              {/* Backdrop Swatch Pills */}
+              <fieldset
+                className="flex shrink-0 items-center gap-1 border-0 p-0"
+                aria-label={t('BATCH_BACKDROP_LABEL', locale)}
               >
-                <ZoomOut size={14} />
-              </button>
+                {BACKDROP_OPTIONS.map(([id, labelKey, shortcut]) => {
+                  const active = backdrop === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`compare-backdrop-${id}`}
+                      onClick={() => selectBackdrop(id)}
+                      aria-label={t(labelKey, locale)}
+                      aria-pressed={active}
+                      title={`${t(labelKey, locale)} (${shortcut})`}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition"
+                      style={{
+                        borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-3.5 w-3.5 shrink-0 rounded-full border border-white/25 ${
+                          id === 'checker' ? 'bg-inspect-checker-sm' : ''
+                        }`}
+                        style={
+                          id === 'black'
+                            ? { backgroundColor: 'var(--inspect-black)' }
+                            : id === 'white'
+                              ? { backgroundColor: 'var(--inspect-white)' }
+                              : id === 'neon'
+                                ? { backgroundColor: 'var(--inspect-neon)' }
+                                : undefined
+                        }
+                      />
+                      <span className="hidden sm:inline">{t(labelKey, locale)}</span>
+                    </button>
+                  );
+                })}
+              </fieldset>
 
-              <span className="font-mono-metrics min-w-[44px] text-center text-xs font-semibold text-[var(--text-primary)]">
-                {Math.round(zoom * 100)}%
-              </span>
+              <span
+                aria-hidden="true"
+                className="hidden h-5 w-px shrink-0 bg-[var(--border-subtle)] xl:block"
+              />
 
-              <button
-                type="button"
-                data-testid="compare-zoom-in"
-                onClick={handleZoomIn}
-                aria-label={t('MODAL_ZOOM_IN', locale)}
-                title={`${t('MODAL_ZOOM_IN', locale)} (+)`}
-                className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+              {/* Zoom Controls */}
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="compare-zoom-out"
+                  onClick={handleZoomOut}
+                  aria-label={t('MODAL_ZOOM_OUT', locale)}
+                  title={`${t('MODAL_ZOOM_OUT', locale)} (-)`}
+                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+                >
+                  <ZoomOut size={14} />
+                </button>
+
+                <span className="font-mono-metrics min-w-[44px] text-center text-xs font-semibold text-[var(--text-primary)]">
+                  {Math.round(zoom * 100)}%
+                </span>
+
+                <button
+                  type="button"
+                  data-testid="compare-zoom-in"
+                  onClick={handleZoomIn}
+                  aria-label={t('MODAL_ZOOM_IN', locale)}
+                  title={`${t('MODAL_ZOOM_IN', locale)} (+)`}
+                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+                >
+                  <ZoomIn size={14} />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="compare-zoom-reset"
+                  onClick={handleResetView}
+                  aria-label={t('COMPARE_ZOOM_RESET', locale)}
+                  title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
+                  className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11px] font-semibold whitespace-nowrap text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                >
+                  <RotateCcw size={13} />
+                  <span>{t('MODAL_ZOOM_FIT', locale)}</span>
+                </button>
+              </div>
+
+              {/* Subtle Keyboard Hint Chip */}
+              <div
+                title={t('MODAL_SHORTCUTS_TITLE', locale)}
+                className="hidden shrink-0 items-center gap-1 border-l border-[var(--border-subtle)] pl-2.5 xl:flex"
               >
-                <ZoomIn size={14} />
-              </button>
-
-              <button
-                type="button"
-                data-testid="compare-zoom-reset"
-                onClick={handleResetView}
-                aria-label={t('COMPARE_ZOOM_RESET', locale)}
-                title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
-                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <RotateCcw size={13} />
-                <span>{t('MODAL_ZOOM_FIT', locale)}</span>
-              </button>
+                <kbd className="studio-kbd">Esc</kbd>
+                <kbd className="studio-kbd">1-4</kbd>
+                <kbd className="studio-kbd">+/-</kbd>
+                <kbd className="studio-kbd">0</kbd>
+              </div>
             </div>
-
-            {/* Subtle Keyboard Hint Chip */}
-            <div
-              title={t('MODAL_SHORTCUTS_TITLE', locale)}
-              className="hidden items-center gap-1 border-l border-[var(--border-subtle)] pl-2.5 xl:flex"
-            >
-              <kbd className="studio-kbd">Esc</kbd>
-              <kbd className="studio-kbd">1-4</kbd>
-              <kbd className="studio-kbd">+/-</kbd>
-              <kbd className="studio-kbd">0</kbd>
-            </div>
-          </div>
-        </footer>
+          </footer>
+        </div>
       </div>
     </div>
   );

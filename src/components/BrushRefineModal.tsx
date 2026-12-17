@@ -749,212 +749,224 @@ export function BrushRefineModal({
           )}
         </div>
 
-        {/* Floating Bottom Glass Tool Dock (grounded bar on < md for 390px mobile, floating glass dock on >= md) */}
-        <footer className="z-20 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-2.5 py-2 backdrop-blur-md md:absolute md:bottom-4 md:left-1/2 md:max-w-[calc(100vw-24px)] md:-translate-x-1/2 md:rounded-2xl md:border md:px-3.5 md:py-2 md:shadow-[var(--shadow-studio-lg)]">
-          <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-2">
-            {/* Tool Segmented Switcher */}
-            <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-0.5">
-              {(
-                [
-                  ['keep', 'BRUSH_TOOL_KEEP', 'var(--status-ok)', 'var(--status-ok-soft)', '1'],
+        {/* Floating Bottom Glass Tool Dock (grounded bar on < md, full-width centered 1-row floating dock on >= 1360px) */}
+        <div className="z-20 shrink-0 md:pointer-events-none md:absolute md:inset-x-3 md:bottom-4 md:flex md:justify-center">
+          <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-2.5 py-2 backdrop-blur-md md:pointer-events-auto md:w-fit md:max-w-full md:rounded-2xl md:border md:px-3 md:py-1.5 md:shadow-[var(--shadow-studio-lg)]">
+            <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-2 min-[1360px]:flex-nowrap">
+              {/* Tool Segmented Switcher */}
+              <div className="inline-flex shrink-0 flex-wrap items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-0.5">
+                {(
                   [
-                    'erase',
-                    'BRUSH_TOOL_ERASE',
-                    'var(--status-error)',
-                    'var(--status-error-soft)',
-                    '2',
-                  ],
-                  [
-                    'smart_edge',
-                    'BRUSH_TOOL_SMART_EDGE',
-                    'var(--accent-primary)',
-                    'var(--accent-soft)',
-                    '3',
-                  ],
-                  ['pan', 'BRUSH_TOOL_PAN', 'var(--text-primary)', 'var(--bg-elevated)', 'Space'],
-                ] as const
-              ).map(([id, labelKey, accentColor, softBg, shortcut]) => {
-                const active = effectiveTool === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    data-testid={`brush-tool-${id}`}
-                    onClick={() => setTool(id)}
-                    aria-label={t(labelKey, locale)}
-                    aria-pressed={active}
-                    title={`${t(labelKey, locale)} (${shortcut})`}
-                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold whitespace-nowrap transition"
-                    style={{
-                      borderColor: active ? accentColor : 'transparent',
-                      backgroundColor: active ? softBg : 'transparent',
-                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    {id === 'keep' && <Brush size={14} style={{ color: accentColor }} />}
-                    {id === 'erase' && <Eraser size={14} style={{ color: accentColor }} />}
-                    {id === 'smart_edge' && (
-                      <WandSparkles size={14} style={{ color: accentColor }} />
-                    )}
-                    {id === 'pan' && <Hand size={14} style={{ color: accentColor }} />}
-                    <span>{t(labelKey, locale)}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <span
-              aria-hidden="true"
-              className="hidden h-5 w-px bg-[var(--border-subtle)] lg:block"
-            />
-
-            {/* Compact Inline Size & Hardness Sliders */}
-            <div className="flex flex-wrap items-center justify-center gap-3">
-              <label className="flex items-center gap-2 text-[11px] font-medium text-[var(--text-secondary)]">
-                <span>{t('BRUSH_SIZE_LABEL', locale)}</span>
-                <input
-                  data-testid="brush-size-slider"
-                  type="range"
-                  min={6}
-                  max={160}
-                  value={radius}
-                  aria-label={t('BRUSH_SIZE_LABEL', locale)}
-                  onChange={(e) => setRadius(Number.parseInt(e.target.value, 10))}
-                  className="studio-range w-20 sm:w-24"
-                />
-                <span className="font-mono-metrics w-9 text-right text-xs font-semibold text-[var(--text-primary)]">
-                  {radius}px
-                </span>
-              </label>
-
-              <label className="flex items-center gap-2 text-[11px] font-medium text-[var(--text-secondary)]">
-                <span>{t('BRUSH_HARDNESS_LABEL', locale)}</span>
-                <input
-                  data-testid="brush-hardness-slider"
-                  type="range"
-                  min={20}
-                  max={98}
-                  value={hardness}
-                  aria-label={t('BRUSH_HARDNESS_LABEL', locale)}
-                  onChange={(e) => setHardness(Number.parseInt(e.target.value, 10))}
-                  className="studio-range w-16 sm:w-20"
-                />
-                <span className="font-mono-metrics w-8 text-right text-xs font-semibold text-[var(--text-primary)]">
-                  {hardness}%
-                </span>
-              </label>
-            </div>
-
-            <span
-              aria-hidden="true"
-              className="hidden h-5 w-px bg-[var(--border-subtle)] xl:block"
-            />
-
-            {/* Show Original Toggle Pill + Backdrop Swatches + Compact Zoom */}
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <label
-                title={`${t('BRUSH_SHOW_ORIGINAL', locale)} (O)`}
-                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition"
-                style={{
-                  borderColor: effectiveShowOriginal
-                    ? 'var(--accent-primary)'
-                    : 'var(--border-subtle)',
-                  backgroundColor: effectiveShowOriginal
-                    ? 'var(--accent-soft)'
-                    : 'var(--bg-elevated)',
-                  color: effectiveShowOriginal ? 'var(--text-primary)' : 'var(--text-secondary)',
-                }}
-              >
-                <input
-                  data-testid="brush-show-original"
-                  type="checkbox"
-                  checked={showOriginal}
-                  aria-label={t('BRUSH_SHOW_ORIGINAL', locale)}
-                  onChange={(e) => setShowOriginal(e.target.checked)}
-                  className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-primary)]"
-                />
-                {effectiveShowOriginal ? <Eye size={13} /> : <EyeOff size={13} />}
-                <span className="whitespace-nowrap">{t('BRUSH_SHOW_ORIGINAL', locale)}</span>
-              </label>
-
-              {/* Backdrop Swatch Pills */}
-              <fieldset
-                className="flex items-center gap-1 border-0 p-0"
-                aria-label={t('BATCH_BACKDROP_LABEL', locale)}
-              >
-                {BACKDROP_OPTIONS.map(([id, labelKey]) => {
-                  const active = backdrop === id;
+                    ['keep', 'BRUSH_TOOL_KEEP', 'var(--status-ok)', 'var(--status-ok-soft)', '1'],
+                    [
+                      'erase',
+                      'BRUSH_TOOL_ERASE',
+                      'var(--status-error)',
+                      'var(--status-error-soft)',
+                      '2',
+                    ],
+                    [
+                      'smart_edge',
+                      'BRUSH_TOOL_SMART_EDGE',
+                      'var(--accent-primary)',
+                      'var(--accent-soft)',
+                      '3',
+                    ],
+                    ['pan', 'BRUSH_TOOL_PAN', 'var(--text-primary)', 'var(--bg-elevated)', 'Space'],
+                  ] as const
+                ).map(([id, labelKey, accentColor, softBg, shortcut]) => {
+                  const active = effectiveTool === id;
                   return (
                     <button
                       key={id}
                       type="button"
-                      data-testid={`brush-backdrop-${id}`}
-                      onClick={() => selectBackdrop(id)}
+                      data-testid={`brush-tool-${id}`}
+                      onClick={() => setTool(id)}
                       aria-label={t(labelKey, locale)}
                       aria-pressed={active}
-                      title={t(labelKey, locale)}
-                      className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border px-2 transition"
+                      title={`${t(labelKey, locale)} (${shortcut})`}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs font-semibold whitespace-nowrap transition"
                       style={{
-                        borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                        backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                        borderColor: active ? accentColor : 'transparent',
+                        backgroundColor: active ? softBg : 'transparent',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
                     >
-                      <span
-                        aria-hidden="true"
-                        className={`h-4 w-4 rounded-full border border-white/25 ${
-                          id === 'checker' ? 'bg-inspect-checker-sm' : ''
-                        }`}
-                        style={
-                          id === 'black'
-                            ? { backgroundColor: 'var(--inspect-black)' }
-                            : id === 'white'
-                              ? { backgroundColor: 'var(--inspect-white)' }
-                              : id === 'neon'
-                                ? { backgroundColor: 'var(--inspect-neon)' }
-                                : undefined
-                        }
-                      />
+                      {id === 'keep' && <Brush size={14} style={{ color: accentColor }} />}
+                      {id === 'erase' && <Eraser size={14} style={{ color: accentColor }} />}
+                      {id === 'smart_edge' && (
+                        <WandSparkles size={14} style={{ color: accentColor }} />
+                      )}
+                      {id === 'pan' && <Hand size={14} style={{ color: accentColor }} />}
+                      <span>{t(labelKey, locale)}</span>
                     </button>
                   );
                 })}
-              </fieldset>
+              </div>
 
-              {/* Compact Zoom Controls */}
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleZoomOut}
-                  aria-label={t('MODAL_ZOOM_OUT', locale)}
-                  title={`${t('MODAL_ZOOM_OUT', locale)} (-)`}
-                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+              <span
+                aria-hidden="true"
+                className="hidden h-5 w-px shrink-0 bg-[var(--border-subtle)] min-[1360px]:block"
+              />
+
+              {/* Compact Inline Size & Hardness Sliders */}
+              <div className="flex shrink-0 flex-wrap items-center justify-center gap-2.5">
+                <label className="flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap text-[var(--text-secondary)]">
+                  <span>{t('BRUSH_SIZE_LABEL', locale)}</span>
+                  <input
+                    data-testid="brush-size-slider"
+                    type="range"
+                    min={6}
+                    max={160}
+                    value={radius}
+                    aria-label={t('BRUSH_SIZE_LABEL', locale)}
+                    onChange={(e) => setRadius(Number.parseInt(e.target.value, 10))}
+                    className="studio-range w-20"
+                  />
+                  <span className="font-mono-metrics w-9 text-right text-xs font-semibold text-[var(--text-primary)]">
+                    {radius}px
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap text-[var(--text-secondary)]">
+                  <span>{t('BRUSH_HARDNESS_LABEL', locale)}</span>
+                  <input
+                    data-testid="brush-hardness-slider"
+                    type="range"
+                    min={20}
+                    max={98}
+                    value={hardness}
+                    aria-label={t('BRUSH_HARDNESS_LABEL', locale)}
+                    onChange={(e) => setHardness(Number.parseInt(e.target.value, 10))}
+                    className="studio-range w-16"
+                  />
+                  <span className="font-mono-metrics w-8 text-right text-xs font-semibold text-[var(--text-primary)]">
+                    {hardness}%
+                  </span>
+                </label>
+              </div>
+
+              <span
+                aria-hidden="true"
+                className="hidden h-5 w-px shrink-0 bg-[var(--border-subtle)] min-[1360px]:block"
+              />
+
+              {/* Show Original Toggle Pill + Backdrop Swatches + Compact Zoom */}
+              <div className="flex shrink-0 flex-wrap items-center justify-center gap-2">
+                <label
+                  title={`${t('BRUSH_SHOW_ORIGINAL', locale)} (O)`}
+                  className="relative inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 overflow-hidden rounded-lg border px-2.5 text-[11px] font-semibold transition has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--accent-primary)]"
+                  style={{
+                    borderColor: effectiveShowOriginal
+                      ? 'var(--accent-primary)'
+                      : 'var(--border-subtle)',
+                    backgroundColor: effectiveShowOriginal
+                      ? 'var(--accent-soft)'
+                      : 'var(--bg-elevated)',
+                    color: effectiveShowOriginal ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
                 >
-                  <ZoomOut size={14} />
-                </button>
-                <span className="font-mono-metrics min-w-[42px] text-center text-xs font-semibold text-[var(--text-primary)]">
-                  {Math.round(zoom * 100)}%
-                </span>
-                <button
-                  type="button"
-                  onClick={handleZoomIn}
-                  aria-label={t('MODAL_ZOOM_IN', locale)}
-                  title={`${t('MODAL_ZOOM_IN', locale)} (+)`}
-                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+                  <input
+                    data-testid="brush-show-original"
+                    type="checkbox"
+                    checked={showOriginal}
+                    aria-label={t('BRUSH_SHOW_ORIGINAL', locale)}
+                    onChange={(e) => setShowOriginal(e.target.checked)}
+                    className="peer absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0"
+                  />
+                  {effectiveShowOriginal ? (
+                    <Eye size={14} className="text-[var(--accent-primary)]" />
+                  ) : (
+                    <EyeOff size={14} />
+                  )}
+                  <span className="whitespace-nowrap">{t('BRUSH_SHOW_ORIGINAL', locale)}</span>
+                  {effectiveShowOriginal && (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]"
+                    />
+                  )}
+                </label>
+
+                {/* Backdrop Swatch Pills */}
+                <fieldset
+                  className="flex items-center gap-1 border-0 p-0"
+                  aria-label={t('BATCH_BACKDROP_LABEL', locale)}
                 >
-                  <ZoomIn size={14} />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleZoomReset}
-                  aria-label={t('COMPARE_ZOOM_RESET', locale)}
-                  title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
-                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                >
-                  <RotateCcw size={13} />
-                </button>
+                  {BACKDROP_OPTIONS.map(([id, labelKey]) => {
+                    const active = backdrop === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        data-testid={`brush-backdrop-${id}`}
+                        onClick={() => selectBackdrop(id)}
+                        aria-label={t(labelKey, locale)}
+                        aria-pressed={active}
+                        title={t(labelKey, locale)}
+                        className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border transition"
+                        style={{
+                          borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`h-4 w-4 rounded-full border border-white/25 ${
+                            id === 'checker' ? 'bg-inspect-checker-sm' : ''
+                          }`}
+                          style={
+                            id === 'black'
+                              ? { backgroundColor: 'var(--inspect-black)' }
+                              : id === 'white'
+                                ? { backgroundColor: 'var(--inspect-white)' }
+                                : id === 'neon'
+                                  ? { backgroundColor: 'var(--inspect-neon)' }
+                                  : undefined
+                          }
+                        />
+                      </button>
+                    );
+                  })}
+                </fieldset>
+
+                {/* Compact Zoom Controls */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleZoomOut}
+                    aria-label={t('MODAL_ZOOM_OUT', locale)}
+                    title={`${t('MODAL_ZOOM_OUT', locale)} (-)`}
+                    className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+                  >
+                    <ZoomOut size={14} />
+                  </button>
+                  <span className="font-mono-metrics min-w-[42px] text-center text-xs font-semibold text-[var(--text-primary)]">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleZoomIn}
+                    aria-label={t('MODAL_ZOOM_IN', locale)}
+                    title={`${t('MODAL_ZOOM_IN', locale)} (+)`}
+                    className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+                  >
+                    <ZoomIn size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleZoomReset}
+                    aria-label={t('COMPARE_ZOOM_RESET', locale)}
+                    title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
+                    className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  >
+                    <RotateCcw size={13} />
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </footer>
+          </footer>
+        </div>
       </div>
     </div>
   );
