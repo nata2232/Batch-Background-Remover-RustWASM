@@ -12,6 +12,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-cd-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -26,38 +29,41 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
 
       - name: Setup Rust stable + wasm32 target + clippy
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/matte-core-wasm
 
       - name: Install wasm-pack & wasm-opt
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: wasm-pack,wasm-opt
 
-      - name: Rust clippy (host CPU, zero warnings)
-        run: cargo clippy --manifest-path crates/matte-core-wasm/Cargo.toml -- -D warnings
+      - name: Rust clippy (host CPU, locked, zero warnings)
+        run: cargo clippy --locked --manifest-path crates/matte-core-wasm/Cargo.toml --all-targets -- -D warnings
 
-      - name: Rust unit tests (host CPU)
-        run: cargo test --manifest-path crates/matte-core-wasm/Cargo.toml
+      - name: Rust unit tests (host CPU, locked)
+        run: cargo test --locked --manifest-path crates/matte-core-wasm/Cargo.toml
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Biome lint & format check
         run: npm run lint
@@ -65,7 +71,10 @@ jobs:
       - name: Frontend unit tests (Vitest)
         run: npm run test
 
-      - name: Production build (WASM SIMD + ORT assets + tsc + Vite + 25 MiB guard)
+      - name: Build Rust/WASM SIMD package (locked)
+        run: wasm-pack build crates/matte-core-wasm --target web --release -- --locked
+
+      - name: Production build (ORT assets + tsc + Vite + 25 MiB & integrity guard)
         env:
           VITE_MODEL_BASE_URL: ${{ vars.VITE_MODEL_BASE_URL }}
           VITE_BIREFNET_MODEL_PATH: ${{ vars.VITE_BIREFNET_MODEL_PATH }}
@@ -73,7 +82,11 @@ jobs:
           VITE_FALLBACK_MODEL_PATH: ${{ vars.VITE_FALLBACK_MODEL_PATH }}
           VITE_FALLBACK_MODEL_SHA256: ${{ vars.VITE_FALLBACK_MODEL_SHA256 }}
           VITE_ORT_WASM_BASE_URL: ${{ vars.VITE_ORT_WASM_BASE_URL }}
-        run: npm run build
+        run: |
+          npm run prepare:ort
+          npm run typecheck
+          npx vite build
+          npm run verify:dist
 
       - name: WASM32 Golden Regression & Bounded Memory Gate
         run: npm run test:golden
@@ -83,12 +96,21 @@ jobs:
 
       - name: Verify live R2 CDN headers (manual dispatch)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_r2_cdn && vars.VITE_MODEL_BASE_URL != '' && vars.VITE_BIREFNET_MODEL_PATH != '' }}
+        env:
+          VITE_MODEL_BASE_URL: ${{ vars.VITE_MODEL_BASE_URL }}
+          VITE_BIREFNET_MODEL_PATH: ${{ vars.VITE_BIREFNET_MODEL_PATH }}
+          VITE_FALLBACK_MODEL_PATH: ${{ vars.VITE_FALLBACK_MODEL_PATH }}
+          R2_VERIFY_ORIGIN: ${{ vars.R2_VERIFY_ORIGIN }}
         run: |
-          npm run verify:r2 -- "${{ vars.VITE_MODEL_BASE_URL }}${{ vars.VITE_BIREFNET_MODEL_PATH }}"
-          npm run verify:r2 -- "${{ vars.VITE_MODEL_BASE_URL }}${{ vars.VITE_FALLBACK_MODEL_PATH }}"
+          MODEL_BASE="${VITE_MODEL_BASE_URL%/}"
+          ORIGIN_ARG="${R2_VERIFY_ORIGIN:-https://batch-background-remover.clouds-workers.workers.dev}"
+          npm run verify:r2 -- "${MODEL_BASE}${VITE_BIREFNET_MODEL_PATH}" "${ORIGIN_ARG}"
+          if [ -n "${VITE_FALLBACK_MODEL_PATH}" ]; then
+            npm run verify:r2 -- "${MODEL_BASE}${VITE_FALLBACK_MODEL_PATH}" "${ORIGIN_ARG}"
+          fi
 
       - name: Upload Cloudflare Workers build bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cloudflare-dist
           path: |
@@ -100,18 +122,17 @@ jobs:
   deploy-preview:
     name: Deploy Cloudflare Preview (PR)
     needs: verify
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    # Opt-out via repository variable DISABLE_CF_DEPLOY='true'; scoped to primary repo
+    # owner so forks skip cleanly while broken/missing secrets fail loudly (exit 1).
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.repository_owner == 'nata2232' && vars.DISABLE_CF_DEPLOY != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -120,7 +141,7 @@ jobs:
         run: npm ci
 
       - name: Download Cloudflare build bundle
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: cloudflare-dist
 
@@ -128,30 +149,33 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::notice::Skipping PR preview deploy: configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets."
-            exit 0
+            echo "::error::Cloudflare deploy is enabled (DISABLE_CF_DEPLOY != 'true'), but CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret is missing."
+            exit 1
           fi
           npx wrangler versions upload \
-            --preview-alias "pr-${{ github.event.pull_request.number }}" \
-            --tag "pr-${{ github.event.pull_request.number }}-${GITHUB_SHA::7}" \
-            --message "PR #${{ github.event.pull_request.number }} preview"
+            --preview-alias "pr-${PR_NUMBER}" \
+            --tag "pr-${PR_NUMBER}-${GITHUB_SHA::7}" \
+            --message "PR #${PR_NUMBER} preview"
 
   deploy-production:
     name: Deploy Cloudflare Workers (Production)
     needs: verify
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    # Opt-out via repository variable DISABLE_CF_DEPLOY='true'; scoped to primary repo
+    # owner so forks skip cleanly while broken/missing secrets fail loudly (exit 1).
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'nata2232' && vars.DISABLE_CF_DEPLOY != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
       name: production
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -160,7 +184,7 @@ jobs:
         run: npm ci
 
       - name: Download Cloudflare build bundle
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: cloudflare-dist
 
@@ -170,7 +194,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::notice::Skipping production deploy: configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets."
-            exit 0
+            echo "::error::Cloudflare deploy is enabled (DISABLE_CF_DEPLOY != 'true'), but CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret is missing."
+            exit 1
           fi
           npx wrangler deploy
