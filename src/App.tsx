@@ -1,10 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type ComponentProps,
+  type ComponentType,
+  type DragEvent as ReactDragEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { BatchDropzone } from './components/BatchDropzone';
 import { BatchQueueGrid } from './components/BatchQueueGrid';
 import { BrushRefineModal, type BrushSessionMeta } from './components/BrushRefineModal';
 import { CompareViewport } from './components/CompareViewport';
 import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
+import {
+  AlertCircle,
+  Clipboard,
+  ExternalLink,
+  Layers,
+  Loader2,
+  LogoMark,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  UploadCloud,
+  X,
+} from './components/Icons';
 import { RecoveryBanner } from './components/RecoveryBanner';
 import { BatchOrchestrator } from './core/batchOrchestrator';
 import { brushBufferStore } from './core/brushBufferStore';
@@ -40,6 +61,39 @@ import { useModelLoader } from './hooks/useModelLoader';
 
 const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
 
+// Shared Wave 2 optional prop contracts (zero-runtime-overhead typed views compatible before & after merge)
+const StudioBatchDropzone: ComponentType<
+  ComponentProps<typeof BatchDropzone> & {
+    variant?: 'hero' | 'compact';
+  }
+> = BatchDropzone;
+
+const StudioExportPresetToolbar: ComponentType<
+  ComponentProps<typeof ExportPresetToolbar> & {
+    compact?: boolean;
+  }
+> = ExportPresetToolbar;
+
+const StudioBatchQueueGrid: ComponentType<
+  ComponentProps<typeof BatchQueueGrid> & {
+    onAddFiles?: (files: File[]) => void;
+    addDisabled?: boolean;
+    onDismissExportSummary?: () => void;
+  }
+> = BatchQueueGrid;
+
+const StudioCompareViewport: ComponentType<
+  ComponentProps<typeof CompareViewport> & {
+    onBackdropChange?: (backdrop: InspectBackdrop) => void;
+  }
+> = CompareViewport;
+
+const StudioBrushRefineModal: ComponentType<
+  ComponentProps<typeof BrushRefineModal> & {
+    onBackdropChange?: (backdrop: InspectBackdrop) => void;
+  }
+> = BrushRefineModal;
+
 interface LastExportSummary {
   filename: string;
   bytes: number;
@@ -72,8 +126,83 @@ interface BrushModalState {
   isSaving: boolean;
 }
 
+interface FileSystemEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (
+      success: (entries: FileSystemEntryLike[]) => void,
+      error?: (err: unknown) => void,
+    ) => void;
+  };
+}
+
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer?.types) return false;
+  return Array.from(dataTransfer.types).includes('Files');
+}
+
+async function readEntryRecursively(entry: FileSystemEntryLike, out: File[]): Promise<void> {
+  if (entry.isFile && typeof entry.file === 'function') {
+    await new Promise<void>((resolve) => {
+      entry.file?.(
+        (file) => {
+          out.push(file);
+          resolve();
+        },
+        () => resolve(),
+      );
+    });
+    return;
+  }
+
+  if (entry.isDirectory && typeof entry.createReader === 'function') {
+    const reader = entry.createReader();
+    while (true) {
+      const batch = await new Promise<FileSystemEntryLike[]>((resolve) => {
+        reader.readEntries(
+          (entries) => resolve(entries),
+          () => resolve([]),
+        );
+      });
+      if (batch.length === 0) break;
+      for (const child of batch) {
+        await readEntryRecursively(child, out);
+      }
+    }
+  }
+}
+
+async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
+  const items = dataTransfer.items;
+  if (items && items.length > 0) {
+    const entries: FileSystemEntryLike[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i] as DataTransferItem & {
+        webkitGetAsEntry?: () => FileSystemEntryLike | null;
+      };
+      const entry = item.webkitGetAsEntry?.();
+      if (entry) {
+        entries.push(entry);
+      }
+    }
+    if (entries.length > 0) {
+      const collected: File[] = [];
+      for (const entry of entries) {
+        await readEntryRecursively(entry, collected);
+      }
+      if (collected.length > 0) {
+        return collected;
+      }
+    }
+  }
+  return Array.from(dataTransfer.files);
 }
 
 export function App() {
@@ -99,6 +228,9 @@ export function App() {
   const [compareModal, setCompareModal] = useState<CompareModalState | null>(null);
   const [brushModal, setBrushModal] = useState<BrushModalState | null>(null);
 
+  const [isGlobalDragging, setIsGlobalDragging] = useState<boolean>(false);
+  const [pasteToastCount, setPasteToastCount] = useState<number>(0);
+
   const inferenceBridgeRef = useRef<InferenceBridge | null>(null);
   const opticalBridgeRef = useRef<OpticalBridge | null>(null);
   const orchestratorRef = useRef<BatchOrchestrator | null>(null);
@@ -107,6 +239,7 @@ export function App() {
   const preserveAlphaRef = useRef<boolean>(true);
   const mattingSettingsRef = useRef<MattingSettings>(mattingSettings);
   const compareUrlsRef = useRef<string[]>([]);
+  const pasteToastTimerRef = useRef<number | null>(null);
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
@@ -138,6 +271,25 @@ export function App() {
       URL.revokeObjectURL(url);
     }
     compareUrlsRef.current = [];
+  }, []);
+
+  const dismissPasteToast = useCallback(() => {
+    if (pasteToastTimerRef.current !== null) {
+      window.clearTimeout(pasteToastTimerRef.current);
+      pasteToastTimerRef.current = null;
+    }
+    setPasteToastCount(0);
+  }, []);
+
+  const showPasteToast = useCallback((count: number) => {
+    if (pasteToastTimerRef.current !== null) {
+      window.clearTimeout(pasteToastTimerRef.current);
+    }
+    setPasteToastCount(count);
+    pasteToastTimerRef.current = window.setTimeout(() => {
+      pasteToastTimerRef.current = null;
+      setPasteToastCount(0);
+    }, 3200);
   }, []);
 
   useEffect(() => {
@@ -204,6 +356,7 @@ export function App() {
 
     return () => {
       active = false;
+      dismissPasteToast();
       revokeCompareUrls();
       brushBufferStore.clear();
       unsubscribe();
@@ -215,6 +368,7 @@ export function App() {
       opticalBridgeRef.current = null;
     };
   }, [
+    dismissPasteToast,
     ensureModelLoaded,
     revokeCompareUrls,
     selectedModelRef,
@@ -247,9 +401,124 @@ export function App() {
     orchestratorRef.current?.updateProcessingPrefs({ matting: next });
   };
 
-  const handleFilesSelected = (files: File[]) => {
+  const handleFilesSelected = useCallback((files: File[]) => {
+    if (files.length === 0) return;
     setExportErrorCode(null);
     void orchestratorRef.current?.enqueueFiles(files);
+  }, []);
+
+  const isModalOpen = Boolean(compareModal || brushModal);
+  const canAcceptFiles = Boolean(capabilities) && !isLoadingModel && !isModalOpen;
+
+  // Global window drag-and-drop overlay activation (suppressed while inspection/brush modals are open)
+  useEffect(() => {
+    if (!canAcceptFiles) {
+      setIsGlobalDragging(false);
+      return;
+    }
+
+    const handleWindowDragEnter = (event: DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      setIsGlobalDragging(true);
+    };
+
+    const handleWindowDragOver = (event: DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+    };
+
+    const handleWindowResetDrag = () => {
+      setIsGlobalDragging(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsGlobalDragging(false);
+      }
+    };
+
+    window.addEventListener('dragenter', handleWindowDragEnter);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('dragend', handleWindowResetDrag);
+    window.addEventListener('blur', handleWindowResetDrag);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('dragenter', handleWindowDragEnter);
+      window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('dragend', handleWindowResetDrag);
+      window.removeEventListener('blur', handleWindowResetDrag);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [canAcceptFiles]);
+
+  // Global clipboard paste (Ctrl+V / Cmd+V) to enqueue copied images immediately
+  useEffect(() => {
+    if (!canAcceptFiles) return;
+
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items || items.length === 0) return;
+
+      const pastedFiles: File[] = [];
+      const stamp = Date.now();
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item?.kind !== 'file') continue;
+        const file = item.getAsFile();
+        if (!file) continue;
+        const isImage =
+          file.type.startsWith('image/') ||
+          /\.(png|jpe?g|webp|avif|heic|heif|bmp|gif)$/i.test(file.name);
+        if (!isImage) continue;
+
+        const rawExt = file.type.split('/')[1]?.toLowerCase() ?? 'png';
+        const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace(/[^a-z0-9]/g, '') || 'png';
+        const normalizedFile =
+          file.name && file.name !== 'image.png'
+            ? file
+            : new File([file], `pasted-${stamp}-${i + 1}.${ext}`, {
+                type: file.type || 'image/png',
+                lastModified: stamp,
+              });
+        pastedFiles.push(normalizedFile);
+      }
+
+      if (pastedFiles.length > 0) {
+        event.preventDefault();
+        handleFilesSelected(pastedFiles);
+        showPasteToast(pastedFiles.length);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [canAcceptFiles, handleFilesSelected, showPasteToast]);
+
+  const handleGlobalOverlayDragOver = (event: ReactDragEvent<HTMLElement>) => {
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  const handleGlobalOverlayDragLeave = (event: ReactDragEvent<HTMLElement>) => {
+    event.preventDefault();
+    if (event.currentTarget === event.target) {
+      setIsGlobalDragging(false);
+    }
+  };
+
+  const handleGlobalOverlayDrop = (event: ReactDragEvent<HTMLElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsGlobalDragging(false);
+    if (!canAcceptFiles) return;
+    void extractDroppedFiles(event.dataTransfer).then((files) => {
+      if (files.length > 0) {
+        handleFilesSelected(files);
+      }
+    });
   };
 
   const handleDownloadAll = async () => {
@@ -637,294 +906,426 @@ export function App() {
   };
 
   const isRunning = batchSnapshot?.status === 'running';
+  const hasBatchItems = Boolean(batchSnapshot && batchSnapshot.totalCount > 0);
+  const showModelStrip = isLoadingModel || Boolean(modelErrorCode);
 
-  return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-6 py-4">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight">{t('APP_TITLE', locale)}</h1>
-            <p className="text-xs text-[var(--text-secondary)]">{t('APP_SUBTITLE', locale)}</p>
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--status-ok)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--status-ok)]" />
-              {t('PRIVACY_BADGE', locale)}
+  const modelStripLabel = modelErrorCode
+    ? t(modelErrorCode, locale)
+    : downloadProgress?.stage === 'downloading'
+      ? t('MODEL_DOWNLOADING', locale)
+      : downloadProgress?.stage === 'retrying'
+        ? t('MODEL_RETRYING', locale)
+        : downloadProgress?.stage === 'verifying'
+          ? t('MODEL_VERIFYING', locale)
+          : t('MODEL_LOADING', locale);
+
+  const modelProgressStrip = showModelStrip ? (
+    <div
+      data-testid="model-progress-strip"
+      role={modelErrorCode ? 'alert' : 'status'}
+      className="studio-card animate-studio-fade-in overflow-hidden rounded-xl px-4 py-2.5"
+      style={{
+        borderColor: modelErrorCode ? 'rgba(239, 68, 68, 0.45)' : 'rgba(59, 130, 246, 0.35)',
+        backgroundColor: modelErrorCode ? 'var(--status-error-soft)' : 'var(--bg-surface)',
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 text-xs font-medium">
+          {modelErrorCode ? (
+            <AlertCircle size={15} className="shrink-0 text-[var(--status-error)]" />
+          ) : (
+            <Loader2 size={15} className="shrink-0 animate-spin text-[var(--accent-primary)]" />
+          )}
+          <span
+            style={{
+              color: modelErrorCode ? 'var(--status-error)' : 'var(--text-primary)',
+            }}
+          >
+            {modelStripLabel}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {downloadProgress && downloadProgress.totalBytes > 0 && !modelErrorCode && (
+            <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
+              {formatMiB(downloadProgress.loadedBytes)} / {formatMiB(downloadProgress.totalBytes)} (
+              {downloadProgress.percent}%)
             </span>
+          )}
+
+          {modelErrorCode && (
             <button
               type="button"
+              disabled={isLoadingModel || !capabilities}
+              onClick={() => void ensureModelLoaded(selectedModel, true)}
+              aria-label={t('MODEL_RELOAD_BTN', locale)}
+              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--status-error)]/45 bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--status-error)] disabled:opacity-50"
+            >
+              <RefreshCw size={13} />
+              <span>{t('MODEL_RELOAD_BTN', locale)}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!modelErrorCode && (
+        <div className="mt-2 h-1 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+          <div
+            className="studio-shimmer h-full rounded-full bg-[var(--accent-primary)] transition-all duration-150"
+            style={{
+              width: `${
+                downloadProgress && downloadProgress.totalBytes > 0
+                  ? Math.max(4, downloadProgress.percent)
+                  : 35
+              }%`,
+            }}
+          />
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const recoveryBanners = (
+    <RecoveryBanner
+      locale={locale}
+      recoverableSessions={recoverableSessions}
+      deviceLost={Boolean(batchSnapshot?.deviceLost)}
+      completedCountOnDeviceLost={batchSnapshot?.completedCount ?? 0}
+      incognitoPausedCount={
+        batchSnapshot?.status === 'paused_incognito_chunk'
+          ? batchSnapshot.pendingIncognitoChunkCount
+          : 0
+      }
+      quotaExceededMidBatch={Boolean(batchSnapshot?.quotaExceededMidBatch)}
+      isBusy={isExporting || isLoadingModel}
+      onRecoverSession={(session) => void handleRecoverSession(session)}
+      onDiscardSession={(jobId) => void handleDiscardSession(jobId)}
+      onDownloadDeviceLostCompleted={() => void handleDownloadAll()}
+      onReinitGpuAndResume={() => void handleReinitGpuAndResume()}
+      onDownloadIncognitoChunk={() => void handleDownloadIncognitoChunk()}
+    />
+  );
+
+  const exportErrorCallout = exportErrorCode ? (
+    <div
+      data-testid="export-error"
+      role="alert"
+      className="animate-studio-fade-in flex items-center justify-between gap-3 rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error-soft)] px-4 py-2.5 text-xs font-medium text-[var(--status-error)]"
+    >
+      <div className="flex items-center gap-2.5">
+        <AlertCircle size={15} className="shrink-0" />
+        <span>{t(exportErrorCode, locale)}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => setExportErrorCode(null)}
+        aria-label={t('BATCH_EXPORT_DISMISS', locale)}
+        className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--status-error)] transition hover:bg-[var(--status-error)]/15"
+      >
+        <X size={14} />
+      </button>
+    </div>
+  ) : null;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Sticky 56px Glass Studio Header */}
+      <header className="studio-glass-header sticky top-0 z-40 h-14">
+        <div className="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <LogoMark size={28} />
+            <span className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)] sm:text-[15px]">
+              {t('APP_TITLE', locale)}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+            <HardwareStatusBadge
+              variant="popover"
+              capabilities={capabilities}
+              locale={locale}
+              selectedModel={selectedModel}
+              onSelectModel={handleSelectModel}
+              disabled={isLoadingModel || isRunning || isExporting}
+              downloadProgress={downloadProgress}
+              loadedModelId={loadedModelId}
+              activeProvider={activeProvider}
+              lastModelLoadMs={lastModelLoadMs}
+              lastModelFromCache={lastModelFromCache}
+              modelErrorCode={modelErrorCode}
+              isLoadingModel={isLoadingModel}
+              onLoadModel={() => void ensureModelLoaded(selectedModel, true)}
+              onClearCache={() => void handleClearCache()}
+              diagnostics={{
+                isIsolated,
+                health,
+                healthError,
+                ortWasmBaseUrl: assetConfig.ortWasmBaseUrl,
+                modelBaseUrlConfigured: Boolean(assetConfig.modelBaseUrl),
+              }}
+            />
+
+            <span
+              title={t('PRIVACY_BADGE', locale)}
+              className="hidden items-center gap-1.5 rounded-full border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] md:inline-flex"
+            >
+              <ShieldCheck size={13} />
+              <span>{t('HERO_BADGE_PRIVACY', locale)}</span>
+            </span>
+
+            <button
+              type="button"
+              data-testid="lang-toggle-btn"
               onClick={handleToggleLocale}
               aria-label={t('LANG_TOGGLE_LABEL', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)]"
+              className="inline-flex min-h-[36px] cursor-pointer items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] font-semibold transition hover:border-[var(--border-strong)]"
             >
-              {locale === 'en' ? 'EN / VI' : 'VI / EN'}
+              <span
+                className="rounded-md px-2 py-1 transition"
+                style={{
+                  backgroundColor: locale === 'en' ? 'var(--bg-elevated)' : 'transparent',
+                  color: locale === 'en' ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                EN
+              </span>
+              <span
+                className="rounded-md px-2 py-1 transition"
+                style={{
+                  backgroundColor: locale === 'vi' ? 'var(--bg-elevated)' : 'transparent',
+                  color: locale === 'vi' ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                VI
+              </span>
             </button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto flex max-w-5xl flex-col gap-6 px-6 py-8">
-        <RecoveryBanner
-          locale={locale}
-          recoverableSessions={recoverableSessions}
-          deviceLost={Boolean(batchSnapshot?.deviceLost)}
-          completedCountOnDeviceLost={batchSnapshot?.completedCount ?? 0}
-          incognitoPausedCount={
-            batchSnapshot?.status === 'paused_incognito_chunk'
-              ? batchSnapshot.pendingIncognitoChunkCount
-              : 0
-          }
-          quotaExceededMidBatch={Boolean(batchSnapshot?.quotaExceededMidBatch)}
-          isBusy={isExporting || isLoadingModel}
-          onRecoverSession={(session) => void handleRecoverSession(session)}
-          onDiscardSession={(jobId) => void handleDiscardSession(jobId)}
-          onDownloadDeviceLostCompleted={() => void handleDownloadAll()}
-          onReinitGpuAndResume={() => void handleReinitGpuAndResume()}
-          onDownloadIncognitoChunk={() => void handleDownloadIncognitoChunk()}
-        />
+      {/* Main Content: Above-the-Fold Hero (Empty) -> Wide Production Studio Workspace (Active) */}
+      {!hasBatchItems ? (
+        <main className="bg-studio-hero-glow flex flex-1 flex-col">
+          <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pt-6 pb-8 sm:px-6 sm:pt-7">
+            {(recoverableSessions.length > 0 ||
+              Boolean(batchSnapshot?.deviceLost) ||
+              Boolean(batchSnapshot?.quotaExceededMidBatch) ||
+              showModelStrip ||
+              Boolean(exportErrorCode)) && (
+              <div className="mb-4 flex flex-col gap-2.5">
+                {recoveryBanners}
+                {modelProgressStrip}
+                {exportErrorCallout}
+              </div>
+            )}
 
-        <HardwareStatusBadge
-          capabilities={capabilities}
-          locale={locale}
-          selectedModel={selectedModel}
-          onSelectModel={handleSelectModel}
-          disabled={isLoadingModel || isRunning || isExporting}
-        />
+            <section className="mx-auto w-full max-w-4xl text-center">
+              <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-3xl lg:text-[2.125rem] lg:leading-[1.18]">
+                {t('HERO_TITLE', locale)}
+              </h1>
+              <p className="mx-auto mt-2 max-w-2xl text-xs leading-relaxed text-[var(--text-secondary)] sm:text-sm">
+                {t('HERO_SUBTITLE', locale)}
+              </p>
+            </section>
 
-        <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-              {t('MODEL_SECTION_TITLE', locale)}
-            </h2>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                data-testid="load-model-btn"
-                disabled={isLoadingModel || isRunning || !capabilities}
-                onClick={() => void ensureModelLoaded(selectedModel, true)}
-                aria-label={t('MODEL_LOAD_BTN', locale)}
-                className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {loadedModelId === selectedModel
-                  ? t('MODEL_RELOAD_BTN', locale)
-                  : t('MODEL_LOAD_BTN', locale)}
-              </button>
-              <button
-                type="button"
-                data-testid="clear-cache-btn"
-                disabled={isLoadingModel || isRunning}
-                onClick={() => void handleClearCache()}
-                aria-label={t('MODEL_CLEAR_CACHE_BTN', locale)}
-                className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {t('MODEL_CLEAR_CACHE_BTN', locale)}
-              </button>
-            </div>
-          </div>
-
-          <div className="mt-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span data-testid="model-state-text" className="text-[var(--text-secondary)]">
-                {modelErrorCode
-                  ? t(modelErrorCode, locale)
-                  : downloadProgress?.stage === 'downloading'
-                    ? t('MODEL_DOWNLOADING', locale)
-                    : downloadProgress?.stage === 'retrying'
-                      ? t('MODEL_RETRYING', locale)
-                      : downloadProgress?.stage === 'verifying'
-                        ? t('MODEL_VERIFYING', locale)
-                        : loadedModelId === selectedModel
-                          ? lastModelFromCache
-                            ? t('MODEL_CACHE_HIT', locale)
-                            : t('MODEL_READY', locale)
-                          : t('MODEL_NOT_LOADED', locale)}
-              </span>
-
-              <span className="font-mono-metrics text-[var(--text-secondary)]">
-                {downloadProgress && downloadProgress.totalBytes > 0
-                  ? `${formatMiB(downloadProgress.loadedBytes)} / ${formatMiB(downloadProgress.totalBytes)} (${downloadProgress.percent}%)`
-                  : ''}
-                {lastModelLoadMs !== null && loadedModelId === selectedModel
-                  ? ` · ${lastModelLoadMs}ms · ${activeProvider ?? ''}`
-                  : ''}
-              </span>
-            </div>
-
-            <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-              <div
-                className="h-full transition-all duration-150"
-                style={{
-                  width: `${downloadProgress?.percent ?? 0}%`,
-                  backgroundColor: modelErrorCode
-                    ? 'var(--status-error)'
-                    : loadedModelId === selectedModel
-                      ? 'var(--status-ok)'
-                      : 'var(--accent-primary)',
-                }}
+            <div className="mt-5 sm:mt-6">
+              <StudioBatchDropzone
+                variant="hero"
+                locale={locale}
+                disabled={!capabilities || isLoadingModel}
+                recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
+                currentTotalCount={0}
+                enablePass2={enablePass2}
+                preserveExistingAlpha={preserveExistingAlpha}
+                mattingSettings={mattingSettings}
+                onTogglePass2={handleTogglePass2}
+                onTogglePreserveAlpha={handleTogglePreserveAlpha}
+                onChangeMattingSettings={handleChangeMattingSettings}
+                onFilesSelected={handleFilesSelected}
               />
             </div>
-          </div>
-        </section>
 
-        <BatchDropzone
-          locale={locale}
-          disabled={!capabilities || isLoadingModel}
-          recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
-          currentTotalCount={batchSnapshot?.totalCount ?? 0}
-          enablePass2={enablePass2}
-          preserveExistingAlpha={preserveExistingAlpha}
-          mattingSettings={mattingSettings}
-          onTogglePass2={handleTogglePass2}
-          onTogglePreserveAlpha={handleTogglePreserveAlpha}
-          onChangeMattingSettings={handleChangeMattingSettings}
-          onFilesSelected={handleFilesSelected}
-        />
-
-        {batchSnapshot && batchSnapshot.totalCount > 0 && (
-          <ExportPresetToolbar
-            locale={locale}
-            preset={exportPreset}
-            disabled={isExporting}
-            onChange={setExportPreset}
-          />
-        )}
-
-        {exportErrorCode && (
-          <div
-            data-testid="export-error"
-            role="alert"
-            className="rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error)]/10 px-4 py-3 text-xs font-medium text-[var(--status-error)]"
-          >
-            {t(exportErrorCode, locale)}
-          </div>
-        )}
-
-        {batchSnapshot && (
-          <BatchQueueGrid
-            locale={locale}
-            snapshot={batchSnapshot}
-            inspectBackdrop={inspectBackdrop}
-            exportPreset={exportPreset}
-            isExporting={isExporting}
-            exportingItemId={exportingItemId}
-            lastExportSummary={lastExportSummary}
-            onChangeBackdrop={setInspectBackdrop}
-            onPause={() => orchestratorRef.current?.pause()}
-            onResume={() => void orchestratorRef.current?.startOrResume()}
-            onClear={() => void handleClearBatch()}
-            onDownloadAll={() => void handleDownloadAll()}
-            onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
-            onInspectItem={(itemId) => void handleOpenCompare(itemId)}
-            onRefineItem={(itemId) => void handleOpenBrush(itemId)}
-            onQuickSolidRecut={(itemId) => void handleQuickSolidRecut(itemId)}
-          />
-        )}
-
-        <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-          <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-              {t('SECTION_RUNTIME_TITLE', locale)}
-            </h2>
-            <span className="font-mono-metrics text-xs text-[var(--text-secondary)]">
-              ORT: {assetConfig.ortWasmBaseUrl}
-            </span>
-          </div>
-
-          <dl className="mt-5 grid gap-4 sm:grid-cols-2">
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
-              <dt className="text-xs text-[var(--text-secondary)]">
-                {t('LABEL_ISOLATION', locale)}
-              </dt>
-              <dd
-                data-testid="isolation-status"
-                className="font-mono-metrics mt-1.5 text-sm font-semibold"
-                style={{ color: isIsolated ? 'var(--status-ok)' : 'var(--status-warn)' }}
-              >
-                {isIsolated ? t('STATE_ENABLED', locale) : t('STATE_DISABLED', locale)}
-              </dd>
-            </div>
-
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
-              <dt className="text-xs text-[var(--text-secondary)]">
-                {t('LABEL_WASM_CORE', locale)}
-              </dt>
-              <dd
-                data-testid="wasm-status"
-                className="font-mono-metrics mt-1.5 text-sm font-semibold"
-                style={{
-                  color: healthError
-                    ? 'var(--status-error)'
-                    : health
-                      ? 'var(--status-ok)'
-                      : 'var(--text-secondary)',
-                }}
-              >
-                {healthError
-                  ? t('STATE_FAILED', locale)
-                  : health
-                    ? `v${health.coreVersion} · ${health.simd128Enabled ? 'simd128' : 'scalar'}`
-                    : t('STATE_CHECKING', locale)}
-              </dd>
-            </div>
-
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
-              <dt className="text-xs text-[var(--text-secondary)]">
-                {t('LABEL_ENCODERS', locale)}
-              </dt>
-              <dd
-                data-testid="encoder-status"
-                className="font-mono-metrics mt-1.5 text-sm font-semibold"
-                style={{
-                  color:
-                    health?.pngEncoderOk && health?.jpgEncoderOk
-                      ? 'var(--status-ok)'
-                      : healthError
-                        ? 'var(--status-error)'
-                        : 'var(--text-secondary)',
-                }}
-              >
-                {healthError
-                  ? t('STATE_FAILED', locale)
-                  : health
-                    ? `PNG:${health.pngEncoderOk ? 'OK' : 'FAIL'} · JPG:${health.jpgEncoderOk ? 'OK' : 'FAIL'}`
-                    : t('STATE_CHECKING', locale)}
-              </dd>
-            </div>
-
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
-              <dt className="text-xs text-[var(--text-secondary)]">
-                {t('LABEL_MODEL_CDN', locale)}
-              </dt>
-              <dd
-                data-testid="model-cdn-status"
-                className="font-mono-metrics mt-1.5 truncate text-sm font-semibold"
-                style={{
-                  color: assetConfig.modelBaseUrl ? 'var(--status-ok)' : 'var(--status-warn)',
-                }}
-              >
-                {assetConfig.modelBaseUrl
-                  ? t('STATE_CONFIGURED', locale)
-                  : t('STATE_UNCONFIGURED', locale)}
-              </dd>
-            </div>
-          </dl>
-
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <p>{t('M0_STATUS_NOTE', locale)}</p>
-            <a
-              href="/THIRD_PARTY_NOTICES.txt"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+            {/* 3-Column Trust & Value Strip */}
+            <section
+              aria-label={t('PRIVACY_BADGE', locale)}
+              className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3"
             >
-              {t('THIRD_PARTY_LICENSES_LINK', locale)}
-            </a>
+              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
+                  <ShieldCheck size={16} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('HERO_BADGE_PRIVACY', locale)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                    {t('TRUST_PRIVACY_DESC', locale)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                  <Layers size={16} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('HERO_BADGE_BATCH', locale)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                    {t('TRUST_BATCH_DESC', locale)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-warn)]/25 bg-[var(--status-warn-soft)] text-[var(--status-warn)]">
+                  <Sparkles size={16} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('HERO_BADGE_COMMERCIAL', locale)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                    {t('TRUST_COMMERCIAL_DESC', locale)}
+                  </p>
+                </div>
+              </div>
+            </section>
+          </div>
+        </main>
+      ) : (
+        <main className="flex flex-1 flex-col">
+          <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6">
+            <h1 className="sr-only">{t('APP_TITLE', locale)}</h1>
+
+            {recoveryBanners}
+            {modelProgressStrip}
+            {exportErrorCallout}
+
+            <StudioBatchDropzone
+              variant="compact"
+              locale={locale}
+              disabled={!capabilities || isLoadingModel}
+              recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
+              currentTotalCount={batchSnapshot?.totalCount ?? 0}
+              enablePass2={enablePass2}
+              preserveExistingAlpha={preserveExistingAlpha}
+              mattingSettings={mattingSettings}
+              onTogglePass2={handleTogglePass2}
+              onTogglePreserveAlpha={handleTogglePreserveAlpha}
+              onChangeMattingSettings={handleChangeMattingSettings}
+              onFilesSelected={handleFilesSelected}
+            />
+
+            <StudioExportPresetToolbar
+              compact={true}
+              locale={locale}
+              preset={exportPreset}
+              disabled={isExporting}
+              onChange={setExportPreset}
+            />
+
+            {batchSnapshot && (
+              <StudioBatchQueueGrid
+                locale={locale}
+                snapshot={batchSnapshot}
+                inspectBackdrop={inspectBackdrop}
+                exportPreset={exportPreset}
+                isExporting={isExporting}
+                exportingItemId={exportingItemId}
+                lastExportSummary={lastExportSummary}
+                onChangeBackdrop={setInspectBackdrop}
+                onPause={() => orchestratorRef.current?.pause()}
+                onResume={() => void orchestratorRef.current?.startOrResume()}
+                onClear={() => void handleClearBatch()}
+                onDownloadAll={() => void handleDownloadAll()}
+                onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
+                onInspectItem={(itemId) => void handleOpenCompare(itemId)}
+                onRefineItem={(itemId) => void handleOpenBrush(itemId)}
+                onQuickSolidRecut={(itemId) => void handleQuickSolidRecut(itemId)}
+                onAddFiles={handleFilesSelected}
+                addDisabled={!capabilities || isLoadingModel}
+                onDismissExportSummary={() => setLastExportSummary(null)}
+              />
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* Minimal Production Studio Footer */}
+      <footer className="mt-auto border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs text-[var(--text-muted)] sm:px-6">
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck size={13} className="text-[var(--status-ok)]" />
+            <span>{t('FOOTER_LOCAL_NOTICE', locale)}</span>
+          </span>
+          <a
+            href="/THIRD_PARTY_NOTICES.txt"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+          >
+            <span>{t('THIRD_PARTY_LICENSES_LINK', locale)}</span>
+            <ExternalLink size={12} />
+          </a>
+        </div>
+      </footer>
+
+      {/* Global Window Drag-and-Drop Frosted Overlay */}
+      {isGlobalDragging && canAcceptFiles && (
+        <section
+          data-testid="global-drag-overlay"
+          aria-label={t('GLOBAL_DRAG_OVERLAY_TITLE', locale)}
+          onDragOver={handleGlobalOverlayDragOver}
+          onDragLeave={handleGlobalOverlayDragLeave}
+          onDrop={handleGlobalOverlayDrop}
+          className="animate-studio-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[#0B0D12]/80 p-6 backdrop-blur-md"
+        >
+          <div className="pointer-events-none flex w-full max-w-lg flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--accent-primary)] bg-[var(--bg-glass-elevated)] px-8 py-12 text-center shadow-[0_0_48px_var(--accent-glow)]">
+            <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+              <UploadCloud size={32} />
+            </div>
+            <p className="mt-4 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+              {t('GLOBAL_DRAG_OVERLAY_TITLE', locale)}
+            </p>
+            <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
+              {t('GLOBAL_DRAG_OVERLAY_SUBTITLE', locale)}
+            </p>
           </div>
         </section>
-      </main>
+      )}
+
+      {/* Non-Intrusive Clipboard Paste Toast */}
+      {pasteToastCount > 0 && (
+        <div
+          data-testid="paste-toast"
+          role="status"
+          aria-live="polite"
+          className="studio-glass-panel animate-studio-fade-in fixed right-4 bottom-4 z-40 flex items-center gap-2.5 rounded-xl border-[var(--status-ok)]/35 px-3.5 py-2 text-xs text-[var(--text-primary)] sm:right-6 sm:bottom-6"
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
+            <Clipboard size={14} />
+          </span>
+          <span className="font-medium">{t('PASTE_ADDED_TOAST', locale)}</span>
+          {pasteToastCount > 1 && (
+            <span className="font-mono-metrics rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--status-ok)]">
+              +{pasteToastCount}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={dismissPasteToast}
+            aria-label={t('BATCH_EXPORT_DISMISS', locale)}
+            className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       {compareModal && (
-        <CompareViewport
+        <StudioCompareViewport
           locale={locale}
           filename={compareModal.filename}
           width={compareModal.width}
@@ -941,6 +1342,7 @@ export function App() {
           defaultSolidTolerance={mattingSettings.solidTolerance}
           defaultRemoveInteriorHoles={mattingSettings.removeInteriorHoles}
           initialBackdrop={inspectBackdrop}
+          onBackdropChange={setInspectBackdrop}
           onClose={handleCloseCompare}
           onOpenBrush={() => void handleOpenBrush(compareModal.itemId)}
           onDownload={() => void handleDownloadSingle(compareModal.itemId)}
@@ -949,10 +1351,11 @@ export function App() {
       )}
 
       {brushModal && (
-        <BrushRefineModal
+        <StudioBrushRefineModal
           locale={locale}
           filename={brushModal.filename}
           initialBackdrop={inspectBackdrop}
+          onBackdropChange={setInspectBackdrop}
           sessionMeta={brushModal.sessionMeta}
           isLoading={brushModal.isLoading}
           isSaving={brushModal.isSaving}
