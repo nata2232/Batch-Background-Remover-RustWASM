@@ -239,12 +239,30 @@ export function ExportPresetToolbar({
           </div>
 
           {/* Row 1: Framing (Auto-Trim, Padding, Aspect Ratio) */}
-          <div className="grid gap-3 md:grid-cols-3">
-            <div className="flex flex-col justify-end">
-              <label className="inline-flex min-h-[42px] cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 transition hover:border-[var(--border-strong)]">
+          <div className="grid items-start gap-3 md:grid-cols-3">
+            <div className="space-y-1.5">
+              <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
+                {t('PRESET_AUTOTRIM', locale)}
+              </p>
+              <label
+                className={`flex min-h-[42px] cursor-pointer items-center justify-between gap-3 rounded-lg border bg-[var(--bg-canvas)] px-3 transition hover:border-[var(--border-strong)] ${
+                  preset.autoTrim
+                    ? 'border-[var(--accent-primary)]/50'
+                    : 'border-[var(--border-subtle)]'
+                }`}
+              >
                 <span className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
-                  <Crop size={14} className="text-[var(--text-muted)]" />
-                  <span>{t('PRESET_AUTOTRIM', locale)}</span>
+                  <Crop
+                    size={14}
+                    className={
+                      preset.autoTrim ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
+                    }
+                  />
+                  <span>
+                    {preset.autoTrim
+                      ? t('STATE_ENABLED', locale)
+                      : t('PRESET_ASPECT_ORIGINAL', locale)}
+                  </span>
                 </span>
                 <span className="relative inline-flex h-5 w-9 shrink-0 items-center">
                   <input
@@ -252,8 +270,9 @@ export function ExportPresetToolbar({
                     type="checkbox"
                     disabled={disabled}
                     checked={preset.autoTrim}
+                    aria-label={t('PRESET_AUTOTRIM', locale)}
                     onChange={(e) => onChange({ ...preset, autoTrim: e.target.checked })}
-                    className="peer h-5 w-9 cursor-pointer appearance-none rounded-full border border-[var(--border-strong)] bg-[var(--bg-canvas)] transition-colors checked:border-[var(--accent-primary)] checked:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                    className="peer h-5 w-9 cursor-pointer appearance-none rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] transition-colors checked:border-[var(--accent-primary)] checked:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50"
                   />
                   <span className="pointer-events-none absolute left-0.5 h-3.5 w-3.5 rounded-full bg-[var(--text-secondary)] shadow-sm transition-transform peer-checked:translate-x-4 peer-checked:bg-white" />
                 </span>
@@ -261,10 +280,10 @@ export function ExportPresetToolbar({
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+              <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
                 {t('PRESET_PADDING', locale)}
               </p>
-              <div className="grid grid-cols-4 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+              <div className="grid min-h-[42px] grid-cols-4 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                 {PADDING_OPTIONS.map((pct) => {
                   const active = preset.paddingPercent === pct;
                   return (
@@ -286,10 +305,10 @@ export function ExportPresetToolbar({
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+              <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
                 {t('PRESET_ASPECT', locale)}
               </p>
-              <div className="grid grid-cols-3 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+              <div className="grid min-h-[42px] grid-cols-3 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                 {(
                   [
                     ['original', t('PRESET_ASPECT_ORIGINAL', locale)],
@@ -320,7 +339,7 @@ export function ExportPresetToolbar({
           {/* Row 2: Background Fill + Format & Quality */}
           <div className="mt-3 grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+              <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
                 {t('PRESET_BACKGROUND', locale)}
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -387,11 +406,11 @@ export function ExportPresetToolbar({
             </div>
 
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+              <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
                 {t('PRESET_FORMAT', locale)}
               </p>
               <div className="flex flex-wrap items-center gap-3">
-                <div className="grid w-36 shrink-0 grid-cols-2 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                <div className="grid min-h-[42px] w-36 shrink-0 grid-cols-2 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                   {(
                     [
                       ['png', 'PNG'],
@@ -417,7 +436,7 @@ export function ExportPresetToolbar({
                 </div>
 
                 {preset.format === 'jpg' && (
-                  <label className="flex min-h-[36px] flex-1 items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
+                  <label className="flex min-h-[42px] flex-1 items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3">
                     <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
                       {t('PRESET_JPG_QUALITY_LABEL', locale)}
                     </span>
