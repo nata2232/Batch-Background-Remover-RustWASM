@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectInitialLocale, persistLocale, t } from './i18n';
+import { ALL_MESSAGE_KEYS, detectInitialLocale, persistLocale, t } from './i18n';
 import type { BatchErrorCode, WorkerStatusCode } from './types';
 
 describe('i18n', () => {
@@ -65,6 +65,35 @@ describe('i18n', () => {
     for (const code of [...statusCodes, ...errorCodes]) {
       expect(t(code, 'en').length).toBeGreaterThan(0);
       expect(t(code, 'vi').length).toBeGreaterThan(0);
+    }
+  });
+
+  it('maintains complete non-empty EN and VI parity for every dictionary key', () => {
+    expect(ALL_MESSAGE_KEYS.length).toBeGreaterThan(200);
+    for (const key of ALL_MESSAGE_KEYS) {
+      expect(t(key, 'en').trim().length, `Missing EN text for ${key}`).toBeGreaterThan(0);
+      expect(t(key, 'vi').trim().length, `Missing VI text for ${key}`).toBeGreaterThan(0);
+    }
+  });
+
+  it('exposes studio redesign copy for hero, engine drawer, presets, batch filters, and modals', () => {
+    const studioKeys = [
+      'HERO_TITLE',
+      'HERO_BADGE_PRIVACY',
+      'GLOBAL_DRAG_OVERLAY_TITLE',
+      'DROPZONE_SHORTCUT_PASTE',
+      'ENGINE_DRAWER_TITLE',
+      'BATCH_ADD_IMAGES_BTN',
+      'BATCH_FILTER_REVIEW',
+      'PRESET_CHIP_ECOM_WHITE',
+      'PRESET_CUSTOMIZE_BTN',
+      'COMPARE_RECUT_BTN',
+      'BRUSH_PAN_HINT',
+    ] as const;
+
+    for (const key of studioKeys) {
+      expect(t(key, 'en').trim().length).toBeGreaterThan(0);
+      expect(t(key, 'vi').trim().length).toBeGreaterThan(0);
     }
   });
 });

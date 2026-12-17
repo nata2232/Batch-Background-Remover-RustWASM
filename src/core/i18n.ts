@@ -167,7 +167,80 @@ export type MessageKey =
   | 'MATTING_RECUT_APPLY_BTN'
   | 'MATTING_RECUTTING'
   | 'THIRD_PARTY_LICENSES_LINK'
-  | 'DEVICE_LOST_COMPLETED_LABEL';
+  | 'DEVICE_LOST_COMPLETED_LABEL'
+  // Production Studio UI Copy (Hero, Drag/Paste, Engine Drawer, Batch Toolbar, Quick Presets, Modals)
+  | 'HERO_TITLE'
+  | 'HERO_SUBTITLE'
+  | 'HERO_BADGE_PRIVACY'
+  | 'HERO_BADGE_BATCH'
+  | 'HERO_BADGE_COMMERCIAL'
+  | 'TRUST_PRIVACY_DESC'
+  | 'TRUST_BATCH_DESC'
+  | 'TRUST_COMMERCIAL_DESC'
+  | 'DROPZONE_HERO_CTA'
+  | 'DROPZONE_FORMATS_HINT'
+  | 'DROPZONE_PASTE_HINT'
+  | 'DROPZONE_SHORTCUT_PASTE'
+  | 'DROPZONE_ADVANCED_TOGGLE'
+  | 'GLOBAL_DRAG_OVERLAY_TITLE'
+  | 'GLOBAL_DRAG_OVERLAY_SUBTITLE'
+  | 'PASTE_ADDED_TOAST'
+  | 'ENGINE_PILL_LABEL'
+  | 'ENGINE_PILL_GPU_READY'
+  | 'ENGINE_PILL_GPU_STANDARD'
+  | 'ENGINE_PILL_CPU_MODE'
+  | 'ENGINE_PILL_LOADING'
+  | 'ENGINE_PILL_ERROR'
+  | 'ENGINE_DRAWER_TITLE'
+  | 'ENGINE_DRAWER_SUBTITLE'
+  | 'ENGINE_MODEL_LABEL'
+  | 'ENGINE_MODEL_STATUS_LABEL'
+  | 'ENGINE_MODEL_LAZY_NOTE'
+  | 'ENGINE_PRELOAD_BTN'
+  | 'ENGINE_DIAGNOSTICS_TOGGLE'
+  | 'ENGINE_CAPABILITIES_LIMITS'
+  | 'ENGINE_CLOSE_LABEL'
+  | 'BATCH_ADD_IMAGES_BTN'
+  | 'BATCH_ADD_FOLDER_BTN'
+  | 'BATCH_FILTER_ALL'
+  | 'BATCH_FILTER_READY'
+  | 'BATCH_FILTER_REVIEW'
+  | 'BATCH_FILTER_FAILED'
+  | 'BATCH_FILTER_EMPTY'
+  | 'BATCH_FILTER_SHOW_ALL'
+  | 'BATCH_EXPORT_TOAST_TITLE'
+  | 'BATCH_EXPORT_DISMISS'
+  | 'BATCH_BACKDROP_LABEL'
+  | 'BATCH_CARD_INSPECT_HINT'
+  | 'BATCH_CARD_MODE_SOLID'
+  | 'BATCH_CARD_MODE_FALLBACK'
+  | 'BATCH_EXPORTING_LABEL'
+  | 'PRESET_CHIP_TRANSPARENT'
+  | 'PRESET_CHIP_ECOM_WHITE'
+  | 'PRESET_CHIP_SQUARE_1X1'
+  | 'PRESET_CHIP_PORTRAIT_4X5'
+  | 'PRESET_CUSTOMIZE_BTN'
+  | 'PRESET_CUSTOMIZE_CLOSE'
+  | 'PRESET_LABEL_SHORT'
+  | 'PRESET_JPG_QUALITY_LABEL'
+  | 'PRESET_INSTANT_BADGE'
+  | 'MODAL_ZOOM_FIT'
+  | 'MODAL_ZOOM_100'
+  | 'MODAL_ZOOM_IN'
+  | 'MODAL_ZOOM_OUT'
+  | 'MODAL_SHORTCUTS_TITLE'
+  | 'COMPARE_RECUT_BTN'
+  | 'COMPARE_RECUT_POPOVER_TITLE'
+  | 'COMPARE_SPLIT_HINT'
+  | 'COMPARE_KEY_HINT_ESC'
+  | 'COMPARE_KEY_HINT_RESET'
+  | 'BRUSH_PAN_HINT'
+  | 'BRUSH_SHORTCUT_SIZE'
+  | 'BRUSH_SHORTCUT_TOOLS'
+  | 'BRUSH_SHORTCUT_UNDO'
+  | 'BRUSH_SHORTCUT_ORIGINAL'
+  | 'BRUSH_STROKE_APPLYING'
+  | 'FOOTER_LOCAL_NOTICE';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
@@ -375,6 +448,80 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     WEBGPU_DEVICE_LOST: 'WebGPU device lost. Completed images are safely preserved.',
     MODEL_NAN_DETECTED: 'FP16 numerical instability detected; falling back to WASM SIMD.',
     MODEL_DOWNLOAD_FAILED: 'Model download failed after retries. Check connection.',
+    HERO_TITLE: 'Remove image backgrounds at 4K, right on your device',
+    HERO_SUBTITLE:
+      'Studio-grade AI & optical matting in your browser. Drop a batch, refine hair or edges in milliseconds, and export crisp PNGs or marketplace JPGs — zero uploads.',
+    HERO_BADGE_PRIVACY: '100% On-Device',
+    HERO_BADGE_BATCH: 'Batch 4K Locally',
+    HERO_BADGE_COMMERCIAL: 'Free Commercial PNG/JPG/ZIP',
+    TRUST_PRIVACY_DESC: 'Images never leave your browser',
+    TRUST_BATCH_DESC: 'WebGPU + Rust/WASM in flat RAM',
+    TRUST_COMMERCIAL_DESC: 'No watermarks, unlimited batches',
+    DROPZONE_HERO_CTA: 'Drop images or folders here',
+    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC · up to 6000px',
+    DROPZONE_PASTE_HINT: 'or paste from clipboard',
+    DROPZONE_SHORTCUT_PASTE: 'Ctrl+V / ⌘V',
+    DROPZONE_ADVANCED_TOGGLE: 'Processing options',
+    GLOBAL_DRAG_OVERLAY_TITLE: 'Drop anywhere to add to studio',
+    GLOBAL_DRAG_OVERLAY_SUBTITLE: 'Images and folders will queue locally with zero uploads',
+    PASTE_ADDED_TOAST: 'Added pasted image to batch',
+    ENGINE_PILL_LABEL: 'Local Engine',
+    ENGINE_PILL_GPU_READY: 'WebGPU Ready',
+    ENGINE_PILL_GPU_STANDARD: 'WebGPU Standard',
+    ENGINE_PILL_CPU_MODE: 'CPU WASM Mode',
+    ENGINE_PILL_LOADING: 'Loading AI…',
+    ENGINE_PILL_ERROR: 'Engine Attention',
+    ENGINE_DRAWER_TITLE: 'Local AI & Runtime',
+    ENGINE_DRAWER_SUBTITLE: 'All inference and matting execute privately on your hardware',
+    ENGINE_MODEL_LABEL: 'AI Model',
+    ENGINE_MODEL_STATUS_LABEL: 'Model Cache',
+    ENGINE_MODEL_LAZY_NOTE:
+      'Downloads automatically once on your first image and caches locally in OPFS.',
+    ENGINE_PRELOAD_BTN: 'Preload Now',
+    ENGINE_DIAGNOSTICS_TOGGLE: 'Runtime diagnostics',
+    ENGINE_CAPABILITIES_LIMITS: 'Device Limits',
+    ENGINE_CLOSE_LABEL: 'Close engine panel',
+    BATCH_ADD_IMAGES_BTN: 'Add Images',
+    BATCH_ADD_FOLDER_BTN: 'Add Folder',
+    BATCH_FILTER_ALL: 'All',
+    BATCH_FILTER_READY: 'Ready',
+    BATCH_FILTER_REVIEW: 'Needs Review',
+    BATCH_FILTER_FAILED: 'Failed',
+    BATCH_FILTER_EMPTY: 'No images match this filter.',
+    BATCH_FILTER_SHOW_ALL: 'Show all images',
+    BATCH_EXPORT_TOAST_TITLE: 'Export ready',
+    BATCH_EXPORT_DISMISS: 'Dismiss notice',
+    BATCH_BACKDROP_LABEL: 'Backdrop',
+    BATCH_CARD_INSPECT_HINT: 'Click to inspect',
+    BATCH_CARD_MODE_SOLID: 'Solid BG',
+    BATCH_CARD_MODE_FALLBACK: 'Fallback → AI',
+    BATCH_EXPORTING_LABEL: 'Exporting…',
+    PRESET_CHIP_TRANSPARENT: 'Transparent PNG',
+    PRESET_CHIP_ECOM_WHITE: 'E-com White',
+    PRESET_CHIP_SQUARE_1X1: 'Square 1:1',
+    PRESET_CHIP_PORTRAIT_4X5: 'Portrait 4:5',
+    PRESET_CUSTOMIZE_BTN: 'Customize',
+    PRESET_CUSTOMIZE_CLOSE: 'Done',
+    PRESET_LABEL_SHORT: 'Export',
+    PRESET_JPG_QUALITY_LABEL: 'JPEG Quality',
+    PRESET_INSTANT_BADGE: 'Instant · Zero AI re-runs',
+    MODAL_ZOOM_FIT: 'Fit',
+    MODAL_ZOOM_100: '100%',
+    MODAL_ZOOM_IN: 'Zoom in',
+    MODAL_ZOOM_OUT: 'Zoom out',
+    MODAL_SHORTCUTS_TITLE: 'Shortcuts',
+    COMPARE_RECUT_BTN: 'Cutout Mode',
+    COMPARE_RECUT_POPOVER_TITLE: 'Re-cut this image',
+    COMPARE_SPLIT_HINT: 'Drag divider or scroll to zoom',
+    COMPARE_KEY_HINT_ESC: 'Close',
+    COMPARE_KEY_HINT_RESET: 'Reset view',
+    BRUSH_PAN_HINT: 'Hold Space or Middle-drag to pan · Scroll to zoom',
+    BRUSH_SHORTCUT_SIZE: 'Brush size',
+    BRUSH_SHORTCUT_TOOLS: '1 Keep · 2 Erase · 3 Smart',
+    BRUSH_SHORTCUT_UNDO: 'Undo',
+    BRUSH_SHORTCUT_ORIGINAL: 'Hold O for Original',
+    BRUSH_STROKE_APPLYING: 'Refining…',
+    FOOTER_LOCAL_NOTICE: '100% local processing · Zero uploads',
   },
   vi: {
     APP_TITLE: 'Tách Nền Ảnh Hàng Loạt',
@@ -582,8 +729,83 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     WEBGPU_DEVICE_LOST: 'Mất kết nối WebGPU. Các ảnh đã xong vẫn được bảo toàn.',
     MODEL_NAN_DETECTED: 'Phát hiện tràn số FP16; tự động lùi về WASM SIMD.',
     MODEL_DOWNLOAD_FAILED: 'Tải model thất bại sau nhiều lần thử lại. Kiểm tra kết nối.',
+    HERO_TITLE: 'Tách nền ảnh chuẩn 4K, ngay trên thiết bị của bạn',
+    HERO_SUBTITLE:
+      'Tách nền chuẩn studio bằng WebGPU AI và hậu kỳ quang học ngay trên trình duyệt. Kéo thả cả lô ảnh, tinh chỉnh viền tức thì, xuất PNG trong suốt hoặc JPG thương mại — không upload.',
+    HERO_BADGE_PRIVACY: '100% Tại Máy',
+    HERO_BADGE_BATCH: 'Xử Lý Lô 4K',
+    HERO_BADGE_COMMERCIAL: 'Miễn Phí Thương Mại PNG/JPG/ZIP',
+    TRUST_PRIVACY_DESC: 'Ảnh tuyệt đối không rời thiết bị',
+    TRUST_BATCH_DESC: 'WebGPU + Rust/WASM, RAM phẳng',
+    TRUST_COMMERCIAL_DESC: 'Không watermark, không giới hạn lô',
+    DROPZONE_HERO_CTA: 'Kéo thả ảnh hoặc thư mục vào đây',
+    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC · tối đa 6000px',
+    DROPZONE_PASTE_HINT: 'hoặc dán từ clipboard',
+    DROPZONE_SHORTCUT_PASTE: 'Ctrl+V / ⌘V',
+    DROPZONE_ADVANCED_TOGGLE: 'Tùy chọn xử lý',
+    GLOBAL_DRAG_OVERLAY_TITLE: 'Thả vào bất cứ đâu để thêm vào studio',
+    GLOBAL_DRAG_OVERLAY_SUBTITLE: 'Ảnh và thư mục sẽ xếp hàng xử lý cục bộ, không tải lên mạng',
+    PASTE_ADDED_TOAST: 'Đã thêm ảnh từ clipboard vào lô',
+    ENGINE_PILL_LABEL: 'Engine Cục Bộ',
+    ENGINE_PILL_GPU_READY: 'WebGPU Sẵn Sàng',
+    ENGINE_PILL_GPU_STANDARD: 'WebGPU Tiêu Chuẩn',
+    ENGINE_PILL_CPU_MODE: 'Chế Độ CPU WASM',
+    ENGINE_PILL_LOADING: 'Đang nạp AI…',
+    ENGINE_PILL_ERROR: 'Cần kiểm tra Engine',
+    ENGINE_DRAWER_TITLE: 'AI Cục Bộ & Hạ Tầng',
+    ENGINE_DRAWER_SUBTITLE: 'Mọi tác vụ suy luận và tách viền chạy riêng tư trên phần cứng của bạn',
+    ENGINE_MODEL_LABEL: 'Model AI',
+    ENGINE_MODEL_STATUS_LABEL: 'Bộ nhớ đệm Model',
+    ENGINE_MODEL_LAZY_NOTE: 'Tự động tải 1 lần ở ảnh đầu tiên và lưu bộ nhớ đệm cục bộ trong OPFS.',
+    ENGINE_PRELOAD_BTN: 'Tải sẵn ngay',
+    ENGINE_DIAGNOSTICS_TOGGLE: 'Thông số chẩn đoán runtime',
+    ENGINE_CAPABILITIES_LIMITS: 'Giới hạn thiết bị',
+    ENGINE_CLOSE_LABEL: 'Đóng bảng engine',
+    BATCH_ADD_IMAGES_BTN: 'Thêm ảnh',
+    BATCH_ADD_FOLDER_BTN: 'Thêm thư mục',
+    BATCH_FILTER_ALL: 'Tất cả',
+    BATCH_FILTER_READY: 'Hoàn tất',
+    BATCH_FILTER_REVIEW: 'Cần kiểm tra',
+    BATCH_FILTER_FAILED: 'Lỗi',
+    BATCH_FILTER_EMPTY: 'Không có ảnh nào khớp bộ lọc này.',
+    BATCH_FILTER_SHOW_ALL: 'Hiện tất cả ảnh',
+    BATCH_EXPORT_TOAST_TITLE: 'Xuất tệp thành công',
+    BATCH_EXPORT_DISMISS: 'Đóng thông báo',
+    BATCH_BACKDROP_LABEL: 'Nền soi',
+    BATCH_CARD_INSPECT_HINT: 'Bấm để soi viền',
+    BATCH_CARD_MODE_SOLID: 'Nền Solid',
+    BATCH_CARD_MODE_FALLBACK: 'Lùi về AI',
+    BATCH_EXPORTING_LABEL: 'Đang xuất…',
+    PRESET_CHIP_TRANSPARENT: 'PNG Trong Suốt',
+    PRESET_CHIP_ECOM_WHITE: 'Nền Trắng TMĐT',
+    PRESET_CHIP_SQUARE_1X1: 'Vuông 1:1',
+    PRESET_CHIP_PORTRAIT_4X5: 'Dọc 4:5',
+    PRESET_CUSTOMIZE_BTN: 'Tùy chỉnh',
+    PRESET_CUSTOMIZE_CLOSE: 'Xong',
+    PRESET_LABEL_SHORT: 'Xuất ảnh',
+    PRESET_JPG_QUALITY_LABEL: 'Chất lượng JPEG',
+    PRESET_INSTANT_BADGE: 'Tức thì · Không chạy lại AI',
+    MODAL_ZOOM_FIT: 'Vừa khung',
+    MODAL_ZOOM_100: '100%',
+    MODAL_ZOOM_IN: 'Phóng to',
+    MODAL_ZOOM_OUT: 'Thu nhỏ',
+    MODAL_SHORTCUTS_TITLE: 'Phím tắt',
+    COMPARE_RECUT_BTN: 'Chế độ tách',
+    COMPARE_RECUT_POPOVER_TITLE: 'Tách lại ảnh này',
+    COMPARE_SPLIT_HINT: 'Kéo thanh chia hoặc cuộn để phóng to',
+    COMPARE_KEY_HINT_ESC: 'Đóng',
+    COMPARE_KEY_HINT_RESET: 'Đặt lại góc nhìn',
+    BRUSH_PAN_HINT: 'Giữ Space hoặc kéo chuột giữa để di chuyển · Cuộn để phóng to',
+    BRUSH_SHORTCUT_SIZE: 'Cỡ cọ',
+    BRUSH_SHORTCUT_TOOLS: '1 Giữ · 2 Xóa · 3 Thông minh',
+    BRUSH_SHORTCUT_UNDO: 'Hoàn tác',
+    BRUSH_SHORTCUT_ORIGINAL: 'Giữ O xem ảnh gốc',
+    BRUSH_STROKE_APPLYING: 'Đang tinh chỉnh…',
+    FOOTER_LOCAL_NOTICE: '100% xử lý tại máy · Không upload',
   },
 };
+
+export const ALL_MESSAGE_KEYS: readonly MessageKey[] = Object.keys(DICTIONARY.en) as MessageKey[];
 
 export function detectInitialLocale(
   storage?: Pick<Storage, 'getItem'> | null,
