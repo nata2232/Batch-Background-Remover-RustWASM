@@ -570,6 +570,7 @@ fn flood_interior_hole_component(
     max_bg_chroma_u8: u8,
     remove_all_interior_holes: bool,
     is_light_bg: bool,
+    is_dark_bg: bool,
     scale: f32,
     hq: &mut Vec<u32>,
     interior_bg_pixels: &mut Vec<u32>,
@@ -721,6 +722,53 @@ fn flood_interior_hole_component(
         }
     }
 
+    // Dark-BG Thin Ink Crevice Guard: on pure/near-black backgrounds where `#000` is also the
+    // illustration ink color, protect narrow enclosed crevices (claw scale lines, petal outlines,
+    // flower center stamen pockets) when AI did NOT detect the surrounding object (`border_ai < 15`),
+    // while still cutting wide enclosed BG pockets & letter counters (`thick_norm >= 1.05`).
+    if should_cut && !remove_all_interior_holes && is_dark_bg {
+        let mut border_ai_sum = 0u64;
+        let mut border_ai_cnt = 0u64;
+        let mut perim_px = 0usize;
+        for &c_idx in hq.iter() {
+            let idx = c_idx as usize;
+            let y = idx / width;
+            let x = idx - y * width;
+            let mut touches_fg = false;
+            if y > 0 && state[idx - width] == STATE_FG {
+                touches_fg = true;
+                border_ai_sum += u64::from(coarse_alpha[idx - width]);
+                border_ai_cnt += 1;
+            }
+            if y + 1 < height && state[idx + width] == STATE_FG {
+                touches_fg = true;
+                border_ai_sum += u64::from(coarse_alpha[idx + width]);
+                border_ai_cnt += 1;
+            }
+            if x > 0 && state[idx - 1] == STATE_FG {
+                touches_fg = true;
+                border_ai_sum += u64::from(coarse_alpha[idx - 1]);
+                border_ai_cnt += 1;
+            }
+            if x + 1 < width && state[idx + 1] == STATE_FG {
+                touches_fg = true;
+                border_ai_sum += u64::from(coarse_alpha[idx + 1]);
+                border_ai_cnt += 1;
+            }
+            if touches_fg {
+                perim_px += 1;
+            }
+        }
+        let border_mean_ai = border_ai_sum / border_ai_cnt.max(1);
+        // Scale-invariant interior-to-perimeter ratio: `0.0` for 1-2px ink grooves at any scale
+        // (even `scale = 1.0`), growing linearly with physical slot thickness across 1K..6K.
+        let inner_px = comp_len.saturating_sub(perim_px) as f32;
+        let inner_thick_norm = (inner_px / perim_px.max(1) as f32) / scale;
+        if border_mean_ai < AI_HOLE_STRICT_MEAN_MAX && inner_thick_norm < 0.36 {
+            should_cut = false;
+        }
+    }
+
     if should_cut {
         for &c_idx in hq.iter() {
             state[c_idx as usize] = STATE_BG;
@@ -759,6 +807,7 @@ pub(super) fn detect_interior_holes(
     max_bg_chroma_u8: u8,
     remove_all_interior_holes: bool,
     is_light_bg: bool,
+    is_dark_bg: bool,
     scale: f32,
 ) -> Vec<u32> {
     let Some(n) = width.checked_mul(height) else {
@@ -805,6 +854,7 @@ pub(super) fn detect_interior_holes(
                     max_bg_chroma_u8,
                     true,
                     is_light_bg,
+                    is_dark_bg,
                     scale,
                     &mut hq,
                     &mut interior_bg_pixels,
@@ -846,6 +896,7 @@ pub(super) fn detect_interior_holes(
                             max_bg_chroma_u8,
                             false,
                             is_light_bg,
+                            is_dark_bg,
                             scale,
                             &mut hq,
                             &mut interior_bg_pixels,

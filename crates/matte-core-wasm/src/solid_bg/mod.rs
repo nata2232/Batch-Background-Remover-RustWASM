@@ -274,6 +274,7 @@ pub fn run_solid_graphic_matte_in_place(
             ),
         };
         let is_light_bg = bg_luma >= 180.0;
+        let is_dark_bg = bg_luma <= 24.0;
         let holes = detect_interior_holes(
             width,
             height,
@@ -286,6 +287,7 @@ pub fn run_solid_graphic_matte_in_place(
             max_bg_chroma_u8,
             cfg.remove_all_interior_holes,
             is_light_bg,
+            is_dark_bg,
             scale,
         );
         (shield, spans, holes)

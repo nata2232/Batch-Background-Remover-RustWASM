@@ -811,6 +811,122 @@ fn ai_tone_shield_protects_dark_crow_on_black_bg_and_white_garment_on_white_bg_w
 }
 
 #[test]
+fn preserves_thin_botanical_stems_ray_overshoot_and_dark_bg_ink_crevices() {
+    let w = 160usize;
+    let h = 160usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let ai_zero = vec![0u8; w * h];
+
+    // 1. Bright white daisy petal [250,250,250] directly touching a thin 3px-wide olive stem [68,58,50]
+    for y in 20..50 {
+        for x in 20..44 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+        }
+    }
+    for y in 50..85 {
+        for x in 30..33 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[68, 58, 50, 255]);
+        }
+    }
+
+    // 2. Bright leaf body [144,135,126] adjacent to a darker leaf vein [63,53,44] (ray overshoot `t > 1.0`)
+    for y in 20..44 {
+        for x in 65..82 {
+            let i = (y * w + x) * 4;
+            if x >= 76 {
+                rgba[i..i + 4].copy_from_slice(&[63, 53, 44, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[144, 135, 126, 255]);
+            }
+        }
+    }
+
+    // 3. Enclosed narrow 2px-wide black ink groove inside a brown flower / claw (`thick_norm < 0.77`)
+    //    vs wide enclosed 20x20 black letter counter (`thick_norm >= 1.5`)
+    for y in 95..125 {
+        for x in 20..56 {
+            let i = (y * w + x) * 4;
+            let in_narrow_groove = (109..111).contains(&y) && (26..50).contains(&x);
+            if !in_narrow_groove {
+                rgba[i..i + 4].copy_from_slice(&[120, 68, 54, 255]);
+            }
+        }
+    }
+    for y in 90..136 {
+        for x in 86..132 {
+            let i = (y * w + x) * 4;
+            let in_wide_counter = (100..126).contains(&y) && (96..122).contains(&x);
+            if !in_wide_counter {
+                rgba[i..i + 4].copy_from_slice(&[175, 165, 135, 255]);
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    let (out_rgba_h0, out_alpha_h0) = run_solid_graphic_matte(
+        &rgba,
+        &ai_zero,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+
+    assert!(
+        out_alpha_h0[70 * w + 31] >= 220,
+        "thin 3px olive stem attached to white daisy must stay solid, got alpha={}",
+        out_alpha_h0[70 * w + 31]
+    );
+    let leaf_i = (32 * w + 70) * 4;
+    assert_eq!(
+        out_alpha_h0[32 * w + 70],
+        255,
+        "bright leaf body next to darker vein must stay opaque (unclamped ray overshoot)"
+    );
+    assert!(
+        out_rgba_h0[leaf_i] < 200,
+        "bright leaf body must keep its olive RGB, not blow out to [255,255,255]: {:?}",
+        &out_rgba_h0[leaf_i..leaf_i + 4]
+    );
+    assert_eq!(
+        out_alpha_h0[110 * w + 38],
+        255,
+        "narrow enclosed black ink groove (holes=false, ai=0) must be preserved as ink"
+    );
+    assert_eq!(
+        out_alpha_h0[113 * w + 109],
+        0,
+        "wide enclosed black letter counter must still be cut cleanly when holes=false"
+    );
+
+    // When user explicitly enables `remove_all_interior_holes`, even narrow enclosed grooves are cut
+    let (_out_rgba_h1, out_alpha_h1) = run_solid_graphic_matte(
+        &rgba,
+        &ai_zero,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: true,
+        },
+    );
+    assert_eq!(
+        out_alpha_h1[110 * w + 38],
+        0,
+        "explicit remove_all_interior_holes=true must still remove narrow enclosed black pockets"
+    );
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;
