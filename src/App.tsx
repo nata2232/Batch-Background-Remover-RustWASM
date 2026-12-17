@@ -1031,15 +1031,15 @@ export function App() {
     <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Sticky 56px Glass Studio Header */}
       <header className="studio-glass-header sticky top-0 z-40 h-14">
-        <div className="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
+        <div className="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-2 px-3.5 sm:gap-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
             <LogoMark size={28} />
             <span className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)] sm:text-[15px]">
               {t('APP_TITLE', locale)}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
             <HardwareStatusBadge
               variant="popover"
               capabilities={capabilities}
@@ -1081,7 +1081,7 @@ export function App() {
               className="inline-flex min-h-[36px] cursor-pointer items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] font-semibold transition hover:border-[var(--border-strong)]"
             >
               <span
-                className="rounded-md px-2 py-1 transition"
+                className="rounded-md px-1.5 py-1 transition sm:px-2"
                 style={{
                   backgroundColor: locale === 'en' ? 'var(--bg-elevated)' : 'transparent',
                   color: locale === 'en' ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -1090,7 +1090,7 @@ export function App() {
                 EN
               </span>
               <span
-                className="rounded-md px-2 py-1 transition"
+                className="rounded-md px-1.5 py-1 transition sm:px-2"
                 style={{
                   backgroundColor: locale === 'vi' ? 'var(--bg-elevated)' : 'transparent',
                   color: locale === 'vi' ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -1244,8 +1244,6 @@ export function App() {
                 onInspectItem={(itemId) => void handleOpenCompare(itemId)}
                 onRefineItem={(itemId) => void handleOpenBrush(itemId)}
                 onQuickSolidRecut={(itemId) => void handleQuickSolidRecut(itemId)}
-                onAddFiles={handleFilesSelected}
-                addDisabled={!capabilities || isLoadingModel}
                 onDismissExportSummary={() => setLastExportSummary(null)}
               />
             )}

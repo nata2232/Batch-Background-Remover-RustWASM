@@ -55,6 +55,18 @@ function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+function splitModelLabel(label: string): { title: string; spec: string | null } {
+  const openIdx = label.indexOf('(');
+  const closeIdx = label.lastIndexOf(')');
+  if (openIdx > 0 && closeIdx > openIdx) {
+    return {
+      title: label.slice(0, openIdx).trim(),
+      spec: label.slice(openIdx + 1, closeIdx).trim(),
+    };
+  }
+  return { title: label, spec: null };
+}
+
 function getTierDescription(capabilities: HardwareCapabilities, locale: Locale): string {
   if (capabilities.tier === 'tier1_gpu_fast') {
     return t('TIER1_DESC', locale);
@@ -254,6 +266,18 @@ export function HardwareStatusBadge({
             ? t('ENGINE_PILL_GPU_STANDARD', locale)
             : t('ENGINE_PILL_CPU_MODE', locale);
 
+  const compactPillLabel = !capabilities
+    ? '…'
+    : modelErrorCode
+      ? 'AI'
+      : isLoadingModel
+        ? downloadProgress && downloadProgress.totalBytes > 0
+          ? `${downloadProgress.percent}%`
+          : 'AI…'
+        : capabilities.tier === 'tier3_cpu_fallback'
+          ? 'CPU'
+          : 'WebGPU';
+
   const modelReady = loadedModelId === selectedModel && !modelErrorCode;
   const progressPercent = modelReady
     ? 100
@@ -296,7 +320,7 @@ export function HardwareStatusBadge({
         aria-haspopup="dialog"
         title={capabilities ? t(capabilities.tier, locale) : t('STATE_CHECKING', locale)}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="inline-flex min-h-[36px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] sm:px-3"
+        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] sm:gap-2 sm:px-3"
         style={{
           borderColor: isOpen
             ? 'var(--accent-primary)'
@@ -316,7 +340,8 @@ export function HardwareStatusBadge({
             style={{ backgroundColor: tierColor }}
           />
         )}
-        <span className="studio-tabular max-w-[132px] truncate sm:max-w-none">{pillLabel}</span>
+        <span className="studio-tabular sm:hidden">{compactPillLabel}</span>
+        <span className="studio-tabular hidden sm:inline">{pillLabel}</span>
         <ChevronDown
           size={14}
           className={`text-[var(--text-muted)] transition-transform duration-150 ${
@@ -330,7 +355,7 @@ export function HardwareStatusBadge({
           id={popoverId}
           role="dialog"
           aria-label={t('ENGINE_DRAWER_TITLE', locale)}
-          className="studio-glass-panel animate-studio-scale-in fixed inset-x-3 top-16 z-50 rounded-2xl p-4 text-left sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-[410px]"
+          className="animate-studio-scale-in fixed inset-x-3 top-16 z-50 rounded-2xl border border-[var(--border-strong)] bg-[#131720]/[0.98] p-4 text-left shadow-[var(--shadow-studio-lg)] backdrop-blur-2xl sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-[440px]"
         >
           {/* Drawer Header */}
           <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
@@ -360,7 +385,7 @@ export function HardwareStatusBadge({
 
           <div className="studio-scroll mt-3.5 max-h-[calc(100vh-140px)] space-y-3.5 overflow-y-auto pr-0.5">
             {/* Hardware Tier & Device Limits */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 p-3">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
               {!capabilities ? (
                 <p className="font-mono-metrics flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <Loader2 size={14} className="animate-spin text-[var(--accent-primary)]" />
@@ -414,7 +439,7 @@ export function HardwareStatusBadge({
             </div>
 
             {/* AI Model Selection & OPFS Cache */}
-            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 p-3">
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                   {t('ENGINE_MODEL_LABEL', locale)}
@@ -427,7 +452,7 @@ export function HardwareStatusBadge({
               </div>
 
               <fieldset
-                className="grid grid-cols-1 gap-1.5 border-0 p-0 sm:grid-cols-2"
+                className="grid grid-cols-1 gap-2 border-0 p-0 sm:grid-cols-2"
                 aria-label={t('ENGINE_MODEL_LABEL', locale)}
               >
                 {(
@@ -437,24 +462,35 @@ export function HardwareStatusBadge({
                   ] as const
                 ).map(([modelId, labelKey]) => {
                   const active = selectedModel === modelId;
+                  const fullLabel = t(labelKey, locale);
+                  const { title, spec } = splitModelLabel(fullLabel);
                   return (
                     <button
                       key={modelId}
                       type="button"
                       disabled={disabled}
                       onClick={() => onSelectModel(modelId)}
-                      aria-label={t(labelKey, locale)}
+                      aria-label={fullLabel}
                       aria-pressed={active}
-                      className="flex min-h-[38px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+                      className="flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50"
                       style={{
                         borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
                         backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
                         color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
                     >
-                      <span className="leading-tight">{t(labelKey, locale)}</span>
+                      <span className="flex min-w-0 flex-col">
+                        <span className="text-xs font-semibold leading-tight text-[var(--text-primary)]">
+                          {title}
+                        </span>
+                        {spec && (
+                          <span className="font-mono-metrics mt-0.5 whitespace-nowrap text-[10px] leading-tight text-[var(--text-secondary)]">
+                            {spec}
+                          </span>
+                        )}
+                      </span>
                       {active && (
-                        <Check size={13} className="shrink-0 text-[var(--accent-primary)]" />
+                        <Check size={14} className="shrink-0 text-[var(--accent-primary)]" />
                       )}
                     </button>
                   );
@@ -564,7 +600,7 @@ export function HardwareStatusBadge({
 
             {/* Collapsible Runtime Diagnostics Accordion */}
             {diagnostics && (
-              <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90">
+              <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70">
                 <button
                   type="button"
                   data-testid="diagnostics-toggle-btn"
