@@ -1,4 +1,12 @@
-import { type PointerEvent, useEffect, useRef, useState, type WheelEvent } from 'react';
+import {
+  type PointerEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type WheelEvent,
+} from 'react';
 import { t } from '../core/i18n';
 import type {
   AutoModeReasonCode,
@@ -8,6 +16,19 @@ import type {
   MattingSettings,
   ResolvedMattingMode,
 } from '../core/types';
+import {
+  AlertTriangle,
+  Brush,
+  Download,
+  Loader2,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  SplitSquareHorizontal,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from './Icons';
 
 interface CompareViewportProps {
   locale: Locale;
@@ -26,10 +47,35 @@ interface CompareViewportProps {
   defaultSolidTolerance: number;
   defaultRemoveInteriorHoles: boolean;
   initialBackdrop: InspectBackdrop;
+  onBackdropChange?: (backdrop: InspectBackdrop) => void;
   onClose: () => void;
   onOpenBrush: () => void;
   onDownload: () => void;
   onReprocess: (settings: MattingSettings) => void;
+}
+
+const BACKDROP_OPTIONS = [
+  ['checker', 'BACKDROP_CHECKER', '1'],
+  ['black', 'BACKDROP_BLACK', '2'],
+  ['white', 'BACKDROP_WHITE', '3'],
+  ['neon', 'BACKDROP_NEON', '4'],
+] as const;
+
+const TOLERANCE_OPTIONS = [
+  [1.7, 'MATTING_TOLERANCE_TIGHT'],
+  [1.0, 'MATTING_TOLERANCE_BALANCED'],
+  [1.35, 'MATTING_TOLERANCE_STRONG'],
+] as const;
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true;
+  if (tag === 'INPUT') {
+    const type = (target as HTMLInputElement).type;
+    return type !== 'range' && type !== 'checkbox' && type !== 'button';
+  }
+  return false;
 }
 
 export function CompareViewport({
@@ -49,6 +95,7 @@ export function CompareViewport({
   defaultSolidTolerance,
   defaultRemoveInteriorHoles,
   initialBackdrop,
+  onBackdropChange,
   onClose,
   onOpenBrush,
   onDownload,
@@ -58,24 +105,101 @@ export function CompareViewport({
   const [splitPercent, setSplitPercent] = useState<number>(50);
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
   const [draftMode, setDraftMode] = useState<MattingMode>(currentMattingMode);
   const [draftTolerance, setDraftTolerance] = useState<number>(defaultSolidTolerance);
   const [draftRemoveHoles, setDraftRemoveHoles] = useState<boolean>(defaultRemoveInteriorHoles);
+  const [isTuningOpen, setIsTuningOpen] = useState<boolean>(false);
+
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const imageFrameRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingSplitRef = useRef<boolean>(false);
+  const tuningPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setBackdrop(initialBackdrop);
+  }, [initialBackdrop]);
 
   useEffect(() => {
     setDraftMode(currentMattingMode);
   }, [currentMattingMode]);
 
+  const selectBackdrop = useCallback(
+    (next: InspectBackdrop) => {
+      setBackdrop(next);
+      onBackdropChange?.(next);
+    },
+    [onBackdropChange],
+  );
+
+  const handleResetView = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setSplitPercent(50);
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
+  }, []);
+
+  // Close fine-tuning popover on outside pointer down
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
+    if (!isTuningOpen) return;
+    const onPointerDownOutside = (event: globalThis.PointerEvent) => {
+      if (
+        tuningPopoverRef.current &&
+        event.target instanceof Node &&
+        !tuningPopoverRef.current.contains(event.target)
+      ) {
+        setIsTuningOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDownOutside);
+    return () => window.removeEventListener('pointerdown', onPointerDownOutside);
+  }, [isTuningOpen]);
+
+  // Studio keyboard shortcuts: Esc close, 1-4 backdrops, +/- zoom, 0 reset
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (isTuningOpen) {
+          setIsTuningOpen(false);
+        } else {
+          onClose();
+        }
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey || isEditableTarget(event.target)) {
+        return;
+      }
+      if (event.key === '1') {
+        selectBackdrop('checker');
+      } else if (event.key === '2') {
+        selectBackdrop('black');
+      } else if (event.key === '3') {
+        selectBackdrop('white');
+      } else if (event.key === '4') {
+        selectBackdrop('neon');
+      } else if (event.key === '+' || event.key === '=') {
+        event.preventDefault();
+        handleZoomIn();
+      } else if (event.key === '-' || event.key === '_') {
+        event.preventDefault();
+        handleZoomOut();
+      } else if (event.key === '0') {
+        event.preventDefault();
+        handleResetView();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [handleResetView, handleZoomIn, handleZoomOut, isTuningOpen, onClose, selectBackdrop]);
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -83,9 +207,10 @@ export function CompareViewport({
     setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
   };
 
-  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (zoom <= 1) return;
+  const handleStagePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (zoom <= 1 && event.button !== 1) return;
     event.currentTarget.setPointerCapture(event.pointerId);
+    setIsPanning(true);
     dragStartRef.current = {
       x: event.clientX,
       y: event.clientY,
@@ -94,7 +219,7 @@ export function CompareViewport({
     };
   };
 
-  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+  const handleStagePointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const start = dragStartRef.current;
     if (!start) return;
     setPan({
@@ -103,15 +228,86 @@ export function CompareViewport({
     });
   };
 
-  const handlePointerUp = () => {
+  const handleStagePointerUp = () => {
     dragStartRef.current = null;
+    setIsPanning(false);
   };
 
-  const handleResetView = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setSplitPercent(50);
+  const updateSplitFromClientX = (clientX: number) => {
+    const frame = imageFrameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setSplitPercent(Math.round(Math.min(100, Math.max(0, pct))));
   };
+
+  const handleSplitPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    isDraggingSplitRef.current = true;
+    setIsDraggingSplit(true);
+    updateSplitFromClientX(event.clientX);
+  };
+
+  const handleSplitPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (!isDraggingSplitRef.current) return;
+    event.stopPropagation();
+    updateSplitFromClientX(event.clientX);
+  };
+
+  const handleSplitPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (!isDraggingSplitRef.current) return;
+    event.stopPropagation();
+    isDraggingSplitRef.current = false;
+    setIsDraggingSplit(false);
+  };
+
+  const handleSplitKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 1 : 5;
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setSplitPercent((prev) => Math.max(0, prev - step));
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setSplitPercent((prev) => Math.min(100, prev + step));
+    }
+  };
+
+  const handleSelectMode = (mode: MattingMode) => {
+    setDraftMode(mode);
+    if (currentMattingMode !== mode) {
+      onReprocess({
+        mode,
+        solidTolerance: draftTolerance,
+        removeInteriorHoles: draftRemoveHoles,
+      });
+    }
+  };
+
+  const handleSelectTolerance = (val: number) => {
+    setDraftMode('solid_graphic');
+    setDraftTolerance(val);
+    onReprocess({
+      mode: 'solid_graphic',
+      solidTolerance: val,
+      removeInteriorHoles: draftRemoveHoles,
+    });
+  };
+
+  const handleToggleRemoveHoles = (next: boolean) => {
+    setDraftMode('solid_graphic');
+    setDraftRemoveHoles(next);
+    onReprocess({
+      mode: 'solid_graphic',
+      solidTolerance: draftTolerance,
+      removeInteriorHoles: next,
+    });
+  };
+
+  const isSolidEffective =
+    draftMode === 'solid_graphic' ||
+    (draftMode === 'auto' && resolvedMattingMode === 'solid_graphic');
 
   const backdropStyle =
     backdrop === 'black'
@@ -122,184 +318,104 @@ export function CompareViewport({
           ? { backgroundColor: 'var(--inspect-neon)' }
           : undefined;
 
+  const inverseZoom = 1 / zoom;
+  const hasNotice =
+    !isReprocessing &&
+    (autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' ||
+      (solidBgDetected && currentMattingMode === 'photo_ai'));
+
   return (
     <div
       data-testid="compare-viewport-modal"
       role="dialog"
       aria-modal="true"
       aria-label={t('COMPARE_MODAL_TITLE', locale)}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+      className="animate-studio-fade-in fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--bg-canvas)]"
     >
-      <div className="flex h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
-        {/* Top bar */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              {t('COMPARE_MODAL_TITLE', locale)}
+      {/* Single Sleek Top Studio Header Bar (52px desktop) */}
+      <header className="studio-glass-header relative z-30 flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
+        {/* Left: File identity + dimensions + live Auto mode badge */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-primary)]">
+            <SplitSquareHorizontal size={15} />
+          </span>
+
+          <div className="flex min-w-0 items-center gap-2">
+            <h2
+              title={filename}
+              className="max-w-[130px] truncate text-xs font-semibold text-[var(--text-primary)] sm:max-w-[190px] xl:max-w-[260px]"
+            >
+              {filename}
             </h2>
-            <p className="font-mono-metrics text-xs text-[var(--text-secondary)]">
-              {filename} · {width}×{height} · {Math.round(zoom * 100)}%
-            </p>
+            {width > 0 && height > 0 && (
+              <span className="font-mono-metrics hidden shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/80 px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] sm:inline-flex">
+                {width} × {height}
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="compare-open-brush-btn"
-              disabled={isLoading}
-              onClick={onOpenBrush}
-              aria-label={t('COMPARE_OPEN_BRUSH_BTN', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+          {currentMattingMode === 'auto' && !isReprocessing && (
+            <span
+              data-testid="compare-auto-resolved-badge"
+              title={t(autoModeReason, locale)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                borderColor:
+                  resolvedMattingMode === 'solid_graphic'
+                    ? 'rgba(59, 130, 246, 0.4)'
+                    : 'rgba(16, 185, 129, 0.4)',
+                backgroundColor:
+                  resolvedMattingMode === 'solid_graphic'
+                    ? 'var(--accent-soft)'
+                    : 'var(--status-ok-soft)',
+                color:
+                  resolvedMattingMode === 'solid_graphic'
+                    ? 'var(--accent-primary)'
+                    : 'var(--status-ok)',
+              }}
             >
-              {t('COMPARE_OPEN_BRUSH_BTN', locale)}
-            </button>
-
-            <button
-              type="button"
-              data-testid="compare-download-btn"
-              disabled={isLoading || isDownloading}
-              onClick={onDownload}
-              aria-label={t('COMPARE_DOWNLOAD_BTN', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] disabled:opacity-50"
-            >
-              {t('COMPARE_DOWNLOAD_BTN', locale)}
-            </button>
-
-            <button
-              type="button"
-              data-testid="compare-close-btn"
-              onClick={onClose}
-              aria-label={t('COMPARE_CLOSE_BTN', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)]"
-            >
-              {t('COMPARE_CLOSE_BTN', locale)}
-            </button>
-          </div>
-        </header>
-
-        {/* Controls strip */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-5 py-2.5">
-          <fieldset
-            className="flex flex-wrap items-center gap-1.5 border-0 p-0"
-            aria-label="Inspect backdrop color"
-          >
-            {(
-              [
-                ['checker', 'BACKDROP_CHECKER'],
-                ['black', 'BACKDROP_BLACK'],
-                ['white', 'BACKDROP_WHITE'],
-                ['neon', 'BACKDROP_NEON'],
-              ] as const
-            ).map(([id, labelKey]) => (
-              <button
-                key={id}
-                type="button"
-                data-testid={`compare-backdrop-${id}`}
-                onClick={() => setBackdrop(id)}
-                aria-label={t(labelKey, locale)}
-                className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition"
-                style={{
-                  borderColor: backdrop === id ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                  backgroundColor: backdrop === id ? 'var(--accent-primary)' : 'var(--bg-surface)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                {t(labelKey, locale)}
-              </button>
-            ))}
-          </fieldset>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              data-testid="compare-zoom-out"
-              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-              aria-label="Zoom out"
-              className="font-mono-metrics min-h-[36px] min-w-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)]"
-            >
-              -
-            </button>
-            <span className="font-mono-metrics min-w-[46px] text-center text-xs text-[var(--text-primary)]">
-              {Math.round(zoom * 100)}%
+              <Sparkles size={11} />
+              {resolvedMattingMode === 'solid_graphic'
+                ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
+                : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
             </span>
-            <button
-              type="button"
-              data-testid="compare-zoom-in"
-              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
-              aria-label="Zoom in"
-              className="font-mono-metrics min-h-[36px] min-w-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)]"
-            >
-              +
-            </button>
-            <button
-              type="button"
-              data-testid="compare-zoom-reset"
-              onClick={handleResetView}
-              aria-label={t('COMPARE_ZOOM_RESET', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              {t('COMPARE_ZOOM_RESET', locale)}
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Instant Cutout Mode & Solid-BG Re-cut Strip */}
+        {/* Center: 1-Click Compact Mode Segmented Pill + Solid Fine-Tune Popover */}
         <div
+          ref={tuningPopoverRef}
           data-testid="compare-matting-bar"
-          className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2"
+          className="relative flex items-center gap-1.5"
         >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-              {t('MATTING_MODE_LABEL', locale)}:
-            </span>
+          <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 p-0.5">
             <button
               type="button"
               data-testid="compare-mode-auto"
               disabled={isReprocessing || isLoading}
-              onClick={() => {
-                setDraftMode('auto');
-                if (currentMattingMode !== 'auto') {
-                  onReprocess({
-                    mode: 'auto',
-                    solidTolerance: draftTolerance,
-                    removeInteriorHoles: draftRemoveHoles,
-                  });
-                }
-              }}
+              onClick={() => handleSelectMode('auto')}
               aria-label={t('MATTING_MODE_AUTO', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              aria-pressed={draftMode === 'auto'}
+              className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
-                borderColor:
-                  draftMode === 'auto' ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                backgroundColor:
-                  draftMode === 'auto' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
+                backgroundColor: draftMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
+                color: draftMode === 'auto' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
               {t('MATTING_MODE_AUTO', locale)}
             </button>
+
             <button
               type="button"
               data-testid="compare-mode-photo"
               disabled={isReprocessing || isLoading}
-              onClick={() => {
-                setDraftMode('photo_ai');
-                if (currentMattingMode !== 'photo_ai') {
-                  onReprocess({
-                    mode: 'photo_ai',
-                    solidTolerance: draftTolerance,
-                    removeInteriorHoles: draftRemoveHoles,
-                  });
-                }
-              }}
+              onClick={() => handleSelectMode('photo_ai')}
               aria-label={t('MATTING_MODE_PHOTO_AI', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              aria-pressed={draftMode === 'photo_ai'}
+              className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
-                borderColor:
-                  draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                backgroundColor:
-                  draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
+                backgroundColor: draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'transparent',
+                color: draftMode === 'photo_ai' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
               {t('MATTING_MODE_PHOTO_AI', locale)}
@@ -309,165 +425,228 @@ export function CompareViewport({
               type="button"
               data-testid="compare-mode-solid"
               disabled={isReprocessing || isLoading}
-              onClick={() => {
-                setDraftMode('solid_graphic');
-                if (currentMattingMode !== 'solid_graphic') {
-                  onReprocess({
-                    mode: 'solid_graphic',
-                    solidTolerance: draftTolerance,
-                    removeInteriorHoles: draftRemoveHoles,
-                  });
-                }
-              }}
+              onClick={() => handleSelectMode('solid_graphic')}
               aria-label={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
-              className="min-h-[36px] cursor-pointer rounded-md border px-2.5 text-[11px] font-semibold transition disabled:opacity-50"
+              title={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+              aria-pressed={draftMode === 'solid_graphic'}
+              className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
-                borderColor:
-                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'var(--border-subtle)',
                 backgroundColor:
-                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
+                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'transparent',
+                color: draftMode === 'solid_graphic' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
-              {t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+              {t('BATCH_CARD_MODE_SOLID', locale)}
             </button>
-
-            {currentMattingMode === 'auto' && !isReprocessing && (
-              <span
-                data-testid="compare-auto-resolved-badge"
-                title={t(autoModeReason, locale)}
-                className="rounded-md border px-2 py-1 text-[11px] font-medium"
-                style={{
-                  borderColor:
-                    resolvedMattingMode === 'solid_graphic'
-                      ? 'rgba(59, 130, 246, 0.4)'
-                      : 'rgba(16, 185, 129, 0.4)',
-                  backgroundColor:
-                    resolvedMattingMode === 'solid_graphic'
-                      ? 'rgba(59, 130, 246, 0.12)'
-                      : 'rgba(16, 185, 129, 0.12)',
-                  color:
-                    resolvedMattingMode === 'solid_graphic'
-                      ? 'var(--accent-primary)'
-                      : 'var(--status-ok)',
-                }}
-              >
-                {resolvedMattingMode === 'solid_graphic'
-                  ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
-                  : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
-              </span>
-            )}
-
-            {autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' && !isReprocessing && (
-              <span
-                data-testid="compare-solid-fallback-notice"
-                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1 text-[11px] text-[var(--status-warn)]"
-              >
-                {t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
-              </span>
-            )}
-
-            {solidBgDetected && currentMattingMode === 'photo_ai' && !isReprocessing && (
-              <span
-                data-testid="compare-solid-tip"
-                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn)]/10 px-2 py-1 text-[11px] text-[var(--status-warn)]"
-              >
-                {t('MATTING_SOLID_DETECTED_TIP', locale)}
-              </span>
-            )}
           </div>
 
-          {(draftMode === 'solid_graphic' ||
-            (draftMode === 'auto' && resolvedMattingMode === 'solid_graphic')) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {(
-                [
-                  [1.0, 'MATTING_TOLERANCE_BALANCED'],
-                  [1.35, 'MATTING_TOLERANCE_STRONG'],
-                  [1.7, 'MATTING_TOLERANCE_TIGHT'],
-                ] as const
-              ).map(([val, key]) => {
-                const active = Math.abs(draftTolerance - val) < 0.05;
-                return (
-                  <button
-                    key={val}
-                    type="button"
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => setIsTuningOpen((prev) => !prev)}
+            aria-label={t('COMPARE_RECUT_BTN', locale)}
+            aria-expanded={isTuningOpen}
+            title={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
+            className="relative inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border px-2 text-xs font-medium transition disabled:opacity-50"
+            style={{
+              borderColor:
+                isTuningOpen || isSolidEffective ? 'var(--accent-primary)' : 'var(--border-subtle)',
+              backgroundColor: isTuningOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+              color:
+                isTuningOpen || isSolidEffective ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
+          >
+            <SlidersHorizontal size={15} />
+            {isSolidEffective && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]"
+              />
+            )}
+          </button>
+
+          {/* Floating Glass Fine-Tuning Popover for Solid / Graphic BG Recut */}
+          {isTuningOpen && (
+            <section
+              aria-label={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
+              className="studio-glass-panel animate-studio-scale-in fixed top-[60px] left-1/2 z-40 w-[300px] max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-xl p-3.5 sm:absolute sm:top-[calc(100%+8px)] sm:right-0 sm:left-auto sm:translate-x-0"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+                <div>
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('COMPARE_RECUT_POPOVER_TITLE', locale)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                    {t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsTuningOpen(false)}
+                  aria-label={t('COMPARE_CLOSE_BTN', locale)}
+                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-3">
+                <div>
+                  <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t('MATTING_TOLERANCE_LABEL', locale)}
+                  </p>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {TOLERANCE_OPTIONS.map(([val, key]) => {
+                      const active = Math.abs(draftTolerance - val) < 0.05;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          disabled={isReprocessing || isLoading}
+                          onClick={() => handleSelectTolerance(val)}
+                          aria-label={t(key, locale)}
+                          aria-pressed={active}
+                          className="min-h-[36px] cursor-pointer rounded-lg border px-2 text-[11px] font-semibold transition disabled:opacity-50"
+                          style={{
+                            borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                            backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          {t(key, locale)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]">
+                  <input
+                    type="checkbox"
                     disabled={isReprocessing || isLoading}
-                    onClick={() => {
-                      setDraftMode('solid_graphic');
-                      setDraftTolerance(val);
-                      onReprocess({
-                        mode: 'solid_graphic',
-                        solidTolerance: val,
-                        removeInteriorHoles: draftRemoveHoles,
-                      });
-                    }}
-                    aria-label={t(key, locale)}
-                    className="min-h-[36px] cursor-pointer rounded-md border px-2 text-[11px] font-semibold transition disabled:opacity-50"
-                    style={{
-                      borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                      backgroundColor: active ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    {t(key, locale)}
-                  </button>
-                );
-              })}
+                    checked={draftRemoveHoles}
+                    onChange={(e) => handleToggleRemoveHoles(e.target.checked)}
+                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-primary)]"
+                  />
+                  <span>{t('MATTING_REMOVE_INNER_HOLES', locale)}</span>
+                </label>
 
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  disabled={isReprocessing || isLoading}
-                  checked={draftRemoveHoles}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setDraftMode('solid_graphic');
-                    setDraftRemoveHoles(next);
-                    onReprocess({
-                      mode: 'solid_graphic',
-                      solidTolerance: draftTolerance,
-                      removeInteriorHoles: next,
-                    });
-                  }}
-                />
-                {t('MATTING_REMOVE_INNER_HOLES', locale)}
-              </label>
-
-              {isReprocessing && (
-                <span className="font-mono-metrics text-[11px] text-[var(--accent-primary)]">
-                  {t('MATTING_RECUTTING', locale)}
-                </span>
-              )}
-            </div>
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  {t('MATTING_SOLID_HINT', locale)}
+                </p>
+              </div>
+            </section>
           )}
         </div>
 
-        {/* Main Interactive Stage */}
+        {/* Right: Refine with Brush + Download + Close */}
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            data-testid="compare-open-brush-btn"
+            disabled={isLoading}
+            onClick={onOpenBrush}
+            aria-label={t('COMPARE_OPEN_BRUSH_BTN', locale)}
+            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Brush size={14} className="text-[var(--accent-primary)]" />
+            <span>{t('COMPARE_OPEN_BRUSH_BTN', locale)}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="compare-download-btn"
+            disabled={isLoading || isDownloading}
+            onClick={onDownload}
+            aria-label={t('COMPARE_DOWNLOAD_BTN', locale)}
+            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isDownloading ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Download size={14} />
+            )}
+            <span>{t('COMPARE_DOWNLOAD_BTN', locale)}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="compare-close-btn"
+            onClick={onClose}
+            aria-label={t('COMPARE_CLOSE_BTN', locale)}
+            title={`${t('COMPARE_CLOSE_BTN', locale)} (Esc)`}
+            className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)]"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Workspace Area: Edge-to-Edge Lightbox Stage + Floating Bottom Studio Dock */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           data-testid="compare-stage"
           onWheel={handleWheel}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          className={`relative flex flex-1 items-center justify-center overflow-hidden select-none ${
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUp}
+          onPointerCancel={handleStagePointerUp}
+          className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none ${
             backdrop === 'checker' ? 'bg-inspect-checker' : ''
           }`}
           style={{
             ...backdropStyle,
-            cursor: zoom > 1 ? 'grab' : 'default',
+            cursor: isPanning ? 'grabbing' : zoom > 1 ? 'grab' : 'default',
           }}
         >
+          {/* Floating Corner Original / Cutout Labels */}
+          <span className="pointer-events-none absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-glass-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] backdrop-blur-md">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-secondary)]" />
+            {t('COMPARE_BEFORE_LABEL', locale)}
+          </span>
+
+          <span className="pointer-events-none absolute top-3 right-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-glass-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--status-ok)] backdrop-blur-md">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
+            {t('COMPARE_AFTER_LABEL', locale)}
+          </span>
+
+          {/* Contextual Top-Center Floating Notices (Auto-fallback / Solid-BG Tip) */}
+          {hasNotice && (
+            <div className="pointer-events-none absolute top-12 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 sm:top-3 sm:max-w-[calc(100%-210px)]">
+              {autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' && (
+                <span
+                  data-testid="compare-solid-fallback-notice"
+                  className="studio-glass-panel inline-flex items-center gap-1.5 rounded-full border-[var(--status-warn)]/50 px-3 py-1 text-[11px] font-medium text-[var(--status-warn)]"
+                >
+                  <AlertTriangle size={13} />
+                  {t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
+                </span>
+              )}
+
+              {solidBgDetected && currentMattingMode === 'photo_ai' && (
+                <span
+                  data-testid="compare-solid-tip"
+                  className="studio-glass-panel inline-flex items-center gap-1.5 rounded-full border-[var(--status-warn)]/50 px-3 py-1 text-[11px] font-medium text-[var(--status-warn)]"
+                >
+                  <Sparkles size={13} />
+                  {t('MATTING_SOLID_DETECTED_TIP', locale)}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Full-Resolution Split Image Viewport */}
           {isLoading || !cutoutUrl ? (
-            <p className="rounded-lg bg-[#0B0D12]/80 px-4 py-2 text-xs font-medium text-[var(--text-primary)]">
-              {t('COMPARE_LOADING', locale)}
-            </p>
+            <div className="studio-glass-panel inline-flex items-center gap-2.5 rounded-xl px-4 py-3 text-xs font-medium text-[var(--text-primary)]">
+              <Loader2 size={16} className="animate-spin text-[var(--accent-primary)]" />
+              <span>{t('COMPARE_LOADING', locale)}</span>
+            </div>
           ) : (
             <div
-              className="relative max-h-[72vh] max-w-[92%] overflow-hidden"
+              ref={imageFrameRef}
+              className="relative"
               style={{
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
                 transformOrigin: 'center center',
               }}
             >
@@ -477,7 +656,7 @@ export function CompareViewport({
                 src={cutoutUrl}
                 alt={t('COMPARE_AFTER_LABEL', locale)}
                 draggable={false}
-                className="block max-h-[72vh] max-w-full object-contain"
+                className="block h-auto w-auto max-h-[60dvh] max-w-[94vw] object-contain md:max-h-[calc(100dvh-148px)]"
               />
 
               {/* Before: Original Image clipped to splitPercent */}
@@ -494,44 +673,200 @@ export function CompareViewport({
                 />
               )}
 
-              {/* Split divider line */}
+              {/* Interactive Vertical Split Divider & Circular Studio Grip */}
               <div
-                className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow-[0_0_8px_rgba(0,0,0,0.85)]"
+                role="slider"
+                tabIndex={0}
+                aria-label={t('COMPARE_SPLIT_HINT', locale)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={splitPercent}
+                onPointerDown={handleSplitPointerDown}
+                onPointerMove={handleSplitPointerMove}
+                onPointerUp={handleSplitPointerUp}
+                onPointerCancel={handleSplitPointerUp}
+                onKeyDown={handleSplitKeyDown}
+                className="group absolute inset-y-0 z-10 w-8 -translate-x-1/2 cursor-ew-resize touch-none outline-none"
                 style={{ left: `${splitPercent}%` }}
-              />
+              >
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-white/95"
+                  style={{
+                    transform: `translateX(-50%) scaleX(${inverseZoom})`,
+                    boxShadow: '0 0 0 1px rgba(0,0,0,0.45), 0 0 10px rgba(0,0,0,0.85)',
+                  }}
+                />
+
+                <div
+                  className="pointer-events-none absolute top-1/2 left-1/2 flex h-9 w-9 items-center justify-center rounded-full border border-white/85 bg-[#0B0D12]/85 text-white shadow-[0_6px_20px_rgba(0,0,0,0.65)] backdrop-blur-md transition-colors group-hover:border-[var(--accent-primary)] group-focus-visible:ring-2 group-focus-visible:ring-[var(--accent-primary)]"
+                  style={{
+                    transform: `translate(-50%, -50%) scale(${inverseZoom * (isDraggingSplit ? 1.08 : 1)})`,
+                  }}
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                    focusable="false"
+                  >
+                    <path
+                      d="M5.5 4.5L2.5 8L5.5 11.5M10.5 4.5L13.5 8L10.5 11.5"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </div>
+              </div>
             </div>
           )}
 
-          {/* Corner labels */}
-          <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-[#0B0D12]/80 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)]">
-            {t('COMPARE_BEFORE_LABEL', locale)}
-          </span>
-          <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-[#0B0D12]/80 px-2.5 py-1 text-[11px] font-semibold text-[var(--status-ok)]">
-            {t('COMPARE_AFTER_LABEL', locale)}
-          </span>
+          {/* Frosted Reprocessing Overlay */}
+          {isReprocessing && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-[var(--bg-canvas)]/55 backdrop-blur-[3px]">
+              <div className="studio-glass-panel inline-flex items-center gap-2.5 rounded-full px-4 py-2 text-xs font-semibold text-[var(--text-primary)]">
+                <Loader2 size={15} className="animate-spin text-[var(--accent-primary)]" />
+                <span>{t('MATTING_RECUTTING', locale)}</span>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Bottom Before / After Split Slider */}
-        <footer className="flex items-center gap-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
-          <span className="text-xs font-semibold text-[var(--text-secondary)]">
-            {t('COMPARE_BEFORE_LABEL', locale)}
-          </span>
-          <input
-            data-testid="compare-split-slider"
-            type="range"
-            min={0}
-            max={100}
-            value={splitPercent}
-            aria-label="Before and after split slider"
-            onChange={(e) => setSplitPercent(Number.parseInt(e.target.value, 10))}
-            className="w-full accent-[var(--accent-primary)]"
-          />
-          <span className="font-mono-metrics min-w-[38px] text-right text-xs text-[var(--text-primary)]">
-            {splitPercent}%
-          </span>
-          <span className="text-xs font-semibold text-[var(--status-ok)]">
-            {t('COMPARE_AFTER_LABEL', locale)}
-          </span>
+        {/* Floating Bottom Glass Studio Dock (docked bar on < md, floating pill on >= md) */}
+        <footer className="z-20 shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-3 py-2 backdrop-blur-md md:pointer-events-auto md:absolute md:bottom-4 md:left-1/2 md:max-w-[calc(100vw-32px)] md:-translate-x-1/2 md:rounded-2xl md:border md:px-3.5 md:py-2 md:shadow-[var(--shadow-studio-lg)]">
+          <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
+            {/* Before / After Split Slider */}
+            <div className="flex items-center gap-2">
+              <span className="hidden text-[11px] font-medium text-[var(--text-secondary)] sm:inline">
+                {t('COMPARE_BEFORE_LABEL', locale)}
+              </span>
+              <input
+                data-testid="compare-split-slider"
+                type="range"
+                min={0}
+                max={100}
+                value={splitPercent}
+                aria-label={t('COMPARE_SPLIT_HINT', locale)}
+                onChange={(e) => setSplitPercent(Number.parseInt(e.target.value, 10))}
+                className="studio-range w-24 sm:w-28"
+              />
+              <span className="font-mono-metrics min-w-[34px] text-right text-[11px] font-semibold text-[var(--text-primary)]">
+                {splitPercent}%
+              </span>
+              <span className="hidden text-[11px] font-medium text-[var(--status-ok)] sm:inline">
+                {t('COMPARE_AFTER_LABEL', locale)}
+              </span>
+            </div>
+
+            <span
+              aria-hidden="true"
+              className="hidden h-5 w-px bg-[var(--border-subtle)] sm:block"
+            />
+
+            {/* Backdrop Swatch Pills */}
+            <fieldset
+              className="flex items-center gap-1 border-0 p-0"
+              aria-label={t('BATCH_BACKDROP_LABEL', locale)}
+            >
+              {BACKDROP_OPTIONS.map(([id, labelKey, shortcut]) => {
+                const active = backdrop === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`compare-backdrop-${id}`}
+                    onClick={() => selectBackdrop(id)}
+                    aria-label={t(labelKey, locale)}
+                    aria-pressed={active}
+                    title={`${t(labelKey, locale)} (${shortcut})`}
+                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold transition"
+                    style={{
+                      borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-3.5 w-3.5 shrink-0 rounded-full border border-white/25 ${
+                        id === 'checker' ? 'bg-inspect-checker-sm' : ''
+                      }`}
+                      style={
+                        id === 'black'
+                          ? { backgroundColor: 'var(--inspect-black)' }
+                          : id === 'white'
+                            ? { backgroundColor: 'var(--inspect-white)' }
+                            : id === 'neon'
+                              ? { backgroundColor: 'var(--inspect-neon)' }
+                              : undefined
+                      }
+                    />
+                    <span className="hidden sm:inline">{t(labelKey, locale)}</span>
+                  </button>
+                );
+              })}
+            </fieldset>
+
+            <span
+              aria-hidden="true"
+              className="hidden h-5 w-px bg-[var(--border-subtle)] sm:block"
+            />
+
+            {/* Zoom Controls */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="compare-zoom-out"
+                onClick={handleZoomOut}
+                aria-label={t('MODAL_ZOOM_OUT', locale)}
+                title={`${t('MODAL_ZOOM_OUT', locale)} (-)`}
+                className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+              >
+                <ZoomOut size={14} />
+              </button>
+
+              <span className="font-mono-metrics min-w-[44px] text-center text-xs font-semibold text-[var(--text-primary)]">
+                {Math.round(zoom * 100)}%
+              </span>
+
+              <button
+                type="button"
+                data-testid="compare-zoom-in"
+                onClick={handleZoomIn}
+                aria-label={t('MODAL_ZOOM_IN', locale)}
+                title={`${t('MODAL_ZOOM_IN', locale)} (+)`}
+                className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+              >
+                <ZoomIn size={14} />
+              </button>
+
+              <button
+                type="button"
+                data-testid="compare-zoom-reset"
+                onClick={handleResetView}
+                aria-label={t('COMPARE_ZOOM_RESET', locale)}
+                title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw size={13} />
+                <span>{t('MODAL_ZOOM_FIT', locale)}</span>
+              </button>
+            </div>
+
+            {/* Subtle Keyboard Hint Chip */}
+            <div
+              title={t('MODAL_SHORTCUTS_TITLE', locale)}
+              className="hidden items-center gap-1 border-l border-[var(--border-subtle)] pl-2.5 xl:flex"
+            >
+              <kbd className="studio-kbd">Esc</kbd>
+              <kbd className="studio-kbd">1-4</kbd>
+              <kbd className="studio-kbd">+/-</kbd>
+              <kbd className="studio-kbd">0</kbd>
+            </div>
+          </div>
         </footer>
       </div>
     </div>
