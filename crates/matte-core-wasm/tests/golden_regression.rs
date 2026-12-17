@@ -21,7 +21,7 @@ fn default_auto_cfg() -> SolidBgConfig {
 
 fn fill_solid(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = rgb[0];
         px[1] = rgb[1];
         px[2] = rgb[2];
