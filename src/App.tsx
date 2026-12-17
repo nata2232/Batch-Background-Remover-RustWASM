@@ -1,12 +1,4 @@
-import {
-  type ComponentProps,
-  type ComponentType,
-  type DragEvent as ReactDragEvent,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import { type DragEvent as ReactDragEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { BatchDropzone } from './components/BatchDropzone';
 import { BatchQueueGrid } from './components/BatchQueueGrid';
 import { BrushRefineModal, type BrushSessionMeta } from './components/BrushRefineModal';
@@ -15,6 +7,7 @@ import { ExportPresetToolbar } from './components/ExportPresetToolbar';
 import { HardwareStatusBadge } from './components/HardwareStatusBadge';
 import {
   AlertCircle,
+  AlertTriangle,
   Clipboard,
   ExternalLink,
   Layers,
@@ -27,8 +20,10 @@ import {
   X,
 } from './components/Icons';
 import { RecoveryBanner } from './components/RecoveryBanner';
+import { StudioErrorBoundary } from './components/StudioErrorBoundary';
 import { BatchOrchestrator } from './core/batchOrchestrator';
 import { brushBufferStore } from './core/brushBufferStore';
+import { extractDroppedFiles, hasDraggedFiles, isSupportedImageFile } from './core/fileDrop';
 import { probeHardware } from './core/hardwareProbe';
 import { detectInitialLocale, persistLocale, t } from './core/i18n';
 import { InferenceBridge } from './core/inferenceBridge';
@@ -60,39 +55,7 @@ import { DEFAULT_TRANSPARENT_PNG_PRESET, exportBatchItems } from './core/zipExpo
 import { useModelLoader } from './hooks/useModelLoader';
 
 const RUNTIME_ASSET_CONFIG = getRuntimeAssetConfig();
-
-// Shared Wave 2 optional prop contracts (zero-runtime-overhead typed views compatible before & after merge)
-const StudioBatchDropzone: ComponentType<
-  ComponentProps<typeof BatchDropzone> & {
-    variant?: 'hero' | 'compact';
-  }
-> = BatchDropzone;
-
-const StudioExportPresetToolbar: ComponentType<
-  ComponentProps<typeof ExportPresetToolbar> & {
-    compact?: boolean;
-  }
-> = ExportPresetToolbar;
-
-const StudioBatchQueueGrid: ComponentType<
-  ComponentProps<typeof BatchQueueGrid> & {
-    onAddFiles?: (files: File[]) => void;
-    addDisabled?: boolean;
-    onDismissExportSummary?: () => void;
-  }
-> = BatchQueueGrid;
-
-const StudioCompareViewport: ComponentType<
-  ComponentProps<typeof CompareViewport> & {
-    onBackdropChange?: (backdrop: InspectBackdrop) => void;
-  }
-> = CompareViewport;
-
-const StudioBrushRefineModal: ComponentType<
-  ComponentProps<typeof BrushRefineModal> & {
-    onBackdropChange?: (backdrop: InspectBackdrop) => void;
-  }
-> = BrushRefineModal;
+const COMPARE_MAX_DIRECT_EDGE_PX = 4096;
 
 interface LastExportSummary {
   filename: string;
@@ -126,83 +89,43 @@ interface BrushModalState {
   isSaving: boolean;
 }
 
-interface FileSystemEntryLike {
-  isFile: boolean;
-  isDirectory: boolean;
-  name: string;
-  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
-  createReader?: () => {
-    readEntries: (
-      success: (entries: FileSystemEntryLike[]) => void,
-      error?: (err: unknown) => void,
-    ) => void;
-  };
-}
+type PreviewableOpticalBridge = OpticalBridge & {
+  renderOriginalPreview?: (params: { file: File; maxLongEdgePx: number }) => Promise<{
+    previewBuffer: ArrayBuffer;
+    mimeType: 'image/png' | 'image/jpeg';
+    width: number;
+    height: number;
+  }>;
+};
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
-  if (!dataTransfer?.types) return false;
-  return Array.from(dataTransfer.types).includes('Files');
+function isHeicLikeFile(file: File): boolean {
+  const mime = file.type.toLowerCase();
+  if (
+    mime === 'image/heic' ||
+    mime === 'image/heif' ||
+    mime === 'image/heic-sequence' ||
+    mime === 'image/heif-sequence'
+  ) {
+    return true;
+  }
+  return /\.(heic|heif)$/i.test(file.name);
 }
 
-async function readEntryRecursively(entry: FileSystemEntryLike, out: File[]): Promise<void> {
-  if (entry.isFile && typeof entry.file === 'function') {
-    await new Promise<void>((resolve) => {
-      entry.file?.(
-        (file) => {
-          out.push(file);
-          resolve();
-        },
-        () => resolve(),
-      );
-    });
-    return;
+function isEditablePasteTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+    return true;
   }
-
-  if (entry.isDirectory && typeof entry.createReader === 'function') {
-    const reader = entry.createReader();
-    while (true) {
-      const batch = await new Promise<FileSystemEntryLike[]>((resolve) => {
-        reader.readEntries(
-          (entries) => resolve(entries),
-          () => resolve([]),
-        );
-      });
-      if (batch.length === 0) break;
-      for (const child of batch) {
-        await readEntryRecursively(child, out);
-      }
-    }
+  if (tag === 'INPUT') {
+    const type = (target as HTMLInputElement).type;
+    return type !== 'checkbox' && type !== 'radio' && type !== 'button' && type !== 'range';
   }
-}
-
-async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = dataTransfer.items;
-  if (items && items.length > 0) {
-    const entries: FileSystemEntryLike[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i] as DataTransferItem & {
-        webkitGetAsEntry?: () => FileSystemEntryLike | null;
-      };
-      const entry = item.webkitGetAsEntry?.();
-      if (entry) {
-        entries.push(entry);
-      }
-    }
-    if (entries.length > 0) {
-      const collected: File[] = [];
-      for (const entry of entries) {
-        await readEntryRecursively(entry, collected);
-      }
-      if (collected.length > 0) {
-        return collected;
-      }
-    }
-  }
-  return Array.from(dataTransfer.files);
+  return false;
 }
 
 export function App() {
@@ -227,9 +150,11 @@ export function App() {
 
   const [compareModal, setCompareModal] = useState<CompareModalState | null>(null);
   const [brushModal, setBrushModal] = useState<BrushModalState | null>(null);
+  const [brushHasUnsavedEdits, setBrushHasUnsavedEdits] = useState<boolean>(false);
 
   const [isGlobalDragging, setIsGlobalDragging] = useState<boolean>(false);
   const [pasteToastCount, setPasteToastCount] = useState<number>(0);
+  const [pasteUnsupportedToast, setPasteUnsupportedToast] = useState<boolean>(false);
 
   const inferenceBridgeRef = useRef<InferenceBridge | null>(null);
   const opticalBridgeRef = useRef<OpticalBridge | null>(null);
@@ -238,8 +163,12 @@ export function App() {
   const enablePass2Ref = useRef<boolean>(true);
   const preserveAlphaRef = useRef<boolean>(true);
   const mattingSettingsRef = useRef<MattingSettings>(mattingSettings);
+  const exportPresetRef = useRef<ExportPreset>(exportPreset);
   const compareUrlsRef = useRef<string[]>([]);
+  const compareReqIdRef = useRef<number>(0);
+  const brushReqIdRef = useRef<number>(0);
   const pasteToastTimerRef = useRef<number | null>(null);
+  const pasteUnsupportedTimerRef = useRef<number | null>(null);
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
@@ -266,6 +195,10 @@ export function App() {
     capabilitiesRef,
   });
 
+  useEffect(() => {
+    exportPresetRef.current = exportPreset;
+  }, [exportPreset]);
+
   const revokeCompareUrls = useCallback(() => {
     for (const url of compareUrlsRef.current) {
       URL.revokeObjectURL(url);
@@ -281,15 +214,38 @@ export function App() {
     setPasteToastCount(0);
   }, []);
 
-  const showPasteToast = useCallback((count: number) => {
-    if (pasteToastTimerRef.current !== null) {
-      window.clearTimeout(pasteToastTimerRef.current);
+  const dismissPasteUnsupportedToast = useCallback(() => {
+    if (pasteUnsupportedTimerRef.current !== null) {
+      window.clearTimeout(pasteUnsupportedTimerRef.current);
+      pasteUnsupportedTimerRef.current = null;
     }
-    setPasteToastCount(count);
-    pasteToastTimerRef.current = window.setTimeout(() => {
-      pasteToastTimerRef.current = null;
-      setPasteToastCount(0);
-    }, 3200);
+    setPasteUnsupportedToast(false);
+  }, []);
+
+  const showPasteToast = useCallback(
+    (count: number) => {
+      dismissPasteUnsupportedToast();
+      if (pasteToastTimerRef.current !== null) {
+        window.clearTimeout(pasteToastTimerRef.current);
+      }
+      setPasteToastCount((prev) => prev + count);
+      pasteToastTimerRef.current = window.setTimeout(() => {
+        pasteToastTimerRef.current = null;
+        setPasteToastCount(0);
+      }, 3200);
+    },
+    [dismissPasteUnsupportedToast],
+  );
+
+  const showPasteUnsupportedToast = useCallback(() => {
+    if (pasteUnsupportedTimerRef.current !== null) {
+      window.clearTimeout(pasteUnsupportedTimerRef.current);
+    }
+    setPasteUnsupportedToast(true);
+    pasteUnsupportedTimerRef.current = window.setTimeout(() => {
+      pasteUnsupportedTimerRef.current = null;
+      setPasteUnsupportedToast(false);
+    }, 3600);
   }, []);
 
   useEffect(() => {
@@ -356,7 +312,10 @@ export function App() {
 
     return () => {
       active = false;
+      compareReqIdRef.current += 1;
+      brushReqIdRef.current += 1;
       dismissPasteToast();
+      dismissPasteUnsupportedToast();
       revokeCompareUrls();
       brushBufferStore.clear();
       unsubscribe();
@@ -369,6 +328,7 @@ export function App() {
     };
   }, [
     dismissPasteToast,
+    dismissPasteUnsupportedToast,
     ensureModelLoaded,
     revokeCompareUrls,
     selectedModelRef,
@@ -404,28 +364,55 @@ export function App() {
   const handleFilesSelected = useCallback((files: File[]) => {
     if (files.length === 0) return;
     setExportErrorCode(null);
-    void orchestratorRef.current?.enqueueFiles(files);
+    void orchestratorRef.current?.enqueueFiles(files).catch((err) => {
+      console.error('[App][enqueue]', err);
+      setExportErrorCode('OPTICAL_FAILED');
+    });
   }, []);
 
   const isModalOpen = Boolean(compareModal || brushModal);
   const canAcceptFiles = Boolean(capabilities) && !isLoadingModel && !isModalOpen;
+  const canAcceptFilesRef = useRef<boolean>(canAcceptFiles);
+  canAcceptFilesRef.current = canAcceptFiles;
 
-  // Global window drag-and-drop overlay activation (suppressed while inspection/brush modals are open)
   useEffect(() => {
     if (!canAcceptFiles) {
       setIsGlobalDragging(false);
-      return;
     }
+  }, [canAcceptFiles]);
 
+  // Always prevent default browser file navigation on window dragover/drop even while modals/model loads are active
+  useEffect(() => {
     const handleWindowDragEnter = (event: DragEvent) => {
       if (!hasDraggedFiles(event.dataTransfer)) return;
       event.preventDefault();
-      setIsGlobalDragging(true);
+      if (canAcceptFilesRef.current) {
+        setIsGlobalDragging(true);
+      }
     };
 
     const handleWindowDragOver = (event: DragEvent) => {
       if (!hasDraggedFiles(event.dataTransfer)) return;
       event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = canAcceptFilesRef.current ? 'copy' : 'none';
+      }
+    };
+
+    const handleWindowDrop = (event: DragEvent) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      setIsGlobalDragging(false);
+      if (!canAcceptFilesRef.current || !event.dataTransfer) return;
+      void extractDroppedFiles(event.dataTransfer)
+        .then((files) => {
+          if (files.length > 0) {
+            handleFilesSelected(files);
+          }
+        })
+        .catch((err) => {
+          console.error('[App][window-drop]', err);
+        });
     };
 
     const handleWindowResetDrag = () => {
@@ -440,37 +427,39 @@ export function App() {
 
     window.addEventListener('dragenter', handleWindowDragEnter);
     window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('drop', handleWindowDrop);
     window.addEventListener('dragend', handleWindowResetDrag);
     window.addEventListener('blur', handleWindowResetDrag);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('dragenter', handleWindowDragEnter);
       window.removeEventListener('dragover', handleWindowDragOver);
+      window.removeEventListener('drop', handleWindowDrop);
       window.removeEventListener('dragend', handleWindowResetDrag);
       window.removeEventListener('blur', handleWindowResetDrag);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [canAcceptFiles]);
+  }, [handleFilesSelected]);
 
   // Global clipboard paste (Ctrl+V / Cmd+V) to enqueue copied images immediately
   useEffect(() => {
     if (!canAcceptFiles) return;
 
     const handleWindowPaste = (event: ClipboardEvent) => {
+      if (isEditablePasteTarget(event.target)) return;
       const items = event.clipboardData?.items;
       if (!items || items.length === 0) return;
 
       const pastedFiles: File[] = [];
+      let sawFileItem = false;
       const stamp = Date.now();
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (item?.kind !== 'file') continue;
+        sawFileItem = true;
         const file = item.getAsFile();
         if (!file) continue;
-        const isImage =
-          file.type.startsWith('image/') ||
-          /\.(png|jpe?g|webp|avif|heic|heif|bmp|gif)$/i.test(file.name);
-        if (!isImage) continue;
+        if (!isSupportedImageFile(file)) continue;
 
         const rawExt = file.type.split('/')[1]?.toLowerCase() ?? 'png';
         const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace(/[^a-z0-9]/g, '') || 'png';
@@ -488,12 +477,29 @@ export function App() {
         event.preventDefault();
         handleFilesSelected(pastedFiles);
         showPasteToast(pastedFiles.length);
+      } else if (sawFileItem) {
+        showPasteUnsupportedToast();
       }
     };
 
     window.addEventListener('paste', handleWindowPaste);
     return () => window.removeEventListener('paste', handleWindowPaste);
-  }, [canAcceptFiles, handleFilesSelected, showPasteToast]);
+  }, [canAcceptFiles, handleFilesSelected, showPasteToast, showPasteUnsupportedToast]);
+
+  const isRunning = batchSnapshot?.status === 'running';
+  const hasPendingIncognitoWork = (batchSnapshot?.pendingIncognitoChunkCount ?? 0) > 0;
+  const shouldWarnBeforeUnload = isRunning || hasPendingIncognitoWork || brushHasUnsavedEdits;
+
+  // Guard against accidental tab close / navigation while processing, holding un-exported RAM chunks, or editing brush strokes
+  useEffect(() => {
+    if (!shouldWarnBeforeUnload) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [shouldWarnBeforeUnload]);
 
   const handleGlobalOverlayDragOver = (event: ReactDragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -514,20 +520,24 @@ export function App() {
     event.stopPropagation();
     setIsGlobalDragging(false);
     if (!canAcceptFiles) return;
-    void extractDroppedFiles(event.dataTransfer).then((files) => {
-      if (files.length > 0) {
-        handleFilesSelected(files);
-      }
-    });
+    void extractDroppedFiles(event.dataTransfer)
+      .then((files) => {
+        if (files.length > 0) {
+          handleFilesSelected(files);
+        }
+      })
+      .catch((err) => {
+        console.error('[App][overlay-drop]', err);
+      });
   };
 
-  const handleDownloadAll = async () => {
+  const handleDownloadAll = useCallback(async () => {
     const orch = orchestratorRef.current;
     if (!orch) return;
     setIsExporting(true);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.exportCompleted(exportPreset);
+      const outcome = await orch.exportCompleted(exportPresetRef.current);
       setLastExportSummary({
         filename: outcome.downloadFilename,
         bytes: outcome.totalBytes,
@@ -535,20 +545,21 @@ export function App() {
         mode: outcome.mode,
       });
     } catch (err) {
+      console.error('[App][download-all]', err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
     } finally {
       setIsExporting(false);
     }
-  };
+  }, []);
 
-  const handleDownloadSingle = async (itemId: string) => {
+  const handleDownloadSingle = useCallback(async (itemId: string) => {
     const orch = orchestratorRef.current;
     if (!orch) return;
     setExportingItemId(itemId);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.exportSingleItem(itemId, exportPreset);
+      const outcome = await orch.exportSingleItem(itemId, exportPresetRef.current);
       setLastExportSummary({
         filename: outcome.downloadFilename,
         bytes: outcome.totalBytes,
@@ -556,12 +567,13 @@ export function App() {
         mode: outcome.mode,
       });
     } catch (err) {
+      console.error(`[App][download-single:${itemId}]`, err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
     } finally {
       setExportingItemId(null);
     }
-  };
+  }, []);
 
   const handleDownloadIncognitoChunk = async () => {
     const orch = orchestratorRef.current;
@@ -569,7 +581,7 @@ export function App() {
     setIsExporting(true);
     setExportErrorCode(null);
     try {
-      const outcome = await orch.downloadIncognitoChunkAndContinue(exportPreset);
+      const outcome = await orch.downloadIncognitoChunkAndContinue(exportPresetRef.current);
       if (outcome) {
         setLastExportSummary({
           filename: outcome.downloadFilename,
@@ -579,6 +591,7 @@ export function App() {
         });
       }
     } catch (err) {
+      console.error('[App][incognito-chunk]', err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
     } finally {
@@ -590,11 +603,16 @@ export function App() {
     const orch = orchestratorRef.current;
     const bridge = inferenceBridgeRef.current;
     if (!orch || !bridge) return;
-    await orch.recoverFromDeviceLost(async () => {
-      bridge.terminate();
-      resetLoadedState();
-      return ensureModelLoaded(selectedModelRef.current, true);
-    });
+    try {
+      await orch.recoverFromDeviceLost(async () => {
+        bridge.terminate();
+        resetLoadedState();
+        return ensureModelLoaded(selectedModelRef.current, true);
+      });
+    } catch (err) {
+      console.error('[App][reinit-gpu]', err);
+      setExportErrorCode('WEBGPU_DEVICE_LOST');
+    }
   };
 
   const handleRecoverSession = async (session: RecoverableBatchSession) => {
@@ -611,7 +629,7 @@ export function App() {
           bbox: item.bbox,
           savedToOpfs: true,
         })),
-        preset: exportPreset,
+        preset: exportPresetRef.current,
         opticalBridge,
         zipDownloadName: `recovered-${session.completedItems.length}-images.zip`,
         markDownloaded: true,
@@ -624,6 +642,7 @@ export function App() {
       });
       setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== session.jobId));
     } catch (err) {
+      console.error(`[App][recover-session:${session.jobId}]`, err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
     } finally {
@@ -632,224 +651,345 @@ export function App() {
   };
 
   const handleDiscardSession = async (jobId: string) => {
-    await purgeJobSession(jobId);
-    setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== jobId));
+    try {
+      await purgeJobSession(jobId);
+      setRecoverableSessions((prev) => prev.filter((s) => s.jobId !== jobId));
+    } catch (err) {
+      console.error(`[App][discard-session:${jobId}]`, err);
+      setExportErrorCode('OPTICAL_FAILED');
+    }
+  };
+
+  const handleClearModelCache = async () => {
+    try {
+      await handleClearCache();
+    } catch (err) {
+      console.error('[App][clear-cache]', err);
+      setExportErrorCode('OPTICAL_FAILED');
+    }
   };
 
   const handleCloseCompare = useCallback(() => {
+    compareReqIdRef.current += 1;
     revokeCompareUrls();
     setCompareModal(null);
   }, [revokeCompareUrls]);
 
-  const handleOpenCompare = async (itemId: string) => {
-    const orch = orchestratorRef.current;
-    const opticalBridge = opticalBridgeRef.current;
-    if (!orch || !opticalBridge) return;
+  const handleOpenCompare = useCallback(
+    async (itemId: string) => {
+      const orch = orchestratorRef.current;
+      const opticalBridge = opticalBridgeRef.current;
+      if (!orch || !opticalBridge) return;
 
-    const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
-    if (!existing) return;
+      const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
+      if (!existing) return;
 
-    revokeCompareUrls();
-    setCompareModal({
-      itemId,
-      filename: existing.filename,
-      width: existing.width ?? 0,
-      height: existing.height ?? 0,
-      originalUrl: null,
-      cutoutUrl: null,
-      solidBgDetected: existing.solidBgDetected,
-      mattingMode: existing.mattingMode,
-      resolvedMattingMode: existing.resolvedMattingMode,
-      autoModeReason: existing.autoModeReason,
-      isLoading: true,
-      isReprocessing: false,
-    });
-
-    try {
-      const prepared = await orch.prepareItemForEditing(itemId);
-      const exported = await opticalBridge.exportItem({
-        jobId: prepared.jobId,
-        itemId: prepared.item.itemId,
-        bbox: prepared.item.bbox ?? {
-          x: 0,
-          y: 0,
-          width: prepared.item.width ?? 1,
-          height: prepared.item.height ?? 1,
-        },
-        preset: DEFAULT_TRANSPARENT_PNG_PRESET,
-        basePngBuffer: prepared.basePngBuffer,
-      });
-
-      const cutoutBlob = new Blob([exported.outputBuffer], { type: 'image/png' });
-      const cutoutUrl = URL.createObjectURL(cutoutBlob);
-      const originalUrl = URL.createObjectURL(prepared.file);
-      compareUrlsRef.current = [cutoutUrl, originalUrl];
-
+      const reqId = ++compareReqIdRef.current;
+      revokeCompareUrls();
       setCompareModal({
         itemId,
-        filename: prepared.item.filename,
-        width: prepared.item.width ?? 0,
-        height: prepared.item.height ?? 0,
-        originalUrl,
-        cutoutUrl,
-        solidBgDetected: prepared.item.solidBgDetected,
-        mattingMode: prepared.item.mattingMode,
-        resolvedMattingMode: prepared.item.resolvedMattingMode,
-        autoModeReason: prepared.item.autoModeReason,
-        isLoading: false,
+        filename: existing.filename,
+        width: existing.width ?? 0,
+        height: existing.height ?? 0,
+        originalUrl: null,
+        cutoutUrl: null,
+        solidBgDetected: existing.solidBgDetected,
+        mattingMode: existing.mattingMode,
+        resolvedMattingMode: existing.resolvedMattingMode,
+        autoModeReason: existing.autoModeReason,
+        isLoading: true,
         isReprocessing: false,
       });
-    } catch (err) {
-      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
-      setExportErrorCode(code);
-      handleCloseCompare();
-    }
-  };
 
-  const handleReprocessInCompare = async (itemId: string, nextSettings: MattingSettings) => {
-    const orch = orchestratorRef.current;
-    const opticalBridge = opticalBridgeRef.current;
-    if (!orch || !opticalBridge) return;
+      try {
+        const prepared = await orch.prepareItemForEditing(itemId);
+        if (compareReqIdRef.current !== reqId) return;
 
-    setCompareModal((prev) =>
-      prev && prev.itemId === itemId ? { ...prev, isReprocessing: true } : prev,
-    );
-    setExportErrorCode(null);
+        const exported = await opticalBridge.exportItem({
+          jobId: prepared.jobId,
+          itemId: prepared.item.itemId,
+          bbox: prepared.item.bbox ?? {
+            x: 0,
+            y: 0,
+            width: prepared.item.width ?? 1,
+            height: prepared.item.height ?? 1,
+          },
+          preset: DEFAULT_TRANSPARENT_PNG_PRESET,
+          basePngBuffer: prepared.basePngBuffer,
+        });
+        if (compareReqIdRef.current !== reqId) return;
 
-    try {
-      const updated = await orch.reprocessItem(itemId, nextSettings);
-      if (!updated) {
+        // Route HEIC/HEIF, animated images, and oversized/downscaled originals through the Worker
+        // preview renderer so non-Safari browsers show crisp originals without Main-Thread 4K+ decode.
+        const isHeic = isHeicLikeFile(prepared.file);
+        const isAnimated = prepared.item.warnings.includes('ANIMATED_FIRST_FRAME_EXTRACTED');
+        const isDownscaled = prepared.item.warnings.includes('DOWNSCALED_LARGE_IMAGE');
+        const origW = prepared.item.originalWidth ?? prepared.item.width ?? 0;
+        const origH = prepared.item.originalHeight ?? prepared.item.height ?? 0;
+        const isOversized =
+          origW > COMPARE_MAX_DIRECT_EDGE_PX ||
+          origH > COMPARE_MAX_DIRECT_EDGE_PX ||
+          (prepared.item.width ?? 0) > COMPARE_MAX_DIRECT_EDGE_PX ||
+          (prepared.item.height ?? 0) > COMPARE_MAX_DIRECT_EDGE_PX;
+
+        let originalSource: Blob = prepared.file;
+        const previewBridge = opticalBridge as PreviewableOpticalBridge;
+        if (
+          (isHeic || isAnimated || isDownscaled || isOversized) &&
+          typeof previewBridge.renderOriginalPreview === 'function'
+        ) {
+          try {
+            const targetMaxEdge = Math.max(
+              1,
+              Math.min(
+                COMPARE_MAX_DIRECT_EDGE_PX,
+                Math.max(prepared.item.width ?? 2048, prepared.item.height ?? 2048),
+              ),
+            );
+            const preview = await previewBridge.renderOriginalPreview({
+              file: prepared.file,
+              maxLongEdgePx: targetMaxEdge,
+            });
+            if (compareReqIdRef.current !== reqId) return;
+            originalSource = new Blob([preview.previewBuffer], { type: preview.mimeType });
+          } catch (previewErr) {
+            console.warn(`[App][compare-preview-fallback:${itemId}]`, previewErr);
+          }
+        }
+        if (compareReqIdRef.current !== reqId) return;
+
+        let cutoutUrl: string | null = null;
+        let originalUrl: string | null = null;
+        try {
+          const cutoutBlob = new Blob([exported.outputBuffer], { type: 'image/png' });
+          cutoutUrl = URL.createObjectURL(cutoutBlob);
+          originalUrl = URL.createObjectURL(originalSource);
+        } catch (urlErr) {
+          if (cutoutUrl) URL.revokeObjectURL(cutoutUrl);
+          if (originalUrl) URL.revokeObjectURL(originalUrl);
+          throw urlErr;
+        }
+
+        if (compareReqIdRef.current !== reqId) {
+          URL.revokeObjectURL(cutoutUrl);
+          URL.revokeObjectURL(originalUrl);
+          return;
+        }
+
+        compareUrlsRef.current = [cutoutUrl, originalUrl];
+        setCompareModal({
+          itemId,
+          filename: prepared.item.filename,
+          width: prepared.item.width ?? 0,
+          height: prepared.item.height ?? 0,
+          originalUrl,
+          cutoutUrl,
+          solidBgDetected: prepared.item.solidBgDetected,
+          mattingMode: prepared.item.mattingMode,
+          resolvedMattingMode: prepared.item.resolvedMattingMode,
+          autoModeReason: prepared.item.autoModeReason,
+          isLoading: false,
+          isReprocessing: false,
+        });
+      } catch (err) {
+        if (compareReqIdRef.current !== reqId) return;
+        console.error(`[App][open-compare:${itemId}]`, err);
+        const code: BatchErrorCode =
+          err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+        setExportErrorCode(code);
+        handleCloseCompare();
+      }
+    },
+    [handleCloseCompare, revokeCompareUrls],
+  );
+
+  const handleReprocessInCompare = useCallback(
+    async (itemId: string, nextSettings: MattingSettings): Promise<boolean> => {
+      const orch = orchestratorRef.current;
+      const opticalBridge = opticalBridgeRef.current;
+      if (!orch || !opticalBridge) return false;
+
+      const reqId = ++compareReqIdRef.current;
+      setCompareModal((prev) =>
+        prev && prev.itemId === itemId ? { ...prev, isReprocessing: true } : prev,
+      );
+      setExportErrorCode(null);
+
+      try {
+        const updated = await orch.reprocessItem(itemId, nextSettings);
+        if (compareReqIdRef.current !== reqId) return false;
+        if (!updated) {
+          setCompareModal((prev) =>
+            prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
+          );
+          return false;
+        }
+
+        const prepared = await orch.prepareItemForEditing(itemId);
+        if (compareReqIdRef.current !== reqId) return false;
+
+        const exported = await opticalBridge.exportItem({
+          jobId: prepared.jobId,
+          itemId: prepared.item.itemId,
+          bbox: prepared.item.bbox ?? {
+            x: 0,
+            y: 0,
+            width: prepared.item.width ?? 1,
+            height: prepared.item.height ?? 1,
+          },
+          preset: DEFAULT_TRANSPARENT_PNG_PRESET,
+          basePngBuffer: prepared.basePngBuffer,
+        });
+        if (compareReqIdRef.current !== reqId) return false;
+
+        const nextCutoutUrl = URL.createObjectURL(
+          new Blob([exported.outputBuffer], { type: 'image/png' }),
+        );
+        if (compareReqIdRef.current !== reqId) {
+          URL.revokeObjectURL(nextCutoutUrl);
+          return false;
+        }
+
+        const prevCutout = compareUrlsRef.current[0];
+        if (prevCutout) {
+          URL.revokeObjectURL(prevCutout);
+        }
+        compareUrlsRef.current[0] = nextCutoutUrl;
+
+        setCompareModal((prev) =>
+          prev && prev.itemId === itemId
+            ? {
+                ...prev,
+                cutoutUrl: nextCutoutUrl,
+                solidBgDetected: updated.solidBgDetected,
+                mattingMode: updated.mattingMode,
+                resolvedMattingMode: updated.resolvedMattingMode,
+                autoModeReason: updated.autoModeReason,
+                isReprocessing: false,
+              }
+            : prev,
+        );
+        return true;
+      } catch (err) {
+        if (compareReqIdRef.current !== reqId) return false;
+        console.error(`[App][reprocess-compare:${itemId}]`, err);
+        const code: BatchErrorCode =
+          err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+        setExportErrorCode(code);
         setCompareModal((prev) =>
           prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
         );
-        return;
+        return false;
       }
+    },
+    [],
+  );
 
-      const prepared = await orch.prepareItemForEditing(itemId);
-      const exported = await opticalBridge.exportItem({
-        jobId: prepared.jobId,
-        itemId: prepared.item.itemId,
-        bbox: prepared.item.bbox ?? {
-          x: 0,
-          y: 0,
-          width: prepared.item.width ?? 1,
-          height: prepared.item.height ?? 1,
-        },
-        preset: DEFAULT_TRANSPARENT_PNG_PRESET,
-        basePngBuffer: prepared.basePngBuffer,
-      });
-
-      const nextCutoutUrl = URL.createObjectURL(
-        new Blob([exported.outputBuffer], { type: 'image/png' }),
-      );
-      const prevCutout = compareUrlsRef.current[0];
-      if (prevCutout) {
-        URL.revokeObjectURL(prevCutout);
-      }
-      compareUrlsRef.current[0] = nextCutoutUrl;
-
-      setCompareModal((prev) =>
-        prev && prev.itemId === itemId
-          ? {
-              ...prev,
-              cutoutUrl: nextCutoutUrl,
-              solidBgDetected: updated.solidBgDetected,
-              mattingMode: updated.mattingMode,
-              resolvedMattingMode: updated.resolvedMattingMode,
-              autoModeReason: updated.autoModeReason,
-              isReprocessing: false,
-            }
-          : prev,
-      );
-    } catch (err) {
-      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
-      setExportErrorCode(code);
-      setCompareModal((prev) =>
-        prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
-      );
-    }
-  };
-
-  const handleQuickSolidRecut = async (itemId: string) => {
+  const handleQuickSolidRecut = useCallback(async (itemId: string) => {
     const orch = orchestratorRef.current;
     if (!orch) return;
     setExportErrorCode(null);
-    await orch.reprocessItem(itemId, {
-      mode: 'solid_graphic',
-      solidTolerance: mattingSettingsRef.current.solidTolerance,
-      removeInteriorHoles: mattingSettingsRef.current.removeInteriorHoles,
-    });
-  };
+    try {
+      await orch.reprocessItem(itemId, {
+        mode: 'solid_graphic',
+        solidTolerance: mattingSettingsRef.current.solidTolerance,
+        removeInteriorHoles: mattingSettingsRef.current.removeInteriorHoles,
+      });
+    } catch (err) {
+      console.error(`[App][quick-solid-recut:${itemId}]`, err);
+      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+      setExportErrorCode(code);
+    }
+  }, []);
 
   const handleCloseBrush = useCallback(() => {
+    brushReqIdRef.current += 1;
     brushBufferStore.clear();
+    setBrushHasUnsavedEdits(false);
     void opticalBridgeRef.current?.closeBrushSession().catch((err) => {
       console.warn('[App][close-brush]', err);
     });
     setBrushModal(null);
   }, []);
 
-  const handleOpenBrush = async (itemId: string) => {
-    const orch = orchestratorRef.current;
-    const opticalBridge = opticalBridgeRef.current;
-    if (!orch || !opticalBridge) return;
+  const handleOpenBrush = useCallback(
+    async (itemId: string) => {
+      const orch = orchestratorRef.current;
+      const opticalBridge = opticalBridgeRef.current;
+      if (!orch || !opticalBridge) return;
 
-    const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
-    if (!existing?.width || !existing.height) return;
+      const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
+      if (!existing?.width || !existing.height) return;
 
-    // Close CompareViewport cleanly if transitioning from Compare -> Brush
-    handleCloseCompare();
-    setExportErrorCode(null);
-    brushBufferStore.clear();
-
-    setBrushModal({
-      jobId: orch.getSnapshot().jobId,
-      itemId,
-      filename: existing.filename,
-      savedToOpfs: existing.savedToOpfs,
-      sessionMeta: null,
-      isLoading: true,
-      isSaving: false,
-    });
-
-    try {
-      const prepared = await orch.prepareItemForEditing(itemId);
-      const opened = await opticalBridge.openBrushSession({
-        jobId: prepared.jobId,
-        itemId: prepared.item.itemId,
-        file: prepared.file,
-        targetWidth: prepared.item.width ?? existing.width,
-        targetHeight: prepared.item.height ?? existing.height,
-        basePngBuffer: prepared.basePngBuffer,
-        maskLz4Buffer: prepared.maskLz4Buffer,
-      });
-
-      const bufferToken = brushBufferStore.storeInitialBuffers({
-        width: opened.width,
-        height: opened.height,
-        origRgbaBuffer: opened.origRgbaBuffer,
-        workRgbaBuffer: opened.workRgbaBuffer,
-      });
+      // Close CompareViewport cleanly if transitioning from Compare -> Brush
+      handleCloseCompare();
+      const reqId = ++brushReqIdRef.current;
+      setExportErrorCode(null);
+      setBrushHasUnsavedEdits(false);
+      brushBufferStore.clear();
 
       setBrushModal({
-        jobId: prepared.jobId,
-        itemId: prepared.item.itemId,
-        filename: prepared.item.filename,
-        savedToOpfs: prepared.item.savedToOpfs,
-        sessionMeta: {
-          width: opened.width,
-          height: opened.height,
-          bufferToken,
-        },
-        isLoading: false,
+        jobId: orch.getSnapshot().jobId,
+        itemId,
+        filename: existing.filename,
+        savedToOpfs: existing.savedToOpfs,
+        sessionMeta: null,
+        isLoading: true,
         isSaving: false,
       });
-    } catch (err) {
-      const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
-      setExportErrorCode(code);
-      handleCloseBrush();
-    }
-  };
+
+      try {
+        const prepared = await orch.prepareItemForEditing(itemId);
+        if (brushReqIdRef.current !== reqId) return;
+
+        const opened = await opticalBridge.openBrushSession({
+          jobId: prepared.jobId,
+          itemId: prepared.item.itemId,
+          file: prepared.file,
+          targetWidth: prepared.item.width ?? existing.width,
+          targetHeight: prepared.item.height ?? existing.height,
+          basePngBuffer: prepared.basePngBuffer,
+          maskLz4Buffer: prepared.maskLz4Buffer,
+        });
+
+        if (brushReqIdRef.current !== reqId) {
+          void opticalBridge.closeBrushSession().catch((closeErr) => {
+            console.warn('[App][brush-open-cancel]', closeErr);
+          });
+          return;
+        }
+
+        const bufferToken = brushBufferStore.storeInitialBuffers({
+          width: opened.width,
+          height: opened.height,
+          origRgbaBuffer: opened.origRgbaBuffer,
+          workRgbaBuffer: opened.workRgbaBuffer,
+        });
+
+        setBrushModal({
+          jobId: prepared.jobId,
+          itemId: prepared.item.itemId,
+          filename: prepared.item.filename,
+          savedToOpfs: prepared.item.savedToOpfs,
+          sessionMeta: {
+            width: opened.width,
+            height: opened.height,
+            bufferToken,
+          },
+          isLoading: false,
+          isSaving: false,
+        });
+      } catch (err) {
+        if (brushReqIdRef.current !== reqId) return;
+        console.error(`[App][open-brush:${itemId}]`, err);
+        const code: BatchErrorCode =
+          err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
+        setExportErrorCode(code);
+        handleCloseBrush();
+      }
+    },
+    [handleCloseBrush, handleCloseCompare],
+  );
 
   const handleApplyBrushStroke = useCallback(
     async (params: {
@@ -880,32 +1020,97 @@ export function App() {
     const bridge = opticalBridgeRef.current;
     if (!orch || !bridge || !brushModal) return;
 
+    const reqId = ++brushReqIdRef.current;
+    const { jobId, itemId } = brushModal;
     setBrushModal((prev) => (prev ? { ...prev, isSaving: true } : null));
     try {
       const committed = await bridge.commitBrushSession({
-        jobId: brushModal.jobId,
-        itemId: brushModal.itemId,
+        jobId,
+        itemId,
         thumbMaxPx: 300,
         saveToOpfs: !orch.getSnapshot().isBoundedMemoryMode,
       });
-      await orch.applyBrushCommit(brushModal.itemId, committed);
+      if (brushReqIdRef.current !== reqId) return;
+
+      await orch.applyBrushCommit(itemId, committed);
+      if (brushReqIdRef.current !== reqId) return;
+
+      brushBufferStore.clear();
+      setBrushHasUnsavedEdits(false);
       setBrushModal(null);
     } catch (err) {
+      if (brushReqIdRef.current !== reqId) return;
+      console.error(`[App][commit-brush:${itemId}]`, err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
       handleCloseBrush();
     }
   };
 
-  const handleClearBatch = async () => {
+  const handlePauseBatch = useCallback(() => {
+    orchestratorRef.current?.pause();
+  }, []);
+
+  const handleResumeBatch = useCallback(() => {
+    void orchestratorRef.current?.startOrResume().catch((err) => {
+      console.error('[App][resume-batch]', err);
+      setExportErrorCode('OPTICAL_FAILED');
+    });
+  }, []);
+
+  const handleClearBatch = useCallback(async () => {
     handleCloseCompare();
     handleCloseBrush();
     setLastExportSummary(null);
     setExportErrorCode(null);
-    await orchestratorRef.current?.clearBatch();
-  };
+    try {
+      await orchestratorRef.current?.clearBatch();
+    } catch (err) {
+      console.error('[App][clear-batch]', err);
+      setExportErrorCode('OPTICAL_FAILED');
+    }
+  }, [handleCloseBrush, handleCloseCompare]);
 
-  const isRunning = batchSnapshot?.status === 'running';
+  const handleDismissExportSummary = useCallback(() => {
+    setLastExportSummary(null);
+  }, []);
+
+  const handleOpenCompareClick = useCallback(
+    (itemId: string) => {
+      void handleOpenCompare(itemId);
+    },
+    [handleOpenCompare],
+  );
+
+  const handleOpenBrushClick = useCallback(
+    (itemId: string) => {
+      void handleOpenBrush(itemId);
+    },
+    [handleOpenBrush],
+  );
+
+  const handleQuickSolidRecutClick = useCallback(
+    (itemId: string) => {
+      void handleQuickSolidRecut(itemId);
+    },
+    [handleQuickSolidRecut],
+  );
+
+  const handleDownloadSingleClick = useCallback(
+    (itemId: string) => {
+      void handleDownloadSingle(itemId);
+    },
+    [handleDownloadSingle],
+  );
+
+  const handleDownloadAllClick = useCallback(() => {
+    void handleDownloadAll();
+  }, [handleDownloadAll]);
+
+  const handleClearBatchClick = useCallback(() => {
+    void handleClearBatch();
+  }, [handleClearBatch]);
+
   const hasBatchItems = Boolean(batchSnapshot && batchSnapshot.totalCount > 0);
   const showModelStrip = isLoadingModel || Boolean(modelErrorCode);
 
@@ -932,13 +1137,13 @@ export function App() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 text-xs font-medium">
           {modelErrorCode ? (
-            <AlertCircle size={15} className="shrink-0 text-[var(--status-error)]" />
+            <AlertCircle size={15} className="shrink-0 text-[var(--status-error-text)]" />
           ) : (
-            <Loader2 size={15} className="shrink-0 animate-spin text-[var(--accent-primary)]" />
+            <Loader2 size={15} className="shrink-0 animate-spin text-[var(--accent-text)]" />
           )}
           <span
             style={{
-              color: modelErrorCode ? 'var(--status-error)' : 'var(--text-primary)',
+              color: modelErrorCode ? 'var(--status-error-text)' : 'var(--text-primary)',
             }}
           >
             {modelStripLabel}
@@ -971,6 +1176,15 @@ export function App() {
       {!modelErrorCode && (
         <div className="mt-2 h-1 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
           <div
+            role="progressbar"
+            aria-label={modelStripLabel}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={
+              downloadProgress && downloadProgress.totalBytes > 0
+                ? downloadProgress.percent
+                : undefined
+            }
             className="studio-shimmer h-full rounded-full bg-[var(--accent-primary)] transition-all duration-150"
             style={{
               width: `${
@@ -1000,7 +1214,7 @@ export function App() {
       isBusy={isExporting || isLoadingModel}
       onRecoverSession={(session) => void handleRecoverSession(session)}
       onDiscardSession={(jobId) => void handleDiscardSession(jobId)}
-      onDownloadDeviceLostCompleted={() => void handleDownloadAll()}
+      onDownloadDeviceLostCompleted={handleDownloadAllClick}
       onReinitGpuAndResume={() => void handleReinitGpuAndResume()}
       onDownloadIncognitoChunk={() => void handleDownloadIncognitoChunk()}
     />
@@ -1010,7 +1224,7 @@ export function App() {
     <div
       data-testid="export-error"
       role="alert"
-      className="animate-studio-fade-in flex items-center justify-between gap-3 rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error-soft)] px-4 py-2.5 text-xs font-medium text-[var(--status-error)]"
+      className="animate-studio-fade-in flex items-center justify-between gap-3 rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error-soft)] px-4 py-2.5 text-xs font-medium text-[var(--status-error-text)]"
     >
       <div className="flex items-center gap-2.5">
         <AlertCircle size={15} className="shrink-0" />
@@ -1020,7 +1234,7 @@ export function App() {
         type="button"
         onClick={() => setExportErrorCode(null)}
         aria-label={t('BATCH_EXPORT_DISMISS', locale)}
-        className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--status-error)] transition hover:bg-[var(--status-error)]/15"
+        className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--status-error-text)] transition hover:bg-[var(--status-error)]/15"
       >
         <X size={14} />
       </button>
@@ -1028,113 +1242,190 @@ export function App() {
   ) : null;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Sticky 56px Glass Studio Header */}
-      <header className="studio-glass-header sticky top-0 z-40 h-14">
-        <div className="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-2 px-3.5 sm:gap-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
-            <LogoMark size={28} />
-            <span className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)] sm:text-[15px]">
-              {t('APP_TITLE', locale)}
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
-            <HardwareStatusBadge
-              variant="popover"
-              capabilities={capabilities}
-              locale={locale}
-              selectedModel={selectedModel}
-              onSelectModel={handleSelectModel}
-              disabled={isLoadingModel || isRunning || isExporting}
-              downloadProgress={downloadProgress}
-              loadedModelId={loadedModelId}
-              activeProvider={activeProvider}
-              lastModelLoadMs={lastModelLoadMs}
-              lastModelFromCache={lastModelFromCache}
-              modelErrorCode={modelErrorCode}
-              isLoadingModel={isLoadingModel}
-              onLoadModel={() => void ensureModelLoaded(selectedModel, true)}
-              onClearCache={() => void handleClearCache()}
-              diagnostics={{
-                isIsolated,
-                health,
-                healthError,
-                ortWasmBaseUrl: assetConfig.ortWasmBaseUrl,
-                modelBaseUrlConfigured: Boolean(assetConfig.modelBaseUrl),
-              }}
-            />
-
-            <span
-              title={t('PRIVACY_BADGE', locale)}
-              className="hidden items-center gap-1.5 rounded-full border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] md:inline-flex"
-            >
-              <ShieldCheck size={13} />
-              <span>{t('HERO_BADGE_PRIVACY', locale)}</span>
-            </span>
-
-            <button
-              type="button"
-              data-testid="lang-toggle-btn"
-              onClick={handleToggleLocale}
-              aria-label={t('LANG_TOGGLE_LABEL', locale)}
-              className="inline-flex min-h-[36px] cursor-pointer items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] font-semibold transition hover:border-[var(--border-strong)]"
-            >
-              <span
-                className="rounded-md px-1.5 py-1 transition sm:px-2"
-                style={{
-                  backgroundColor: locale === 'en' ? 'var(--bg-elevated)' : 'transparent',
-                  color: locale === 'en' ? 'var(--text-primary)' : 'var(--text-muted)',
-                }}
-              >
-                EN
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Main Studio Shell (marked inert while fullscreen Compare/Brush modal is active) */}
+      <div className="flex min-h-screen flex-col" inert={isModalOpen || undefined}>
+        {/* Sticky 56px Glass Studio Header */}
+        <header className="studio-glass-header sticky top-0 z-40 h-14">
+          <div className="mx-auto flex h-full w-full max-w-7xl items-center justify-between gap-2 px-3.5 sm:gap-3 sm:px-6">
+            <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+              <LogoMark size={28} />
+              <span className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)] sm:text-[15px]">
+                {t('APP_TITLE', locale)}
               </span>
-              <span
-                className="rounded-md px-1.5 py-1 transition sm:px-2"
-                style={{
-                  backgroundColor: locale === 'vi' ? 'var(--bg-elevated)' : 'transparent',
-                  color: locale === 'vi' ? 'var(--text-primary)' : 'var(--text-muted)',
-                }}
-              >
-                VI
-              </span>
-            </button>
-          </div>
-        </div>
-      </header>
+            </div>
 
-      {/* Main Content: Above-the-Fold Hero (Empty) -> Wide Production Studio Workspace (Active) */}
-      {!hasBatchItems ? (
-        <main className="bg-studio-hero-glow flex flex-1 flex-col">
-          <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pt-6 pb-8 sm:px-6 sm:pt-7">
-            {(recoverableSessions.length > 0 ||
-              Boolean(batchSnapshot?.deviceLost) ||
-              Boolean(batchSnapshot?.quotaExceededMidBatch) ||
-              showModelStrip ||
-              Boolean(exportErrorCode)) && (
-              <div className="mb-4 flex flex-col gap-2.5">
-                {recoveryBanners}
-                {modelProgressStrip}
-                {exportErrorCallout}
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+              <HardwareStatusBadge
+                capabilities={capabilities}
+                locale={locale}
+                selectedModel={selectedModel}
+                onSelectModel={handleSelectModel}
+                disabled={isLoadingModel || isRunning || isExporting}
+                downloadProgress={downloadProgress}
+                loadedModelId={loadedModelId}
+                activeProvider={activeProvider}
+                lastModelLoadMs={lastModelLoadMs}
+                lastModelFromCache={lastModelFromCache}
+                modelErrorCode={modelErrorCode}
+                isLoadingModel={isLoadingModel}
+                onLoadModel={() => void ensureModelLoaded(selectedModel, true)}
+                onClearCache={() => void handleClearModelCache()}
+                diagnostics={{
+                  isIsolated,
+                  health,
+                  healthError,
+                  ortWasmBaseUrl: assetConfig.ortWasmBaseUrl,
+                  modelBaseUrlConfigured: Boolean(assetConfig.modelBaseUrl),
+                }}
+              />
+
+              <span
+                title={t('PRIVACY_BADGE', locale)}
+                className="hidden items-center gap-1.5 rounded-full border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] md:inline-flex"
+              >
+                <ShieldCheck size={13} />
+                <span>{t('HERO_BADGE_PRIVACY', locale)}</span>
+              </span>
+
+              <button
+                type="button"
+                data-testid="lang-toggle-btn"
+                onClick={handleToggleLocale}
+                aria-label={`${t('LANG_TOGGLE_LABEL', locale)} (${t('LANG_ACTIVE_LABEL', locale)})`}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] font-semibold transition hover:border-[var(--border-strong)]"
+              >
+                <span
+                  className="rounded-md px-1.5 py-1 transition sm:px-2"
+                  style={{
+                    backgroundColor: locale === 'en' ? 'var(--bg-elevated)' : 'transparent',
+                    color: locale === 'en' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                >
+                  EN
+                </span>
+                <span
+                  className="rounded-md px-1.5 py-1 transition sm:px-2"
+                  style={{
+                    backgroundColor: locale === 'vi' ? 'var(--bg-elevated)' : 'transparent',
+                    color: locale === 'vi' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                >
+                  VI
+                </span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Main Content: Above-the-Fold Hero (Empty) -> Wide Production Studio Workspace (Active) */}
+        {!hasBatchItems ? (
+          <main className="bg-studio-hero-glow flex flex-1 flex-col">
+            <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pt-6 pb-8 sm:px-6 sm:pt-7">
+              {(recoverableSessions.length > 0 ||
+                Boolean(batchSnapshot?.deviceLost) ||
+                Boolean(batchSnapshot?.quotaExceededMidBatch) ||
+                showModelStrip ||
+                Boolean(exportErrorCode)) && (
+                <div className="mb-4 flex flex-col gap-2.5">
+                  {recoveryBanners}
+                  {modelProgressStrip}
+                  {exportErrorCallout}
+                </div>
+              )}
+
+              <section className="mx-auto w-full max-w-4xl text-center">
+                <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-3xl lg:text-[2.125rem] lg:leading-[1.18]">
+                  {t('HERO_TITLE', locale)}
+                </h1>
+                <p className="mx-auto mt-2 max-w-2xl text-xs leading-relaxed text-[var(--text-secondary)] sm:text-sm">
+                  {t('HERO_SUBTITLE', locale)}
+                </p>
+              </section>
+
+              <div className="mt-5 sm:mt-6">
+                <BatchDropzone
+                  variant="hero"
+                  locale={locale}
+                  disabled={!capabilities || isLoadingModel}
+                  recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
+                  maxLongEdgePx={capabilities?.maxLongEdgePx ?? 6000}
+                  currentTotalCount={0}
+                  enablePass2={enablePass2}
+                  preserveExistingAlpha={preserveExistingAlpha}
+                  mattingSettings={mattingSettings}
+                  onTogglePass2={handleTogglePass2}
+                  onTogglePreserveAlpha={handleTogglePreserveAlpha}
+                  onChangeMattingSettings={handleChangeMattingSettings}
+                  onFilesSelected={handleFilesSelected}
+                />
               </div>
-            )}
 
-            <section className="mx-auto w-full max-w-4xl text-center">
-              <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-3xl lg:text-[2.125rem] lg:leading-[1.18]">
-                {t('HERO_TITLE', locale)}
-              </h1>
-              <p className="mx-auto mt-2 max-w-2xl text-xs leading-relaxed text-[var(--text-secondary)] sm:text-sm">
-                {t('HERO_SUBTITLE', locale)}
-              </p>
-            </section>
+              {/* 3-Column Trust & Value Strip */}
+              <section
+                aria-label={t('PRIVACY_BADGE', locale)}
+                className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3"
+              >
+                <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
+                    <ShieldCheck size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      {t('HERO_BADGE_PRIVACY', locale)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {t('TRUST_PRIVACY_DESC', locale)}
+                    </p>
+                  </div>
+                </div>
 
-            <div className="mt-5 sm:mt-6">
-              <StudioBatchDropzone
-                variant="hero"
+                <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                    <Layers size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      {t('HERO_BADGE_BATCH', locale)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {t('TRUST_BATCH_DESC', locale)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-warn)]/25 bg-[var(--status-warn-soft)] text-[var(--status-warn)]">
+                    <Sparkles size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      {t('HERO_BADGE_COMMERCIAL', locale)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {t('TRUST_COMMERCIAL_DESC', locale)}
+                    </p>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </main>
+        ) : (
+          <main className="flex flex-1 flex-col">
+            <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6">
+              <h1 className="sr-only">{t('APP_TITLE', locale)}</h1>
+
+              {recoveryBanners}
+              {modelProgressStrip}
+              {exportErrorCallout}
+
+              <BatchDropzone
+                variant="compact"
                 locale={locale}
                 disabled={!capabilities || isLoadingModel}
                 recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
-                currentTotalCount={0}
+                maxLongEdgePx={capabilities?.maxLongEdgePx ?? 6000}
+                currentTotalCount={batchSnapshot?.totalCount ?? 0}
                 enablePass2={enablePass2}
                 preserveExistingAlpha={preserveExistingAlpha}
                 mattingSettings={mattingSettings}
@@ -1143,132 +1434,59 @@ export function App() {
                 onChangeMattingSettings={handleChangeMattingSettings}
                 onFilesSelected={handleFilesSelected}
               />
-            </div>
 
-            {/* 3-Column Trust & Value Strip */}
-            <section
-              aria-label={t('PRIVACY_BADGE', locale)}
-              className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3"
-            >
-              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-ok)]/25 bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
-                  <ShieldCheck size={16} />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t('HERO_BADGE_PRIVACY', locale)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                    {t('TRUST_PRIVACY_DESC', locale)}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-primary)]/25 bg-[var(--accent-soft)] text-[var(--accent-primary)]">
-                  <Layers size={16} />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t('HERO_BADGE_BATCH', locale)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                    {t('TRUST_BATCH_DESC', locale)}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/70 px-4 py-3">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-warn)]/25 bg-[var(--status-warn-soft)] text-[var(--status-warn)]">
-                  <Sparkles size={16} />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t('HERO_BADGE_COMMERCIAL', locale)}
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                    {t('TRUST_COMMERCIAL_DESC', locale)}
-                  </p>
-                </div>
-              </div>
-            </section>
-          </div>
-        </main>
-      ) : (
-        <main className="flex flex-1 flex-col">
-          <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6">
-            <h1 className="sr-only">{t('APP_TITLE', locale)}</h1>
-
-            {recoveryBanners}
-            {modelProgressStrip}
-            {exportErrorCallout}
-
-            <StudioBatchDropzone
-              variant="compact"
-              locale={locale}
-              disabled={!capabilities || isLoadingModel}
-              recommendedBatchSize={capabilities?.recommendedBatchSize ?? 100}
-              currentTotalCount={batchSnapshot?.totalCount ?? 0}
-              enablePass2={enablePass2}
-              preserveExistingAlpha={preserveExistingAlpha}
-              mattingSettings={mattingSettings}
-              onTogglePass2={handleTogglePass2}
-              onTogglePreserveAlpha={handleTogglePreserveAlpha}
-              onChangeMattingSettings={handleChangeMattingSettings}
-              onFilesSelected={handleFilesSelected}
-            />
-
-            <StudioExportPresetToolbar
-              compact={true}
-              locale={locale}
-              preset={exportPreset}
-              disabled={isExporting}
-              onChange={setExportPreset}
-            />
-
-            {batchSnapshot && (
-              <StudioBatchQueueGrid
+              <ExportPresetToolbar
+                compact={true}
                 locale={locale}
-                snapshot={batchSnapshot}
-                inspectBackdrop={inspectBackdrop}
-                exportPreset={exportPreset}
-                isExporting={isExporting}
-                exportingItemId={exportingItemId}
-                lastExportSummary={lastExportSummary}
-                onChangeBackdrop={setInspectBackdrop}
-                onPause={() => orchestratorRef.current?.pause()}
-                onResume={() => void orchestratorRef.current?.startOrResume()}
-                onClear={() => void handleClearBatch()}
-                onDownloadAll={() => void handleDownloadAll()}
-                onDownloadSingle={(itemId) => void handleDownloadSingle(itemId)}
-                onInspectItem={(itemId) => void handleOpenCompare(itemId)}
-                onRefineItem={(itemId) => void handleOpenBrush(itemId)}
-                onQuickSolidRecut={(itemId) => void handleQuickSolidRecut(itemId)}
-                onDismissExportSummary={() => setLastExportSummary(null)}
+                preset={exportPreset}
+                disabled={isExporting}
+                onChange={setExportPreset}
               />
-            )}
-          </div>
-        </main>
-      )}
 
-      {/* Minimal Production Studio Footer */}
-      <footer className="mt-auto border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
-        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs text-[var(--text-muted)] sm:px-6">
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldCheck size={13} className="text-[var(--status-ok)]" />
-            <span>{t('FOOTER_LOCAL_NOTICE', locale)}</span>
-          </span>
-          <a
-            href="/THIRD_PARTY_NOTICES.txt"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
-          >
-            <span>{t('THIRD_PARTY_LICENSES_LINK', locale)}</span>
-            <ExternalLink size={12} />
-          </a>
-        </div>
-      </footer>
+              {batchSnapshot && (
+                <BatchQueueGrid
+                  locale={locale}
+                  snapshot={batchSnapshot}
+                  inspectBackdrop={inspectBackdrop}
+                  exportPreset={exportPreset}
+                  isExporting={isExporting}
+                  exportingItemId={exportingItemId}
+                  lastExportSummary={lastExportSummary}
+                  onChangeBackdrop={setInspectBackdrop}
+                  onPause={handlePauseBatch}
+                  onResume={handleResumeBatch}
+                  onClear={handleClearBatchClick}
+                  onDownloadAll={handleDownloadAllClick}
+                  onDownloadSingle={handleDownloadSingleClick}
+                  onInspectItem={handleOpenCompareClick}
+                  onRefineItem={handleOpenBrushClick}
+                  onQuickSolidRecut={handleQuickSolidRecutClick}
+                  onDismissExportSummary={handleDismissExportSummary}
+                />
+              )}
+            </div>
+          </main>
+        )}
+
+        {/* Minimal Production Studio Footer */}
+        <footer className="mt-auto border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs text-[var(--text-muted)] sm:px-6">
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck size={13} className="text-[var(--status-ok)]" />
+              <span>{t('FOOTER_LOCAL_NOTICE', locale)}</span>
+            </span>
+            <a
+              href="/THIRD_PARTY_NOTICES.txt"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+            >
+              <span>{t('THIRD_PARTY_LICENSES_LINK', locale)}</span>
+              <ExternalLink size={12} />
+            </a>
+          </div>
+        </footer>
+      </div>
 
       {/* Global Window Drag-and-Drop Frosted Overlay */}
       {isGlobalDragging && canAcceptFiles && (
@@ -1281,7 +1499,7 @@ export function App() {
           className="animate-studio-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[#0B0D12]/80 p-6 backdrop-blur-md"
         >
           <div className="pointer-events-none flex w-full max-w-lg flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--accent-primary)] bg-[var(--bg-glass-elevated)] px-8 py-12 text-center shadow-[0_0_48px_var(--accent-glow)]">
-            <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+            <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]">
               <UploadCloud size={32} />
             </div>
             <p className="mt-4 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
@@ -1322,46 +1540,76 @@ export function App() {
         </div>
       )}
 
+      {/* Non-Intrusive Unsupported Clipboard Paste Warning Toast */}
+      {pasteUnsupportedToast && pasteToastCount === 0 && (
+        <div
+          data-testid="paste-unsupported-toast"
+          role="status"
+          aria-live="polite"
+          className="studio-glass-panel animate-studio-fade-in fixed right-4 bottom-4 z-40 flex items-center gap-2.5 rounded-xl border-[var(--status-warn)]/40 px-3.5 py-2 text-xs text-[var(--text-primary)] sm:right-6 sm:bottom-6"
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--status-warn-soft)] text-[var(--status-warn)]">
+            <AlertTriangle size={14} />
+          </span>
+          <span className="font-medium text-[var(--status-warn)]">
+            {t('PASTE_UNSUPPORTED_TOAST', locale)}
+          </span>
+          <button
+            type="button"
+            onClick={dismissPasteUnsupportedToast}
+            aria-label={t('BATCH_EXPORT_DISMISS', locale)}
+            className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
       {compareModal && (
-        <StudioCompareViewport
-          locale={locale}
-          filename={compareModal.filename}
-          width={compareModal.width}
-          height={compareModal.height}
-          originalUrl={compareModal.originalUrl}
-          cutoutUrl={compareModal.cutoutUrl}
-          isLoading={compareModal.isLoading}
-          isReprocessing={compareModal.isReprocessing}
-          isDownloading={exportingItemId === compareModal.itemId}
-          solidBgDetected={compareModal.solidBgDetected}
-          currentMattingMode={compareModal.mattingMode}
-          resolvedMattingMode={compareModal.resolvedMattingMode}
-          autoModeReason={compareModal.autoModeReason}
-          defaultSolidTolerance={mattingSettings.solidTolerance}
-          defaultRemoveInteriorHoles={mattingSettings.removeInteriorHoles}
-          initialBackdrop={inspectBackdrop}
-          onBackdropChange={setInspectBackdrop}
-          onClose={handleCloseCompare}
-          onOpenBrush={() => void handleOpenBrush(compareModal.itemId)}
-          onDownload={() => void handleDownloadSingle(compareModal.itemId)}
-          onReprocess={(settings) => void handleReprocessInCompare(compareModal.itemId, settings)}
-        />
+        <StudioErrorBoundary variant="modal" locale={locale} onReset={handleCloseCompare}>
+          <CompareViewport
+            locale={locale}
+            filename={compareModal.filename}
+            width={compareModal.width}
+            height={compareModal.height}
+            originalUrl={compareModal.originalUrl}
+            cutoutUrl={compareModal.cutoutUrl}
+            isLoading={compareModal.isLoading}
+            isReprocessing={compareModal.isReprocessing}
+            isDownloading={exportingItemId === compareModal.itemId}
+            solidBgDetected={compareModal.solidBgDetected}
+            currentMattingMode={compareModal.mattingMode}
+            resolvedMattingMode={compareModal.resolvedMattingMode}
+            autoModeReason={compareModal.autoModeReason}
+            defaultSolidTolerance={mattingSettings.solidTolerance}
+            defaultRemoveInteriorHoles={mattingSettings.removeInteriorHoles}
+            initialBackdrop={inspectBackdrop}
+            onBackdropChange={setInspectBackdrop}
+            onClose={handleCloseCompare}
+            onOpenBrush={() => void handleOpenBrush(compareModal.itemId)}
+            onDownload={() => void handleDownloadSingle(compareModal.itemId)}
+            onReprocess={(settings) => handleReprocessInCompare(compareModal.itemId, settings)}
+          />
+        </StudioErrorBoundary>
       )}
 
       {brushModal && (
-        <StudioBrushRefineModal
-          locale={locale}
-          filename={brushModal.filename}
-          initialBackdrop={inspectBackdrop}
-          onBackdropChange={setInspectBackdrop}
-          sessionMeta={brushModal.sessionMeta}
-          isLoading={brushModal.isLoading}
-          isSaving={brushModal.isSaving}
-          onApplyStroke={handleApplyBrushStroke}
-          onUndo={handleUndoBrushStroke}
-          onCommit={handleCommitBrush}
-          onCancel={handleCloseBrush}
-        />
+        <StudioErrorBoundary variant="modal" locale={locale} onReset={handleCloseBrush}>
+          <BrushRefineModal
+            locale={locale}
+            filename={brushModal.filename}
+            initialBackdrop={inspectBackdrop}
+            onBackdropChange={setInspectBackdrop}
+            sessionMeta={brushModal.sessionMeta}
+            isLoading={brushModal.isLoading}
+            isSaving={brushModal.isSaving}
+            onDirtyChange={setBrushHasUnsavedEdits}
+            onApplyStroke={handleApplyBrushStroke}
+            onUndo={handleUndoBrushStroke}
+            onCommit={handleCommitBrush}
+            onCancel={handleCloseBrush}
+          />
+        </StudioErrorBoundary>
       )}
     </div>
   );

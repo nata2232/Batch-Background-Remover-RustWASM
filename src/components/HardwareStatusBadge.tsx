@@ -9,6 +9,7 @@ import type {
   ModelId,
   OpticalHealthReport,
 } from '../core/types';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   AlertCircle,
   AlertTriangle,
@@ -38,7 +39,6 @@ export interface HardwareStatusBadgeProps {
   selectedModel: ModelId;
   onSelectModel: (model: ModelId) => void;
   disabled?: boolean;
-  variant?: 'card' | 'popover';
   downloadProgress?: ModelDownloadProgress | null;
   loadedModelId?: ModelId | null;
   activeProvider?: ExecutionProvider | null;
@@ -101,7 +101,6 @@ export function HardwareStatusBadge({
   selectedModel,
   onSelectModel,
   disabled = false,
-  variant = 'popover',
   downloadProgress = null,
   loadedModelId = null,
   activeProvider = null,
@@ -116,8 +115,16 @@ export function HardwareStatusBadge({
   const [isOpen, setIsOpen] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverId = useId();
   const diagnosticsId = useId();
+
+  useFocusTrap({
+    isOpen,
+    containerRef: popoverRef,
+    triggerRef,
+  });
 
   useEffect(() => {
     if (!isOpen) return;
@@ -130,6 +137,7 @@ export function HardwareStatusBadge({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         setIsOpen(false);
       }
     };
@@ -142,106 +150,6 @@ export function HardwareStatusBadge({
     };
   }, [isOpen]);
 
-  if (variant === 'card') {
-    if (!capabilities) {
-      return (
-        <section data-testid="hardware-badge" className="studio-card rounded-xl p-5">
-          <p className="font-mono-metrics flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-            <Loader2 size={14} className="animate-spin text-[var(--accent-primary)]" />
-            {t('STATE_CHECKING', locale)}
-          </p>
-        </section>
-      );
-    }
-
-    const tierColor =
-      capabilities.tier === 'tier1_gpu_fast' ? 'var(--status-ok)' : 'var(--status-warn)';
-
-    return (
-      <section data-testid="hardware-badge" className="studio-card rounded-xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span
-              data-testid="hardware-tier-pill"
-              className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-semibold"
-              style={{ color: tierColor }}
-            >
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: tierColor }} />
-              {t(capabilities.tier, locale)}
-            </span>
-
-            {capabilities.isLowQuotaIncognito && (
-              <span
-                data-testid="incognito-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-3 py-1 text-xs font-medium text-[var(--status-warn)]"
-              >
-                <HardDrive size={12} />
-                {t('INCOGNITO_BADGE', locale)}
-              </span>
-            )}
-
-            <span className="font-mono-metrics text-xs text-[var(--text-secondary)]">
-              max {capabilities.maxLongEdgePx}px · batch &le; {capabilities.recommendedBatchSize}
-              {capabilities.hasShaderF16 ? ' · shader-f16' : ''}
-            </span>
-          </div>
-
-          <fieldset
-            className="flex items-center gap-2 border-0 p-0"
-            aria-label={t('ENGINE_MODEL_LABEL', locale)}
-          >
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onSelectModel('cpu-fallback')}
-              aria-label={t('CPU_MODE_FAST', locale)}
-              aria-pressed={selectedModel === 'cpu-fallback'}
-              className="min-h-[36px] cursor-pointer rounded-lg border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
-              style={{
-                backgroundColor:
-                  selectedModel === 'cpu-fallback' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                borderColor:
-                  selectedModel === 'cpu-fallback'
-                    ? 'var(--accent-primary)'
-                    : 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {t('CPU_MODE_FAST', locale)}
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onSelectModel('birefnet-lite')}
-              aria-label={t('CPU_MODE_SHARP', locale)}
-              aria-pressed={selectedModel === 'birefnet-lite'}
-              className="min-h-[36px] cursor-pointer rounded-lg border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
-              style={{
-                backgroundColor:
-                  selectedModel === 'birefnet-lite' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                borderColor:
-                  selectedModel === 'birefnet-lite'
-                    ? 'var(--accent-primary)'
-                    : 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {t('CPU_MODE_SHARP', locale)}
-            </button>
-          </fieldset>
-        </div>
-
-        <p className="mt-3 text-xs text-[var(--text-secondary)]">
-          {getTierDescription(capabilities, locale)}
-        </p>
-        {capabilities.isLowQuotaIncognito && (
-          <p className="mt-1.5 text-xs text-[var(--status-warn)]">{t('INCOGNITO_DESC', locale)}</p>
-        )}
-      </section>
-    );
-  }
-
-  // Header Popover Variant
   const tierColor = !capabilities
     ? 'var(--text-muted)'
     : modelErrorCode
@@ -312,9 +220,10 @@ export function HardwareStatusBadge({
       )}
 
       <button
+        ref={triggerRef}
         type="button"
         data-testid="hardware-tier-pill"
-        aria-label={`${t('ENGINE_PILL_LABEL', locale)}: ${capabilities ? t(capabilities.tier, locale) : t('STATE_CHECKING', locale)}`}
+        aria-label={`${pillLabel} — ${t('ENGINE_PILL_LABEL', locale)} (${capabilities ? t(capabilities.tier, locale) : t('STATE_CHECKING', locale)})`}
         aria-expanded={isOpen}
         aria-controls={popoverId}
         aria-haspopup="dialog"
@@ -331,9 +240,9 @@ export function HardwareStatusBadge({
         }}
       >
         {isLoadingModel ? (
-          <Loader2 size={13} className="animate-spin text-[var(--accent-primary)]" />
+          <Loader2 size={13} className="animate-spin text-[var(--accent-text)]" />
         ) : modelErrorCode ? (
-          <AlertCircle size={13} className="text-[var(--status-error)]" />
+          <AlertCircle size={13} className="text-[var(--status-error-text)]" />
         ) : (
           <span
             className={`h-2 w-2 rounded-full ${!capabilities ? 'animate-studio-pulse' : ''}`}
@@ -352,15 +261,17 @@ export function HardwareStatusBadge({
 
       {isOpen && (
         <div
+          ref={popoverRef}
           id={popoverId}
+          tabIndex={-1}
           role="dialog"
           aria-label={t('ENGINE_DRAWER_TITLE', locale)}
-          className="animate-studio-scale-in fixed inset-x-3 top-16 z-50 rounded-2xl border border-[var(--border-strong)] bg-[#131720]/[0.98] p-4 text-left shadow-[var(--shadow-studio-lg)] backdrop-blur-2xl sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-[440px]"
+          className="animate-studio-scale-in fixed inset-x-3 top-16 z-50 rounded-2xl border border-[var(--border-strong)] bg-[#131720]/[0.98] p-4 text-left shadow-[var(--shadow-studio-lg)] outline-none backdrop-blur-2xl sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-[440px]"
         >
           {/* Drawer Header */}
           <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
             <div className="flex items-start gap-2.5">
-              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-primary)]">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-text)]">
                 <Cpu size={16} />
               </div>
               <div>
@@ -388,7 +299,7 @@ export function HardwareStatusBadge({
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
               {!capabilities ? (
                 <p className="font-mono-metrics flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                  <Loader2 size={14} className="animate-spin text-[var(--accent-primary)]" />
+                  <Loader2 size={14} className="animate-spin text-[var(--accent-text)]" />
                   {t('STATE_CHECKING', locale)}
                 </p>
               ) : (
@@ -489,9 +400,7 @@ export function HardwareStatusBadge({
                           </span>
                         )}
                       </span>
-                      {active && (
-                        <Check size={14} className="shrink-0 text-[var(--accent-primary)]" />
-                      )}
+                      {active && <Check size={14} className="shrink-0 text-[var(--accent-text)]" />}
                     </button>
                   );
                 })}
@@ -508,7 +417,7 @@ export function HardwareStatusBadge({
                     className="text-right font-medium"
                     style={{
                       color: modelErrorCode
-                        ? 'var(--status-error)'
+                        ? 'var(--status-error-text)'
                         : modelReady
                           ? 'var(--status-ok)'
                           : 'var(--text-secondary)',
@@ -536,6 +445,11 @@ export function HardwareStatusBadge({
 
                 <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
                   <div
+                    role="progressbar"
+                    aria-label={t('ENGINE_MODEL_STATUS_LABEL', locale)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPercent}
                     className={`h-full rounded-full transition-all duration-150 ${
                       isLoadingModel ? 'studio-shimmer' : ''
                     }`}
@@ -661,7 +575,7 @@ export function HardwareStatusBadge({
                           className="font-mono-metrics mt-1 text-xs font-semibold"
                           style={{
                             color: diagnostics.healthError
-                              ? 'var(--status-error)'
+                              ? 'var(--status-error-text)'
                               : diagnostics.health
                                 ? 'var(--status-ok)'
                                 : 'var(--text-secondary)',
@@ -687,7 +601,7 @@ export function HardwareStatusBadge({
                               diagnostics.health?.pngEncoderOk && diagnostics.health?.jpgEncoderOk
                                 ? 'var(--status-ok)'
                                 : diagnostics.healthError
-                                  ? 'var(--status-error)'
+                                  ? 'var(--status-error-text)'
                                   : 'var(--text-secondary)',
                           }}
                         >

@@ -88,7 +88,12 @@ describe('i18n', () => {
       'PRESET_CHIP_ECOM_WHITE',
       'PRESET_CUSTOMIZE_BTN',
       'COMPARE_RECUT_BTN',
+      'COMPARE_RECUT_POPOVER_CLOSE',
       'BRUSH_PAN_HINT',
+      'BRUSH_DISCARD_CONFIRM_TEXT',
+      'BATCH_CLEAR_CONFIRM_BTN',
+      'PASTE_UNSUPPORTED_TOAST',
+      'ERROR_BOUNDARY_TITLE',
     ] as const;
 
     for (const key of studioKeys) {

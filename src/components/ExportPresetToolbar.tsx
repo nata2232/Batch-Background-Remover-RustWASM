@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { t } from '../core/i18n';
 import type { AspectRatioPreset, ExportFormat, ExportPreset, Locale } from '../core/types';
 import { ChevronDown, Crop, SlidersHorizontal, Sparkles } from './Icons';
@@ -21,6 +21,7 @@ export function ExportPresetToolbar({
   compact = true,
 }: ExportPresetToolbarProps) {
   const [isExpanded, setIsExpanded] = useState(!compact);
+  const customPanelId = useId();
 
   const applyQuickPreset = (kind: 'transparent' | 'white_1x1' | 'white_4x5') => {
     if (kind === 'transparent') {
@@ -112,7 +113,7 @@ export function ExportPresetToolbar({
     summaryParts.push(preset.aspectRatio);
   }
   if (preset.autoTrim) {
-    summaryParts.push('Trim');
+    summaryParts.push(t('PRESET_TRIM_SHORT', locale));
   }
   if (preset.paddingPercent > 0) {
     summaryParts.push(`+${preset.paddingPercent}%`);
@@ -167,7 +168,7 @@ export function ExportPresetToolbar({
             data-testid="quick-preset-white-1x1"
             disabled={disabled}
             aria-pressed={isWhite1x1Preset}
-            aria-label={t('PRESET_QUICK_WHITE_1X1', locale)}
+            aria-label={`${t('PRESET_CHIP_SQUARE_1X1', locale)} — ${t('PRESET_QUICK_WHITE_1X1', locale)}`}
             onClick={() => applyQuickPreset('white_1x1')}
             className={chipClass(isWhite1x1Preset)}
           >
@@ -180,7 +181,7 @@ export function ExportPresetToolbar({
             data-testid="quick-preset-white-4x5"
             disabled={disabled}
             aria-pressed={isWhite4x5Preset}
-            aria-label={t('PRESET_QUICK_WHITE_4X5', locale)}
+            aria-label={`${t('PRESET_CHIP_PORTRAIT_4X5', locale)} — ${t('PRESET_QUICK_WHITE_4X5', locale)}`}
             onClick={() => applyQuickPreset('white_4x5')}
             className={chipClass(isWhite4x5Preset)}
           >
@@ -204,6 +205,7 @@ export function ExportPresetToolbar({
             type="button"
             disabled={disabled}
             aria-expanded={isExpanded}
+            aria-controls={customPanelId}
             aria-label={
               isExpanded ? t('PRESET_CUSTOMIZE_CLOSE', locale) : t('PRESET_CUSTOMIZE_BTN', locale)
             }
@@ -228,7 +230,10 @@ export function ExportPresetToolbar({
 
       {/* Expandable 2-Row Studio Customization Panel */}
       {isExpanded && (
-        <div className="animate-studio-fade-in border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-4 py-3.5">
+        <div
+          id={customPanelId}
+          className="animate-studio-fade-in border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-4 py-3.5"
+        >
           <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
             <Sparkles size={12} className="text-[var(--status-ok)]" />
             <span className="font-medium text-[var(--text-secondary)]">
@@ -259,9 +264,7 @@ export function ExportPresetToolbar({
                     }
                   />
                   <span>
-                    {preset.autoTrim
-                      ? t('STATE_ENABLED', locale)
-                      : t('PRESET_ASPECT_ORIGINAL', locale)}
+                    {preset.autoTrim ? t('STATE_ENABLED', locale) : t('STATE_OFF', locale)}
                   </span>
                 </span>
                 <span className="relative inline-flex h-5 w-9 shrink-0 items-center">

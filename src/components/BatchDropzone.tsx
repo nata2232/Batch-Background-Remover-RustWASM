@@ -1,6 +1,8 @@
-import { type ChangeEvent, type DragEvent, useEffect, useRef, useState } from 'react';
+import { type ChangeEvent, type DragEvent, useEffect, useId, useRef, useState } from 'react';
+import { extractDroppedFiles } from '../core/fileDrop';
 import { t } from '../core/i18n';
 import type { Locale, MattingSettings } from '../core/types';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   AlertTriangle,
   ChevronDown,
@@ -13,76 +15,6 @@ import {
   UploadCloud,
 } from './Icons';
 
-interface FileSystemEntryLike {
-  isFile: boolean;
-  isDirectory: boolean;
-  name: string;
-  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
-  createReader?: () => {
-    readEntries: (
-      success: (entries: FileSystemEntryLike[]) => void,
-      error?: (err: unknown) => void,
-    ) => void;
-  };
-}
-
-async function readEntryRecursively(entry: FileSystemEntryLike, out: File[]): Promise<void> {
-  if (entry.isFile && typeof entry.file === 'function') {
-    await new Promise<void>((resolve) => {
-      entry.file?.(
-        (file) => {
-          out.push(file);
-          resolve();
-        },
-        () => resolve(),
-      );
-    });
-    return;
-  }
-
-  if (entry.isDirectory && typeof entry.createReader === 'function') {
-    const reader = entry.createReader();
-    while (true) {
-      const batch = await new Promise<FileSystemEntryLike[]>((resolve) => {
-        reader.readEntries(
-          (entries) => resolve(entries),
-          () => resolve([]),
-        );
-      });
-      if (batch.length === 0) break;
-      for (const child of batch) {
-        await readEntryRecursively(child, out);
-      }
-    }
-  }
-}
-
-async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = dataTransfer.items;
-  if (items && items.length > 0) {
-    const entries: FileSystemEntryLike[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i] as DataTransferItem & {
-        webkitGetAsEntry?: () => FileSystemEntryLike | null;
-      };
-      const entry = item.webkitGetAsEntry?.();
-      if (entry) {
-        entries.push(entry);
-      }
-    }
-    if (entries.length > 0) {
-      const collected: File[] = [];
-      for (const entry of entries) {
-        await readEntryRecursively(entry, collected);
-      }
-      if (collected.length > 0) {
-        return collected;
-      }
-    }
-  }
-  return Array.from(dataTransfer.files);
-}
-
 const SOLID_TOLERANCE_OPTIONS = [
   [1.0, 'MATTING_TOLERANCE_BALANCED'],
   [1.35, 'MATTING_TOLERANCE_STRONG'],
@@ -93,6 +25,7 @@ interface BatchDropzoneProps {
   locale: Locale;
   disabled: boolean;
   recommendedBatchSize: number;
+  maxLongEdgePx?: number;
   currentTotalCount: number;
   enablePass2: boolean;
   preserveExistingAlpha: boolean;
@@ -108,6 +41,7 @@ export function BatchDropzone({
   locale,
   disabled,
   recommendedBatchSize,
+  maxLongEdgePx = 6000,
   currentTotalCount,
   enablePass2,
   preserveExistingAlpha,
@@ -123,18 +57,29 @@ export function BatchDropzone({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const compactPopoverRef = useRef<HTMLDivElement | null>(null);
+  const compactPopoverPanelRef = useRef<HTMLDivElement | null>(null);
+  const compactTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const advancedPanelId = useId();
 
   const resolvedVariant = variant ?? (currentTotalCount === 0 ? 'hero' : 'compact');
   const exceedsRecommended = currentTotalCount > recommendedBatchSize;
   const hasCustomAdvanced = !enablePass2 || !preserveExistingAlpha;
+  const isCompactPopoverOpen = resolvedVariant === 'compact' && advancedOpen;
+
+  useFocusTrap({
+    isOpen: isCompactPopoverOpen,
+    containerRef: compactPopoverPanelRef,
+    triggerRef: compactTriggerRef,
+  });
 
   useEffect(() => {
-    if (resolvedVariant !== 'compact' || !advancedOpen) return;
+    if (!isCompactPopoverOpen) return;
 
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: globalThis.PointerEvent) => {
       if (
         compactPopoverRef.current &&
-        !compactPopoverRef.current.contains(event.target as Node | null)
+        event.target instanceof Node &&
+        !compactPopoverRef.current.contains(event.target)
       ) {
         setAdvancedOpen(false);
       }
@@ -146,13 +91,13 @@ export function BatchDropzone({
       }
     };
 
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [resolvedVariant, advancedOpen]);
+  }, [isCompactPopoverOpen]);
 
   const handleDragOver = (event: DragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -171,13 +116,18 @@ export function BatchDropzone({
 
   const handleDrop = (event: DragEvent<HTMLElement>) => {
     event.preventDefault();
+    event.stopPropagation();
     setIsDragging(false);
     if (disabled) return;
-    void extractDroppedFiles(event.dataTransfer).then((files) => {
-      if (files.length > 0) {
-        onFilesSelected(files);
-      }
-    });
+    void extractDroppedFiles(event.dataTransfer)
+      .then((files) => {
+        if (files.length > 0) {
+          onFilesSelected(files);
+        }
+      })
+      .catch((err) => {
+        console.error('[BatchDropzone][drop]', err);
+      });
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -197,6 +147,8 @@ export function BatchDropzone({
         multiple
         accept="image/*,.heic,.heif,.svg"
         disabled={disabled}
+        tabIndex={-1}
+        aria-hidden="true"
         onChange={handleFileInputChange}
         className="sr-only"
       />
@@ -207,6 +159,8 @@ export function BatchDropzone({
         multiple
         webkitdirectory=""
         disabled={disabled}
+        tabIndex={-1}
+        aria-hidden="true"
         onChange={handleFileInputChange}
         className="sr-only"
       />
@@ -238,7 +192,7 @@ export function BatchDropzone({
             size={13}
             className={
               mattingSettings.mode === 'auto'
-                ? 'text-[var(--accent-primary)]'
+                ? 'text-[var(--accent-text)]'
                 : 'text-[var(--text-muted)]'
             }
           />
@@ -260,7 +214,11 @@ export function BatchDropzone({
           type="button"
           data-testid="matting-mode-solid"
           aria-pressed={mattingSettings.mode === 'solid_graphic'}
-          aria-label={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+          aria-label={
+            isCompact
+              ? `${t('BATCH_CARD_MODE_SOLID', locale)} — ${t('MATTING_MODE_SOLID_GRAPHIC', locale)}`
+              : t('MATTING_MODE_SOLID_GRAPHIC', locale)
+          }
           title={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
           onClick={() => onChangeMattingSettings({ ...mattingSettings, mode: 'solid_graphic' })}
           className={segmentClass(mattingSettings.mode === 'solid_graphic')}
@@ -269,7 +227,7 @@ export function BatchDropzone({
             size={13}
             className={
               mattingSettings.mode === 'solid_graphic'
-                ? 'text-[var(--accent-primary)]'
+                ? 'text-[var(--accent-text)]'
                 : 'text-[var(--text-muted)]'
             }
           />
@@ -350,8 +308,8 @@ export function BatchDropzone({
     );
   };
 
-  const renderAdvancedSwitches = () => (
-    <div className="grid gap-2.5 sm:grid-cols-2">
+  const renderAdvancedSwitches = (layout: 'grid' | 'stack') => (
+    <div className={layout === 'grid' ? 'grid gap-2.5 sm:grid-cols-2' : 'flex flex-col gap-2'}>
       <label className="flex min-h-[36px] cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 transition hover:border-[var(--border-strong)]">
         <span className="text-xs text-[var(--text-secondary)]">
           {t('INFERENCE_PASS2_LABEL', locale)}
@@ -431,7 +389,7 @@ export function BatchDropzone({
                 aria-label={t('BATCH_ADD_IMAGES_BTN', locale)}
                 className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <ImagePlus size={14} className="text-[var(--accent-primary)]" />
+                <ImagePlus size={14} className="text-[var(--accent-text)]" />
                 <span>{t('BATCH_ADD_IMAGES_BTN', locale)}</span>
               </button>
 
@@ -459,8 +417,10 @@ export function BatchDropzone({
 
               <div ref={compactPopoverRef} className="relative">
                 <button
+                  ref={compactTriggerRef}
                   type="button"
                   aria-expanded={advancedOpen}
+                  aria-controls={advancedPanelId}
                   aria-label={t('DROPZONE_ADVANCED_TOGGLE', locale)}
                   onClick={() => setAdvancedOpen((prev) => !prev)}
                   className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
@@ -481,41 +441,18 @@ export function BatchDropzone({
                 </button>
 
                 {advancedOpen && (
-                  <div className="studio-glass-panel animate-studio-scale-in absolute right-0 z-30 mt-2 w-[min(22rem,calc(100vw-2rem))] rounded-xl p-3.5">
+                  <div
+                    ref={compactPopoverPanelRef}
+                    id={advancedPanelId}
+                    tabIndex={-1}
+                    role="dialog"
+                    aria-label={t('DROPZONE_ADVANCED_TOGGLE', locale)}
+                    className="studio-glass-panel animate-studio-scale-in absolute right-0 z-30 mt-2 w-[min(22rem,calc(100vw-2rem))] rounded-xl p-3.5 outline-none"
+                  >
                     <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                       {t('DROPZONE_ADVANCED_TOGGLE', locale)}
                     </p>
-                    <div className="flex flex-col gap-2">
-                      <label className="flex min-h-[36px] cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2">
-                        <span className="text-xs text-[var(--text-secondary)]">
-                          {t('INFERENCE_PASS2_LABEL', locale)}
-                        </span>
-                        <span className="relative inline-flex h-5 w-9 shrink-0 items-center">
-                          <input
-                            type="checkbox"
-                            checked={enablePass2}
-                            onChange={(e) => onTogglePass2(e.target.checked)}
-                            className="peer h-5 w-9 cursor-pointer appearance-none rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] transition-colors checked:border-[var(--accent-primary)] checked:bg-[var(--accent-primary)]"
-                          />
-                          <span className="pointer-events-none absolute left-0.5 h-3.5 w-3.5 rounded-full bg-[var(--text-secondary)] shadow-sm transition-transform peer-checked:translate-x-4 peer-checked:bg-white" />
-                        </span>
-                      </label>
-
-                      <label className="flex min-h-[36px] cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2">
-                        <span className="text-xs text-[var(--text-secondary)]">
-                          {t('INFERENCE_ALPHA_LABEL', locale)}
-                        </span>
-                        <span className="relative inline-flex h-5 w-9 shrink-0 items-center">
-                          <input
-                            type="checkbox"
-                            checked={preserveExistingAlpha}
-                            onChange={(e) => onTogglePreserveAlpha(e.target.checked)}
-                            className="peer h-5 w-9 cursor-pointer appearance-none rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] transition-colors checked:border-[var(--accent-primary)] checked:bg-[var(--accent-primary)]"
-                          />
-                          <span className="pointer-events-none absolute left-0.5 h-3.5 w-3.5 rounded-full bg-[var(--text-secondary)] shadow-sm transition-transform peer-checked:translate-x-4 peer-checked:bg-white" />
-                        </span>
-                      </label>
-                    </div>
+                    {renderAdvancedSwitches('stack')}
                     {mattingSettings.mode === 'auto' && (
                       <p
                         data-testid="auto-mode-hint"
@@ -561,8 +498,8 @@ export function BatchDropzone({
             <div
               className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border transition duration-200 ${
                 isDragging
-                  ? 'scale-105 border-[var(--accent-primary)] bg-[var(--accent-primary)]/20 text-[var(--accent-primary)] shadow-[0_0_24px_var(--accent-glow)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-primary)] shadow-[var(--shadow-studio-sm)]'
+                  ? 'scale-105 border-[var(--accent-primary)] bg-[var(--accent-primary)]/20 text-[var(--accent-text)] shadow-[0_0_24px_var(--accent-glow)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-text)] shadow-[var(--shadow-studio-sm)]'
               }`}
             >
               <UploadCloud size={26} strokeWidth={1.6} />
@@ -572,7 +509,8 @@ export function BatchDropzone({
               {t('DROPZONE_HERO_CTA', locale)}
             </p>
             <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
-              {t('DROPZONE_FORMATS_HINT', locale)}
+              {t('DROPZONE_FORMATS_HINT', locale)} · {t('DROPZONE_MAX_EDGE_PREFIX', locale)}{' '}
+              <span className="font-mono-metrics">{maxLongEdgePx}px</span>
             </p>
 
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -582,7 +520,7 @@ export function BatchDropzone({
                 disabled={disabled}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label={t('BATCH_PICK_FILES', locale)}
-                className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-5 text-sm font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.4),0_0_24px_var(--accent-glow)] transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-lg bg-[var(--cta-primary-bg)] px-5 text-sm font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.4),0_0_24px_var(--accent-glow)] transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <ImagePlus size={16} />
                 <span>{t('BATCH_PICK_FILES', locale)}</span>
@@ -622,6 +560,7 @@ export function BatchDropzone({
             <button
               type="button"
               aria-expanded={advancedOpen}
+              aria-controls={advancedPanelId}
               aria-label={t('DROPZONE_ADVANCED_TOGGLE', locale)}
               onClick={() => setAdvancedOpen((prev) => !prev)}
               className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
@@ -654,8 +593,11 @@ export function BatchDropzone({
           {renderSolidModeControls()}
 
           {advancedOpen && (
-            <div className="animate-studio-fade-in mt-3 border-t border-[var(--border-subtle)] pt-3">
-              {renderAdvancedSwitches()}
+            <div
+              id={advancedPanelId}
+              className="animate-studio-fade-in mt-3 border-t border-[var(--border-subtle)] pt-3"
+            >
+              {renderAdvancedSwitches('grid')}
             </div>
           )}
         </div>

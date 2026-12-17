@@ -3,9 +3,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
-  type WheelEvent,
 } from 'react';
 import { t } from '../core/i18n';
 import type {
@@ -16,6 +16,7 @@ import type {
   MattingSettings,
   ResolvedMattingMode,
 } from '../core/types';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   AlertTriangle,
   Brush,
@@ -51,7 +52,7 @@ interface CompareViewportProps {
   onClose: () => void;
   onOpenBrush: () => void;
   onDownload: () => void;
-  onReprocess: (settings: MattingSettings) => void;
+  onReprocess: (settings: MattingSettings) => Promise<boolean> | boolean;
 }
 
 const BACKDROP_OPTIONS = [
@@ -112,10 +113,28 @@ export function CompareViewport({
   const [draftRemoveHoles, setDraftRemoveHoles] = useState<boolean>(defaultRemoveInteriorHoles);
   const [isTuningOpen, setIsTuningOpen] = useState<boolean>(false);
 
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const imageFrameRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSplitRef = useRef<boolean>(false);
   const tuningPopoverRef = useRef<HTMLDivElement | null>(null);
+  const tuningPanelRef = useRef<HTMLElement | null>(null);
+  const tuningTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const prevReprocessingRef = useRef<boolean>(isReprocessing);
+  const tuningPopoverId = useId();
+
+  useFocusTrap({
+    isOpen: true,
+    containerRef: modalRef,
+    lockScroll: true,
+  });
+
+  useFocusTrap({
+    isOpen: isTuningOpen,
+    containerRef: tuningPanelRef,
+    triggerRef: tuningTriggerRef,
+  });
 
   useEffect(() => {
     setBackdrop(initialBackdrop);
@@ -124,6 +143,14 @@ export function CompareViewport({
   useEffect(() => {
     setDraftMode(currentMattingMode);
   }, [currentMattingMode]);
+
+  // Ensure draftMode reconciles back to committed currentMattingMode whenever reprocessing ends (incl. failure)
+  useEffect(() => {
+    if (prevReprocessingRef.current && !isReprocessing) {
+      setDraftMode(currentMattingMode);
+    }
+    prevReprocessingRef.current = isReprocessing;
+  }, [currentMattingMode, isReprocessing]);
 
   const selectBackdrop = useCallback(
     (next: InspectBackdrop) => {
@@ -145,6 +172,23 @@ export function CompareViewport({
 
   const handleZoomOut = useCallback(() => {
     setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
+  }, []);
+
+  // Native non-passive wheel listener to suppress page scroll/pinch-zoom cleanly in React 19
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+
+    const handleNativeWheel = (event: globalThis.WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.15 : 0.87;
+      setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
+    };
+
+    stageEl.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      stageEl.removeEventListener('wheel', handleNativeWheel);
+    };
   }, []);
 
   // Close fine-tuning popover on outside pointer down
@@ -200,12 +244,6 @@ export function CompareViewport({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleResetView, handleZoomIn, handleZoomOut, isTuningOpen, onClose, selectBackdrop]);
-
-  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.15 : 0.87;
-    setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
-  };
 
   const handleStagePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (zoom <= 1 && event.button !== 1) return;
@@ -274,10 +312,23 @@ export function CompareViewport({
     }
   };
 
+  const triggerReprocess = (nextSettings: MattingSettings) => {
+    Promise.resolve(onReprocess(nextSettings))
+      .then((succeeded) => {
+        if (succeeded === false) {
+          setDraftMode(currentMattingMode);
+        }
+      })
+      .catch((err) => {
+        console.error('[CompareViewport][reprocess]', err);
+        setDraftMode(currentMattingMode);
+      });
+  };
+
   const handleSelectMode = (mode: MattingMode) => {
     setDraftMode(mode);
     if (currentMattingMode !== mode) {
-      onReprocess({
+      triggerReprocess({
         mode,
         solidTolerance: draftTolerance,
         removeInteriorHoles: draftRemoveHoles,
@@ -288,7 +339,7 @@ export function CompareViewport({
   const handleSelectTolerance = (val: number) => {
     setDraftMode('solid_graphic');
     setDraftTolerance(val);
-    onReprocess({
+    triggerReprocess({
       mode: 'solid_graphic',
       solidTolerance: val,
       removeInteriorHoles: draftRemoveHoles,
@@ -298,7 +349,7 @@ export function CompareViewport({
   const handleToggleRemoveHoles = (next: boolean) => {
     setDraftMode('solid_graphic');
     setDraftRemoveHoles(next);
-    onReprocess({
+    triggerReprocess({
       mode: 'solid_graphic',
       solidTolerance: draftTolerance,
       removeInteriorHoles: next,
@@ -326,17 +377,19 @@ export function CompareViewport({
 
   return (
     <div
+      ref={modalRef}
+      tabIndex={-1}
       data-testid="compare-viewport-modal"
       role="dialog"
       aria-modal="true"
       aria-label={t('COMPARE_MODAL_TITLE', locale)}
-      className="animate-studio-fade-in fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--bg-canvas)]"
+      className="animate-studio-fade-in fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--bg-canvas)] outline-none"
     >
       {/* Single Sleek Top Studio Header Bar (52px desktop) */}
       <header className="studio-glass-header relative z-30 flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
         {/* Left: File identity + dimensions + live Auto mode badge */}
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-primary)]">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-text)]">
             <SplitSquareHorizontal size={15} />
           </span>
 
@@ -370,7 +423,7 @@ export function CompareViewport({
                     : 'var(--status-ok-soft)',
                 color:
                   resolvedMattingMode === 'solid_graphic'
-                    ? 'var(--accent-primary)'
+                    ? 'var(--accent-text)'
                     : 'var(--status-ok)',
               }}
             >
@@ -398,7 +451,7 @@ export function CompareViewport({
               aria-pressed={draftMode === 'auto'}
               className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
-                backgroundColor: draftMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
+                backgroundColor: draftMode === 'auto' ? 'var(--cta-primary-bg)' : 'transparent',
                 color: draftMode === 'auto' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
@@ -414,7 +467,7 @@ export function CompareViewport({
               aria-pressed={draftMode === 'photo_ai'}
               className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
-                backgroundColor: draftMode === 'photo_ai' ? 'var(--accent-primary)' : 'transparent',
+                backgroundColor: draftMode === 'photo_ai' ? 'var(--cta-primary-bg)' : 'transparent',
                 color: draftMode === 'photo_ai' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
@@ -426,13 +479,13 @@ export function CompareViewport({
               data-testid="compare-mode-solid"
               disabled={isReprocessing || isLoading}
               onClick={() => handleSelectMode('solid_graphic')}
-              aria-label={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
+              aria-label={`${t('BATCH_CARD_MODE_SOLID', locale)} — ${t('MATTING_MODE_SOLID_GRAPHIC', locale)}`}
               title={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
               aria-pressed={draftMode === 'solid_graphic'}
               className="min-h-[36px] cursor-pointer rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-50"
               style={{
                 backgroundColor:
-                  draftMode === 'solid_graphic' ? 'var(--accent-primary)' : 'transparent',
+                  draftMode === 'solid_graphic' ? 'var(--cta-primary-bg)' : 'transparent',
                 color: draftMode === 'solid_graphic' ? '#FFFFFF' : 'var(--text-secondary)',
               }}
             >
@@ -441,11 +494,13 @@ export function CompareViewport({
           </div>
 
           <button
+            ref={tuningTriggerRef}
             type="button"
             disabled={isLoading}
             onClick={() => setIsTuningOpen((prev) => !prev)}
             aria-label={t('COMPARE_RECUT_BTN', locale)}
             aria-expanded={isTuningOpen}
+            aria-controls={tuningPopoverId}
             title={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
             className="relative inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border px-2 text-xs font-medium transition disabled:opacity-50"
             style={{
@@ -468,8 +523,11 @@ export function CompareViewport({
           {/* Floating Glass Fine-Tuning Popover for Solid / Graphic BG Recut */}
           {isTuningOpen && (
             <section
+              ref={tuningPanelRef}
+              id={tuningPopoverId}
+              tabIndex={-1}
               aria-label={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
-              className="studio-glass-panel animate-studio-scale-in fixed top-[60px] left-1/2 z-40 w-[300px] max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-xl p-3.5 sm:absolute sm:top-[calc(100%+8px)] sm:right-0 sm:left-auto sm:translate-x-0"
+              className="studio-glass-panel animate-studio-scale-in fixed top-[60px] left-1/2 z-40 w-[300px] max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-xl p-3.5 outline-none sm:absolute sm:top-[calc(100%+8px)] sm:right-0 sm:left-auto sm:translate-x-0"
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
                 <div>
@@ -483,7 +541,7 @@ export function CompareViewport({
                 <button
                   type="button"
                   onClick={() => setIsTuningOpen(false)}
-                  aria-label={t('COMPARE_CLOSE_BTN', locale)}
+                  aria-label={t('COMPARE_RECUT_POPOVER_CLOSE', locale)}
                   className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                 >
                   <X size={14} />
@@ -544,22 +602,22 @@ export function CompareViewport({
           <button
             type="button"
             data-testid="compare-open-brush-btn"
-            disabled={isLoading}
+            disabled={isLoading || isReprocessing}
             onClick={onOpenBrush}
             aria-label={t('COMPARE_OPEN_BRUSH_BTN', locale)}
             className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Brush size={14} className="text-[var(--accent-primary)]" />
+            <Brush size={14} className="text-[var(--accent-text)]" />
             <span>{t('COMPARE_OPEN_BRUSH_BTN', locale)}</span>
           </button>
 
           <button
             type="button"
             data-testid="compare-download-btn"
-            disabled={isLoading || isDownloading}
+            disabled={isLoading || isDownloading || isReprocessing}
             onClick={onDownload}
             aria-label={t('COMPARE_DOWNLOAD_BTN', locale)}
-            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--cta-primary-bg)] px-3.5 text-xs font-semibold text-white transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isDownloading ? (
               <Loader2 size={14} className="animate-spin" />
@@ -585,8 +643,8 @@ export function CompareViewport({
       {/* Main Workspace Area: Edge-to-Edge Lightbox Stage + Floating Bottom Studio Dock */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
+          ref={stageRef}
           data-testid="compare-stage"
-          onWheel={handleWheel}
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
@@ -638,7 +696,7 @@ export function CompareViewport({
           {/* Full-Resolution Split Image Viewport */}
           {isLoading || !cutoutUrl ? (
             <div className="studio-glass-panel inline-flex items-center gap-2.5 rounded-xl px-4 py-3 text-xs font-medium text-[var(--text-primary)]">
-              <Loader2 size={16} className="animate-spin text-[var(--accent-primary)]" />
+              <Loader2 size={16} className="animate-spin text-[var(--accent-text)]" />
               <span>{t('COMPARE_LOADING', locale)}</span>
             </div>
           ) : (
@@ -728,7 +786,7 @@ export function CompareViewport({
           {isReprocessing && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-[var(--bg-canvas)]/55 backdrop-blur-[3px]">
               <div className="studio-glass-panel inline-flex items-center gap-2.5 rounded-full px-4 py-2 text-xs font-semibold text-[var(--text-primary)]">
-                <Loader2 size={15} className="animate-spin text-[var(--accent-primary)]" />
+                <Loader2 size={15} className="animate-spin text-[var(--accent-text)]" />
                 <span>{t('MATTING_RECUTTING', locale)}</span>
               </div>
             </div>
@@ -848,7 +906,7 @@ export function CompareViewport({
                   type="button"
                   data-testid="compare-zoom-reset"
                   onClick={handleResetView}
-                  aria-label={t('COMPARE_ZOOM_RESET', locale)}
+                  aria-label={`${t('MODAL_ZOOM_FIT', locale)} (${t('COMPARE_ZOOM_RESET', locale)})`}
                   title={`${t('COMPARE_KEY_HINT_RESET', locale)} (0)`}
                   className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-[11px] font-semibold whitespace-nowrap text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >

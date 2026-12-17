@@ -14,22 +14,20 @@ export type MessageKey =
   | AutoModeReasonCode
   | HardwareTier
   | 'APP_TITLE'
-  | 'APP_SUBTITLE'
   | 'PRIVACY_BADGE'
   | 'LANG_TOGGLE_LABEL'
-  | 'SECTION_RUNTIME_TITLE'
+  | 'LANG_ACTIVE_LABEL'
   | 'LABEL_ISOLATION'
   | 'LABEL_WASM_CORE'
   | 'LABEL_ENCODERS'
   | 'LABEL_MODEL_CDN'
   | 'STATE_ENABLED'
   | 'STATE_DISABLED'
+  | 'STATE_OFF'
   | 'STATE_CONFIGURED'
   | 'STATE_UNCONFIGURED'
   | 'STATE_CHECKING'
-  | 'STATE_READY'
   | 'STATE_FAILED'
-  | 'M0_STATUS_NOTE'
   | 'TIER1_DESC'
   | 'TIER2_DESC_DESKTOP'
   | 'TIER2_DESC_MOBILE'
@@ -38,8 +36,6 @@ export type MessageKey =
   | 'INCOGNITO_DESC'
   | 'CPU_MODE_FAST'
   | 'CPU_MODE_SHARP'
-  | 'MODEL_SECTION_TITLE'
-  | 'MODEL_LOAD_BTN'
   | 'MODEL_RELOAD_BTN'
   | 'MODEL_CLEAR_CACHE_BTN'
   | 'MODEL_CACHE_HIT'
@@ -47,31 +43,13 @@ export type MessageKey =
   | 'MODEL_RETRYING'
   | 'MODEL_VERIFYING'
   | 'MODEL_NOT_LOADED'
-  | 'INFERENCE_SECTION_TITLE'
-  | 'INFERENCE_PICK_IMAGE'
-  | 'INFERENCE_DROP_HINT'
   | 'INFERENCE_PASS2_LABEL'
   | 'INFERENCE_ALPHA_LABEL'
-  | 'INFERENCE_METRICS_TIME'
-  | 'INFERENCE_METRICS_PROVIDER'
-  | 'INFERENCE_METRICS_PASS2'
-  | 'INFERENCE_PASS2_APPLIED'
-  | 'INFERENCE_PASS2_SKIPPED'
-  | 'INFERENCE_WARNINGS_TITLE'
-  | 'OPTICAL_METRICS_TIME'
-  | 'OPTICAL_METRICS_BBOX'
-  | 'OPTICAL_METRICS_STORAGE'
-  | 'OPTICAL_STORED_OPFS'
-  | 'OPTICAL_STORED_MEMORY'
   | 'BACKDROP_CHECKER'
   | 'BACKDROP_BLACK'
   | 'BACKDROP_WHITE'
   | 'BACKDROP_NEON'
-  | 'EXPORT_DOWNLOAD_PNG'
-  | 'EXPORT_DOWNLOAD_JPG_WHITE'
-  | 'EXPORT_LAST_STATUS'
   | 'BATCH_DROPZONE_TITLE'
-  | 'BATCH_DROPZONE_SUBTITLE'
   | 'BATCH_PICK_FILES'
   | 'BATCH_PICK_FOLDER'
   | 'BATCH_RECOMMENDED_NUDGE'
@@ -85,6 +63,8 @@ export type MessageKey =
   | 'BATCH_PAUSE_BTN'
   | 'BATCH_RESUME_BTN'
   | 'BATCH_CLEAR_BTN'
+  | 'BATCH_CLEAR_CONFIRM_BTN'
+  | 'BATCH_CLEAR_CANCEL_LABEL'
   | 'BATCH_DOWNLOAD_ALL_ZIP'
   | 'BATCH_DOWNLOAD_SINGLE_FILE'
   | 'BATCH_ITEM_QUEUED'
@@ -96,9 +76,8 @@ export type MessageKey =
   | 'BATCH_ITEM_DOWNLOAD_BTN'
   | 'BATCH_ETA_LABEL'
   | 'BATCH_AVG_SPEED_LABEL'
-  | 'BATCH_OUTPUT_FORMAT_LABEL'
-  | 'BATCH_FORMAT_PNG'
-  | 'BATCH_FORMAT_JPG_WHITE'
+  | 'TIME_UNIT_MIN'
+  | 'TIME_UNIT_SEC'
   | 'RECOVERY_INTERRUPTED_TITLE'
   | 'RECOVERY_INTERRUPTED_DESC'
   | 'RECOVERY_DOWNLOAD_BTN'
@@ -116,6 +95,7 @@ export type MessageKey =
   | 'PRESET_QUICK_WHITE_1X1'
   | 'PRESET_QUICK_WHITE_4X5'
   | 'PRESET_AUTOTRIM'
+  | 'PRESET_TRIM_SHORT'
   | 'PRESET_PADDING'
   | 'PRESET_ASPECT'
   | 'PRESET_ASPECT_ORIGINAL'
@@ -127,6 +107,7 @@ export type MessageKey =
   | 'PRESET_FORMAT'
   | 'CARD_COMPARE_BTN'
   | 'CARD_BRUSH_BTN'
+  | 'CARD_TIMING_OPTICAL_LABEL'
   | 'COMPARE_MODAL_TITLE'
   | 'COMPARE_BEFORE_LABEL'
   | 'COMPARE_AFTER_LABEL'
@@ -149,6 +130,9 @@ export type MessageKey =
   | 'BRUSH_SAVING'
   | 'BRUSH_LAST_STROKE_MS'
   | 'BRUSH_LOADING_SESSION'
+  | 'BRUSH_DISCARD_CONFIRM_TEXT'
+  | 'BRUSH_DISCARD_KEEP_BTN'
+  | 'BRUSH_DISCARD_CONFIRM_BTN'
   | 'MATTING_MODE_LABEL'
   | 'MATTING_MODE_AUTO'
   | 'MATTING_MODE_PHOTO_AI'
@@ -164,11 +148,10 @@ export type MessageKey =
   | 'MATTING_REMOVE_INNER_HOLES'
   | 'MATTING_SOLID_DETECTED_TIP'
   | 'MATTING_RECUT_SOLID_BTN'
-  | 'MATTING_RECUT_APPLY_BTN'
   | 'MATTING_RECUTTING'
   | 'THIRD_PARTY_LICENSES_LINK'
   | 'DEVICE_LOST_COMPLETED_LABEL'
-  // Production Studio UI Copy (Hero, Drag/Paste, Engine Drawer, Batch Toolbar, Quick Presets, Modals)
+  // Production Studio UI Copy (Hero, Drag/Paste, Engine Drawer, Batch Toolbar, Quick Presets, Modals, ErrorBoundary)
   | 'HERO_TITLE'
   | 'HERO_SUBTITLE'
   | 'HERO_BADGE_PRIVACY'
@@ -179,12 +162,14 @@ export type MessageKey =
   | 'TRUST_COMMERCIAL_DESC'
   | 'DROPZONE_HERO_CTA'
   | 'DROPZONE_FORMATS_HINT'
+  | 'DROPZONE_MAX_EDGE_PREFIX'
   | 'DROPZONE_PASTE_HINT'
   | 'DROPZONE_SHORTCUT_PASTE'
   | 'DROPZONE_ADVANCED_TOGGLE'
   | 'GLOBAL_DRAG_OVERLAY_TITLE'
   | 'GLOBAL_DRAG_OVERLAY_SUBTITLE'
   | 'PASTE_ADDED_TOAST'
+  | 'PASTE_UNSUPPORTED_TOAST'
   | 'ENGINE_PILL_LABEL'
   | 'ENGINE_PILL_GPU_READY'
   | 'ENGINE_PILL_GPU_STANDARD'
@@ -225,43 +210,42 @@ export type MessageKey =
   | 'PRESET_JPG_QUALITY_LABEL'
   | 'PRESET_INSTANT_BADGE'
   | 'MODAL_ZOOM_FIT'
-  | 'MODAL_ZOOM_100'
   | 'MODAL_ZOOM_IN'
   | 'MODAL_ZOOM_OUT'
   | 'MODAL_SHORTCUTS_TITLE'
   | 'COMPARE_RECUT_BTN'
   | 'COMPARE_RECUT_POPOVER_TITLE'
+  | 'COMPARE_RECUT_POPOVER_CLOSE'
   | 'COMPARE_SPLIT_HINT'
-  | 'COMPARE_KEY_HINT_ESC'
   | 'COMPARE_KEY_HINT_RESET'
   | 'BRUSH_PAN_HINT'
   | 'BRUSH_SHORTCUT_SIZE'
-  | 'BRUSH_SHORTCUT_TOOLS'
-  | 'BRUSH_SHORTCUT_UNDO'
   | 'BRUSH_SHORTCUT_ORIGINAL'
   | 'BRUSH_STROKE_APPLYING'
-  | 'FOOTER_LOCAL_NOTICE';
+  | 'FOOTER_LOCAL_NOTICE'
+  | 'ERROR_BOUNDARY_TITLE'
+  | 'ERROR_BOUNDARY_DESC'
+  | 'ERROR_BOUNDARY_RETRY_BTN'
+  | 'ERROR_BOUNDARY_RELOAD_BTN'
+  | 'ERROR_BOUNDARY_CLOSE_MODAL_BTN';
 
 const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
   en: {
     APP_TITLE: 'Batch Background Remover',
-    APP_SUBTITLE: '100% Client-Side WebGPU AI + Rust/WASM Optical Matting',
     PRIVACY_BADGE: 'Zero Uploads · Runs Locally',
     LANG_TOGGLE_LABEL: 'Switch display language',
-    SECTION_RUNTIME_TITLE: 'Runtime Diagnostics',
+    LANG_ACTIVE_LABEL: 'English',
     LABEL_ISOLATION: 'Cross-Origin Isolation (COOP/COEP)',
     LABEL_WASM_CORE: 'Rust/WASM Optical Core',
     LABEL_ENCODERS: 'Pure-Rust PNG / JPG Encoders',
     LABEL_MODEL_CDN: 'Model CDN Base URL',
     STATE_ENABLED: 'Enabled',
     STATE_DISABLED: 'Not Isolated',
+    STATE_OFF: 'Off',
     STATE_CONFIGURED: 'Configured',
     STATE_UNCONFIGURED: 'Set VITE_MODEL_BASE_URL',
     STATE_CHECKING: 'Checking…',
-    STATE_READY: 'Ready',
     STATE_FAILED: 'Failed',
-    M0_STATUS_NOTE:
-      'Milestone 4 active: Sub-50ms Dirty-ROI Brush Refine (Keep / Erase / Smart Edge), Before/After Compare Viewport & Instant E-Commerce Export Presets.',
     tier1_gpu_fast: 'Tier 1 · GPU Fast',
     tier2_gpu_standard: 'Tier 2 · GPU Standard',
     tier3_cpu_fallback: 'Tier 3 · CPU Fallback',
@@ -278,8 +262,6 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
       'Temporary storage is limited (< 300 MB or OPFS blocked). Batch downloads auto-chunk every 10 images in RAM.',
     CPU_MODE_FAST: 'Fast (u2netp · 4.4 MB)',
     CPU_MODE_SHARP: 'Sharp (BiRefNet-lite · 97 MB)',
-    MODEL_SECTION_TITLE: 'AI Model Cache (R2 -> OPFS)',
-    MODEL_LOAD_BTN: 'Load & Cache Model',
     MODEL_RELOAD_BTN: 'Reload Model',
     MODEL_CLEAR_CACHE_BTN: 'Clear OPFS Cache',
     MODEL_CACHE_HIT: 'Loaded from OPFS cache (0 B network)',
@@ -287,32 +269,13 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MODEL_RETRYING: 'Connection interrupted — resuming via HTTP Range…',
     MODEL_VERIFYING: 'Verifying SHA-256 digest…',
     MODEL_NOT_LOADED: 'Model not loaded yet',
-    INFERENCE_SECTION_TITLE: 'AI + Rust/WASM Optical Matting Workbench (M2)',
-    INFERENCE_PICK_IMAGE: 'Choose test image (JPG / PNG / WebP / AVIF / HEIC)',
-    INFERENCE_DROP_HINT: 'Images stay 100% on your device. Decoded strictly inside Web Workers.',
     INFERENCE_PASS2_LABEL: 'Enable Safe Pass 2 (Crop-to-Subject, IoU >= 0.55)',
     INFERENCE_ALPHA_LABEL: 'Preserve existing alpha channel',
-    INFERENCE_METRICS_TIME: 'AI Inference',
-    INFERENCE_METRICS_PROVIDER: 'Active Engine',
-    INFERENCE_METRICS_PASS2: 'Pass 2 Refine',
-    INFERENCE_PASS2_APPLIED: 'Applied',
-    INFERENCE_PASS2_SKIPPED: 'Skipped (Pass 1 optimal)',
-    INFERENCE_WARNINGS_TITLE: 'Quality / Decode Notices',
-    OPTICAL_METRICS_TIME: 'Rust Optical + PNG',
-    OPTICAL_METRICS_BBOX: 'Clean Alpha BBox',
-    OPTICAL_METRICS_STORAGE: 'Base Output Storage',
-    OPTICAL_STORED_OPFS: 'OPFS Disk',
-    OPTICAL_STORED_MEMORY: 'In-Memory (Incognito)',
     BACKDROP_CHECKER: 'Checker',
     BACKDROP_BLACK: 'Black',
     BACKDROP_WHITE: 'White',
     BACKDROP_NEON: 'Neon Halo Check',
-    EXPORT_DOWNLOAD_PNG: 'Download Straight-Alpha PNG',
-    EXPORT_DOWNLOAD_JPG_WHITE: 'Download Pure-Rust JPG (White BG)',
-    EXPORT_LAST_STATUS: 'Last export',
     BATCH_DROPZONE_TITLE: 'Drop images or folders here to remove backgrounds locally',
-    BATCH_DROPZONE_SUBTITLE:
-      'Supports JPG, PNG, WebP, AVIF & HEIC · Processed sequentially in O(1) RAM · Never uploaded.',
     BATCH_PICK_FILES: 'Select Images',
     BATCH_PICK_FOLDER: 'Select Folder',
     BATCH_RECOMMENDED_NUDGE:
@@ -327,6 +290,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BATCH_PAUSE_BTN: 'Pause',
     BATCH_RESUME_BTN: 'Resume',
     BATCH_CLEAR_BTN: 'Clear Batch',
+    BATCH_CLEAR_CONFIRM_BTN: 'Confirm Clear?',
+    BATCH_CLEAR_CANCEL_LABEL: 'Cancel clear batch',
     BATCH_DOWNLOAD_ALL_ZIP: 'Download ZIP',
     BATCH_DOWNLOAD_SINGLE_FILE: 'Download Image',
     BATCH_ITEM_QUEUED: 'Queued',
@@ -338,9 +303,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BATCH_ITEM_DOWNLOAD_BTN: 'Download',
     BATCH_ETA_LABEL: 'ETA',
     BATCH_AVG_SPEED_LABEL: 'Avg / image',
-    BATCH_OUTPUT_FORMAT_LABEL: 'Output format',
-    BATCH_FORMAT_PNG: 'Transparent PNG',
-    BATCH_FORMAT_JPG_WHITE: 'White-BG JPG (1:1)',
+    TIME_UNIT_MIN: 'm',
+    TIME_UNIT_SEC: 's',
     RECOVERY_INTERRUPTED_TITLE: 'Interrupted session found on local disk',
     RECOVERY_INTERRUPTED_DESC:
       'Completed cutouts from a previous session (< 2 hours ago) were safely preserved in OPFS.',
@@ -361,6 +325,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_QUICK_WHITE_1X1: 'Marketplace 1:1 White JPG',
     PRESET_QUICK_WHITE_4X5: 'Catalog 4:5 White JPG',
     PRESET_AUTOTRIM: 'Auto-Trim to Subject',
+    PRESET_TRIM_SHORT: 'Trim',
     PRESET_PADDING: 'Padding',
     PRESET_ASPECT: 'Aspect Ratio',
     PRESET_ASPECT_ORIGINAL: 'Original',
@@ -372,6 +337,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_FORMAT: 'Format',
     CARD_COMPARE_BTN: 'Compare',
     CARD_BRUSH_BTN: 'Refine Brush',
+    CARD_TIMING_OPTICAL_LABEL: 'Optical',
     COMPARE_MODAL_TITLE: 'Inspect & Compare Cutout',
     COMPARE_BEFORE_LABEL: 'Original',
     COMPARE_AFTER_LABEL: 'Cutout',
@@ -391,9 +357,12 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SHOW_ORIGINAL: 'Hold / Toggle Original',
     BRUSH_CANCEL_BTN: 'Cancel',
     BRUSH_SAVE_BTN: 'Save & Update Cutout',
-    BRUSH_SAVING: 'Saving to OPFS…',
+    BRUSH_SAVING: 'Saving…',
     BRUSH_LAST_STROKE_MS: 'Last ROI stroke',
     BRUSH_LOADING_SESSION: 'Loading original & matte into Rust/WASM session…',
+    BRUSH_DISCARD_CONFIRM_TEXT: 'Discard unsaved brush edits?',
+    BRUSH_DISCARD_KEEP_BTN: 'Keep Editing',
+    BRUSH_DISCARD_CONFIRM_BTN: 'Discard',
     MATTING_MODE_LABEL: 'Cutout Mode',
     MATTING_MODE_AUTO: 'Auto (Smart)',
     MATTING_MODE_PHOTO_AI: 'Photo / AI',
@@ -411,7 +380,6 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_REMOVE_INNER_HOLES: 'Remove all enclosed BG holes',
     MATTING_SOLID_DETECTED_TIP: 'Solid background detected — try Solid / Graphic BG mode',
     MATTING_RECUT_SOLID_BTN: 'Fix Solid BG',
-    MATTING_RECUT_APPLY_BTN: 'Re-cut Image',
     MATTING_RECUTTING: 'Re-cutting…',
     THIRD_PARTY_LICENSES_LINK: 'Open-Source & LGPL-3.0 Notices',
     DEVICE_LOST_COMPLETED_LABEL: 'completed',
@@ -458,13 +426,16 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     TRUST_BATCH_DESC: 'WebGPU + Rust/WASM in flat RAM',
     TRUST_COMMERCIAL_DESC: 'No watermarks, unlimited batches',
     DROPZONE_HERO_CTA: 'Drop images or folders here',
-    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC · up to 6000px',
+    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC',
+    DROPZONE_MAX_EDGE_PREFIX: 'up to',
     DROPZONE_PASTE_HINT: 'or paste from clipboard',
     DROPZONE_SHORTCUT_PASTE: 'Ctrl+V / ⌘V',
     DROPZONE_ADVANCED_TOGGLE: 'Processing options',
     GLOBAL_DRAG_OVERLAY_TITLE: 'Drop anywhere to add to studio',
     GLOBAL_DRAG_OVERLAY_SUBTITLE: 'Images and folders will queue locally with zero uploads',
     PASTE_ADDED_TOAST: 'Added pasted image to batch',
+    PASTE_UNSUPPORTED_TOAST:
+      'No supported image found in clipboard (use JPG, PNG, WebP, AVIF, or HEIC).',
     ENGINE_PILL_LABEL: 'Local Engine',
     ENGINE_PILL_GPU_READY: 'WebGPU Ready',
     ENGINE_PILL_GPU_STANDARD: 'WebGPU Standard',
@@ -506,42 +477,42 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_JPG_QUALITY_LABEL: 'JPEG Quality',
     PRESET_INSTANT_BADGE: 'Instant · Zero AI re-runs',
     MODAL_ZOOM_FIT: 'Fit',
-    MODAL_ZOOM_100: '100%',
     MODAL_ZOOM_IN: 'Zoom in',
     MODAL_ZOOM_OUT: 'Zoom out',
     MODAL_SHORTCUTS_TITLE: 'Shortcuts',
     COMPARE_RECUT_BTN: 'Cutout Mode',
     COMPARE_RECUT_POPOVER_TITLE: 'Re-cut this image',
+    COMPARE_RECUT_POPOVER_CLOSE: 'Close cutout options',
     COMPARE_SPLIT_HINT: 'Drag divider or scroll to zoom',
-    COMPARE_KEY_HINT_ESC: 'Close',
     COMPARE_KEY_HINT_RESET: 'Reset view',
     BRUSH_PAN_HINT: 'Hold Space or Middle-drag to pan · Scroll to zoom',
     BRUSH_SHORTCUT_SIZE: 'Brush size',
-    BRUSH_SHORTCUT_TOOLS: '1 Keep · 2 Erase · 3 Smart',
-    BRUSH_SHORTCUT_UNDO: 'Undo',
     BRUSH_SHORTCUT_ORIGINAL: 'Hold O for Original',
     BRUSH_STROKE_APPLYING: 'Refining…',
     FOOTER_LOCAL_NOTICE: '100% local processing · Zero uploads',
+    ERROR_BOUNDARY_TITLE: 'Something went wrong in the studio',
+    ERROR_BOUNDARY_DESC:
+      'An unexpected rendering error occurred. Your local files and saved OPFS results remain private on this device.',
+    ERROR_BOUNDARY_RETRY_BTN: 'Try Again',
+    ERROR_BOUNDARY_RELOAD_BTN: 'Reload Studio',
+    ERROR_BOUNDARY_CLOSE_MODAL_BTN: 'Close View',
   },
   vi: {
     APP_TITLE: 'Tách Nền Ảnh Hàng Loạt',
-    APP_SUBTITLE: '100% Xử Lý Tại Máy · WebGPU AI + Hậu Kỳ Quang Học Rust/WASM',
     PRIVACY_BADGE: 'Không Upload · Chạy Cục Bộ',
     LANG_TOGGLE_LABEL: 'Đổi ngôn ngữ giao diện',
-    SECTION_RUNTIME_TITLE: 'Chẩn đoán Hạ tầng Runtime',
+    LANG_ACTIVE_LABEL: 'Tiếng Việt',
     LABEL_ISOLATION: 'Cô lập Đa nguồn (COOP/COEP)',
     LABEL_WASM_CORE: 'Lõi Quang học Rust/WASM',
     LABEL_ENCODERS: 'Bộ nén PNG / JPG thuần Rust',
     LABEL_MODEL_CDN: 'URL CDN Model AI',
     STATE_ENABLED: 'Đã bật',
     STATE_DISABLED: 'Chưa cô lập',
+    STATE_OFF: 'Tắt',
     STATE_CONFIGURED: 'Đã cấu hình',
     STATE_UNCONFIGURED: 'Cần đặt VITE_MODEL_BASE_URL',
     STATE_CHECKING: 'Đang kiểm tra…',
-    STATE_READY: 'Sẵn sàng',
     STATE_FAILED: 'Lỗi',
-    M0_STATUS_NOTE:
-      'Milestone 4 đang hoạt động: Cọ tinh chỉnh cục bộ < 50ms (Keep / Erase / Smart Edge), Soi viền Before/After Zoom & Preset xuất E-Commerce không chạy lại AI.',
     tier1_gpu_fast: 'Tier 1 · GPU Nhanh',
     tier2_gpu_standard: 'Tier 2 · GPU Tiêu chuẩn',
     tier3_cpu_fallback: 'Tier 3 · CPU Dự phòng',
@@ -558,8 +529,6 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
       'Dung lượng lưu trữ tạm thấp (< 300 MB hoặc OPFS bị chặn). Tự động chia gói tải mỗi 10 ảnh trong RAM.',
     CPU_MODE_FAST: 'Nhanh (u2netp · 4.4 MB)',
     CPU_MODE_SHARP: 'Sắc nét (BiRefNet-lite · 97 MB)',
-    MODEL_SECTION_TITLE: 'Bộ nhớ đệm Model AI (R2 -> OPFS)',
-    MODEL_LOAD_BTN: 'Tải & Lưu Cache Model',
     MODEL_RELOAD_BTN: 'Nạp lại Model',
     MODEL_CLEAR_CACHE_BTN: 'Xóa Cache OPFS',
     MODEL_CACHE_HIT: 'Nạp từ OPFS cục bộ (0 B mạng)',
@@ -567,33 +536,13 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MODEL_RETRYING: 'Đứt kết nối — đang nối tiếp bằng HTTP Range…',
     MODEL_VERIFYING: 'Đang kiểm tra mã băm SHA-256…',
     MODEL_NOT_LOADED: 'Chưa nạp model',
-    INFERENCE_SECTION_TITLE: 'Kiểm thử AI + Hậu kỳ Quang học Rust/WASM (M2)',
-    INFERENCE_PICK_IMAGE: 'Chọn ảnh kiểm thử (JPG / PNG / WebP / AVIF / HEIC)',
-    INFERENCE_DROP_HINT:
-      'Ảnh tuyệt đối không rời khỏi thiết bị. Giải mã hoàn toàn trong Web Workers.',
     INFERENCE_PASS2_LABEL: 'Bật Pass 2 an toàn (Crop-to-Subject, kiểm tra IoU >= 0.55)',
     INFERENCE_ALPHA_LABEL: 'Giữ lại kênh alpha gốc (nếu có)',
-    INFERENCE_METRICS_TIME: 'Suy luận AI',
-    INFERENCE_METRICS_PROVIDER: 'Engine thực thi',
-    INFERENCE_METRICS_PASS2: 'Tinh chỉnh Pass 2',
-    INFERENCE_PASS2_APPLIED: 'Đã áp dụng',
-    INFERENCE_PASS2_SKIPPED: 'Bỏ qua (Pass 1 tối ưu)',
-    INFERENCE_WARNINGS_TITLE: 'Cảnh báo chất lượng / giải mã',
-    OPTICAL_METRICS_TIME: 'Quang học Rust + PNG',
-    OPTICAL_METRICS_BBOX: 'Khung bao sạch (BBox)',
-    OPTICAL_METRICS_STORAGE: 'Lưu trữ kết quả gốc',
-    OPTICAL_STORED_OPFS: 'Ổ đĩa OPFS',
-    OPTICAL_STORED_MEMORY: 'Bộ nhớ RAM (Ẩn danh)',
     BACKDROP_CHECKER: 'Caro',
     BACKDROP_BLACK: 'Đen',
     BACKDROP_WHITE: 'Trắng',
     BACKDROP_NEON: 'Neon soi halo',
-    EXPORT_DOWNLOAD_PNG: 'Tải PNG Straight-Alpha',
-    EXPORT_DOWNLOAD_JPG_WHITE: 'Tải JPG thuần Rust (Nền trắng)',
-    EXPORT_LAST_STATUS: 'Lần xuất gần nhất',
     BATCH_DROPZONE_TITLE: 'Kéo thả nhiều ảnh hoặc cả thư mục vào đây để tách nền cục bộ',
-    BATCH_DROPZONE_SUBTITLE:
-      'Hỗ trợ JPG, PNG, WebP, AVIF & HEIC · Xử lý tuần tự RAM phẳng O(1) · Không bao giờ tải lên máy chủ.',
     BATCH_PICK_FILES: 'Chọn nhiều ảnh',
     BATCH_PICK_FOLDER: 'Chọn thư mục',
     BATCH_RECOMMENDED_NUDGE:
@@ -608,6 +557,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BATCH_PAUSE_BTN: 'Tạm dừng',
     BATCH_RESUME_BTN: 'Tiếp tục',
     BATCH_CLEAR_BTN: 'Xóa lô',
+    BATCH_CLEAR_CONFIRM_BTN: 'Xác nhận xóa?',
+    BATCH_CLEAR_CANCEL_LABEL: 'Hủy thao tác xóa lô',
     BATCH_DOWNLOAD_ALL_ZIP: 'Tải toàn bộ (.zip)',
     BATCH_DOWNLOAD_SINGLE_FILE: 'Tải ảnh',
     BATCH_ITEM_QUEUED: 'Chờ xử lý',
@@ -619,9 +570,8 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BATCH_ITEM_DOWNLOAD_BTN: 'Tải lẻ',
     BATCH_ETA_LABEL: 'Còn lại',
     BATCH_AVG_SPEED_LABEL: 'TB / ảnh',
-    BATCH_OUTPUT_FORMAT_LABEL: 'Định dạng xuất',
-    BATCH_FORMAT_PNG: 'PNG nền trong suốt',
-    BATCH_FORMAT_JPG_WHITE: 'JPG nền trắng (1:1)',
+    TIME_UNIT_MIN: 'p',
+    TIME_UNIT_SEC: 'g',
     RECOVERY_INTERRUPTED_TITLE: 'Phát hiện phiên làm việc gián đoạn trên ổ đĩa cục bộ',
     RECOVERY_INTERRUPTED_DESC:
       'Các ảnh đã tách nền từ phiên trước (< 2 giờ) vẫn được bảo toàn an toàn trong OPFS.',
@@ -642,6 +592,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_QUICK_WHITE_1X1: 'Sàn TMĐT 1:1 Nền trắng JPG',
     PRESET_QUICK_WHITE_4X5: 'Danh mục 4:5 Nền trắng JPG',
     PRESET_AUTOTRIM: 'Tự cắt sát chủ thể (Auto-Trim)',
+    PRESET_TRIM_SHORT: 'Cắt viền',
     PRESET_PADDING: 'Lề đệm',
     PRESET_ASPECT: 'Tỷ lệ khung',
     PRESET_ASPECT_ORIGINAL: 'Gốc',
@@ -653,6 +604,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_FORMAT: 'Định dạng',
     CARD_COMPARE_BTN: 'Soi viền',
     CARD_BRUSH_BTN: 'Cọ sửa viền',
+    CARD_TIMING_OPTICAL_LABEL: 'Quang học',
     COMPARE_MODAL_TITLE: 'Soi viền & So sánh Trước / Sau',
     COMPARE_BEFORE_LABEL: 'Ảnh gốc',
     COMPARE_AFTER_LABEL: 'Đã tách nền',
@@ -672,9 +624,12 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SHOW_ORIGINAL: 'Xem ảnh gốc',
     BRUSH_CANCEL_BTN: 'Hủy',
     BRUSH_SAVE_BTN: 'Lưu & Cập nhật',
-    BRUSH_SAVING: 'Đang lưu OPFS…',
+    BRUSH_SAVING: 'Đang lưu…',
     BRUSH_LAST_STROKE_MS: 'Nét cọ ROI gần nhất',
     BRUSH_LOADING_SESSION: 'Đang nạp ảnh gốc & mặt nạ vào phiên Rust/WASM…',
+    BRUSH_DISCARD_CONFIRM_TEXT: 'Hủy các nét cọ chưa lưu?',
+    BRUSH_DISCARD_KEEP_BTN: 'Tiếp tục sửa',
+    BRUSH_DISCARD_CONFIRM_BTN: 'Hủy bỏ',
     MATTING_MODE_LABEL: 'Chế độ tách nền',
     MATTING_MODE_AUTO: 'Tự động (Thông minh)',
     MATTING_MODE_PHOTO_AI: 'Ảnh chụp / AI',
@@ -692,7 +647,6 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     MATTING_REMOVE_INNER_HOLES: 'Xóa mọi lỗ nền kín bên trong',
     MATTING_SOLID_DETECTED_TIP: 'Phát hiện nền phẳng/canvas — nên thử chế độ Nền Solid / Đồ họa',
     MATTING_RECUT_SOLID_BTN: 'Tách nền Solid',
-    MATTING_RECUT_APPLY_BTN: 'Tách lại ảnh',
     MATTING_RECUTTING: 'Đang tách lại…',
     THIRD_PARTY_LICENSES_LINK: 'Giấy phép Mã nguồn mở & LGPL-3.0',
     DEVICE_LOST_COMPLETED_LABEL: 'đã xong',
@@ -739,13 +693,16 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     TRUST_BATCH_DESC: 'WebGPU + Rust/WASM, RAM phẳng',
     TRUST_COMMERCIAL_DESC: 'Không watermark, không giới hạn lô',
     DROPZONE_HERO_CTA: 'Kéo thả ảnh hoặc thư mục vào đây',
-    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC · tối đa 6000px',
+    DROPZONE_FORMATS_HINT: 'JPG, PNG, WebP, AVIF, HEIC',
+    DROPZONE_MAX_EDGE_PREFIX: 'tối đa',
     DROPZONE_PASTE_HINT: 'hoặc dán từ clipboard',
     DROPZONE_SHORTCUT_PASTE: 'Ctrl+V / ⌘V',
     DROPZONE_ADVANCED_TOGGLE: 'Tùy chọn xử lý',
     GLOBAL_DRAG_OVERLAY_TITLE: 'Thả vào bất cứ đâu để thêm vào studio',
     GLOBAL_DRAG_OVERLAY_SUBTITLE: 'Ảnh và thư mục sẽ xếp hàng xử lý cục bộ, không tải lên mạng',
     PASTE_ADDED_TOAST: 'Đã thêm ảnh từ clipboard vào lô',
+    PASTE_UNSUPPORTED_TOAST:
+      'Không tìm thấy ảnh hợp lệ trong clipboard (hỗ trợ JPG, PNG, WebP, AVIF hoặc HEIC).',
     ENGINE_PILL_LABEL: 'Engine Cục Bộ',
     ENGINE_PILL_GPU_READY: 'WebGPU Sẵn Sàng',
     ENGINE_PILL_GPU_STANDARD: 'WebGPU Tiêu Chuẩn',
@@ -786,22 +743,25 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_JPG_QUALITY_LABEL: 'Chất lượng JPEG',
     PRESET_INSTANT_BADGE: 'Tức thì · Không chạy lại AI',
     MODAL_ZOOM_FIT: 'Vừa khung',
-    MODAL_ZOOM_100: '100%',
     MODAL_ZOOM_IN: 'Phóng to',
     MODAL_ZOOM_OUT: 'Thu nhỏ',
     MODAL_SHORTCUTS_TITLE: 'Phím tắt',
     COMPARE_RECUT_BTN: 'Chế độ tách',
     COMPARE_RECUT_POPOVER_TITLE: 'Tách lại ảnh này',
+    COMPARE_RECUT_POPOVER_CLOSE: 'Đóng tùy chọn tách nền',
     COMPARE_SPLIT_HINT: 'Kéo thanh chia hoặc cuộn để phóng to',
-    COMPARE_KEY_HINT_ESC: 'Đóng',
     COMPARE_KEY_HINT_RESET: 'Đặt lại góc nhìn',
     BRUSH_PAN_HINT: 'Giữ Space hoặc kéo chuột giữa để di chuyển · Cuộn để phóng to',
     BRUSH_SHORTCUT_SIZE: 'Cỡ cọ',
-    BRUSH_SHORTCUT_TOOLS: '1 Giữ · 2 Xóa · 3 Thông minh',
-    BRUSH_SHORTCUT_UNDO: 'Hoàn tác',
     BRUSH_SHORTCUT_ORIGINAL: 'Giữ O xem ảnh gốc',
     BRUSH_STROKE_APPLYING: 'Đang tinh chỉnh…',
     FOOTER_LOCAL_NOTICE: '100% xử lý tại máy · Không upload',
+    ERROR_BOUNDARY_TITLE: 'Đã xảy ra sự cố không mong muốn',
+    ERROR_BOUNDARY_DESC:
+      'Đã xảy ra lỗi hiển thị ngoài ý muốn. Các tệp cục bộ và kết quả đã lưu trong OPFS vẫn an toàn trên thiết bị.',
+    ERROR_BOUNDARY_RETRY_BTN: 'Thử lại',
+    ERROR_BOUNDARY_RELOAD_BTN: 'Tải lại Studio',
+    ERROR_BOUNDARY_CLOSE_MODAL_BTN: 'Đóng khung xem',
   },
 };
 

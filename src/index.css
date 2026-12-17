@@ -27,13 +27,17 @@
   --bg-glass-elevated: rgba(19, 23, 32, 0.9);
   --border-hairline: rgba(243, 245, 248, 0.08);
   --border-strong: #364158;
-  --text-muted: #6f7b92;
+  --text-muted: #8592aa;
   --accent-primary-hover: #2563eb;
+  --cta-primary-bg: #2563eb;
+  --cta-primary-hover: #1d4ed8;
+  --accent-text: #60a5fa;
   --accent-soft: rgba(59, 130, 246, 0.14);
   --accent-glow: rgba(59, 130, 246, 0.24);
   --status-ok-soft: rgba(16, 185, 129, 0.14);
   --status-warn-soft: rgba(245, 158, 11, 0.14);
   --status-error-soft: rgba(239, 68, 68, 0.14);
+  --status-error-text: #f87171;
   --shadow-studio-sm: 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.03);
   --shadow-studio-md: 0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --shadow-studio-lg: 0 24px 64px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
@@ -172,6 +176,11 @@
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-studio-sm);
+}
+
+.studio-batch-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 280px 300px;
 }
 
 .studio-tabular {

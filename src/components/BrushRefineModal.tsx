@@ -1,15 +1,17 @@
-import {
-  type PointerEvent,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type WheelEvent,
-} from 'react';
-import { brushBufferStore } from '../core/brushBufferStore';
+import { type PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { brushBufferStore, type InitialBrushBuffers } from '../core/brushBufferStore';
 import { t } from '../core/i18n';
-import type { BrushPatchResult, BrushToolMode, InspectBackdrop, Locale } from '../core/types';
+import type {
+  BatchErrorCode,
+  BrushPatchResult,
+  BrushToolMode,
+  InspectBackdrop,
+  Locale,
+} from '../core/types';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
+  AlertCircle,
+  AlertTriangle,
   Brush,
   Check,
   Eraser,
@@ -39,6 +41,7 @@ interface BrushRefineModalProps {
   sessionMeta: BrushSessionMeta | null;
   isLoading: boolean;
   isSaving: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   onApplyStroke: (params: {
     points: number[];
     radius: number;
@@ -52,12 +55,43 @@ interface BrushRefineModalProps {
 
 type ActiveTool = BrushToolMode | 'pan';
 
+type PeekableBrushBufferStore = typeof brushBufferStore & {
+  peekInitialBuffers?: (token: number) => InitialBrushBuffers | null;
+};
+
 const BACKDROP_OPTIONS = [
   ['checker', 'BACKDROP_CHECKER'],
   ['black', 'BACKDROP_BLACK'],
   ['white', 'BACKDROP_WHITE'],
   ['neon', 'BACKDROP_NEON'],
 ] as const;
+
+const KNOWN_ERROR_CODES = new Set<BatchErrorCode>([
+  'DECODE_CMYK',
+  'DECODE_CORRUPT',
+  'DECODE_HEIC_FAILED',
+  'UNSUPPORTED_SVG',
+  'INFERENCE_FAILED',
+  'OPTICAL_FAILED',
+  'EMPTY_MASK_WARNING',
+  'FULL_MASK_WARNING',
+  'ANIMATED_FIRST_FRAME_EXTRACTED',
+  'DOWNSCALED_LARGE_IMAGE',
+  'QUOTA_EXCEEDED',
+  'WEBGPU_DEVICE_LOST',
+  'MODEL_NAN_DETECTED',
+  'MODEL_DOWNLOAD_FAILED',
+]);
+
+function resolveBrushErrorCode(err: unknown): BatchErrorCode {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const candidate = (err as { code?: unknown }).code;
+    if (typeof candidate === 'string' && KNOWN_ERROR_CODES.has(candidate as BatchErrorCode)) {
+      return candidate as BatchErrorCode;
+    }
+  }
+  return 'OPTICAL_FAILED';
+}
 
 function brushOverlayColor(mode: BrushToolMode): string {
   if (mode === 'keep') return '#10B9818C';
@@ -86,6 +120,15 @@ function isTextInputTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+function isInteractiveControlTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest(
+      'button, a, summary, [role="button"], input[type="checkbox"], input[type="radio"]',
+    ),
+  );
+}
+
 export function BrushRefineModal({
   locale,
   filename,
@@ -94,6 +137,7 @@ export function BrushRefineModal({
   sessionMeta,
   isLoading,
   isSaving,
+  onDirtyChange,
   onApplyStroke,
   onUndo,
   onCommit,
@@ -113,12 +157,16 @@ export function BrushRefineModal({
   const [canUndo, setCanUndo] = useState<boolean>(false);
   const [isApplyingStroke, setIsApplyingStroke] = useState<boolean>(false);
   const [lastStrokeMs, setLastStrokeMs] = useState<number | null>(null);
+  const [strokeErrorCode, setStrokeErrorCode] = useState<BatchErrorCode | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState<boolean>(false);
 
+  const modalRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const cursorRingRef = useRef<HTMLDivElement | null>(null);
   const origCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cutoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackBuffersRef = useRef<{ token: number; buffers: InitialBrushBuffers } | null>(null);
 
   const strokePointsRef = useRef<number[]>([]);
   const isDrawingRef = useRef<boolean>(false);
@@ -130,12 +178,31 @@ export function BrushRefineModal({
     visible: false,
   });
 
+  useFocusTrap({
+    isOpen: true,
+    containerRef: modalRef,
+    lockScroll: true,
+  });
+
   const effectiveTool: ActiveTool = isSpaceHeld ? 'pan' : tool;
   const effectiveShowOriginal = showOriginal || isHoldingOriginal;
 
   useEffect(() => {
     setBackdrop(initialBackdrop);
   }, [initialBackdrop]);
+
+  useEffect(() => {
+    onDirtyChange?.(canUndo);
+    if (!canUndo) {
+      setConfirmDiscardOpen(false);
+    }
+  }, [canUndo, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const selectBackdrop = useCallback(
     (next: InspectBackdrop) => {
@@ -145,11 +212,24 @@ export function BrushRefineModal({
     [onBackdropChange],
   );
 
-  // Paint initial full-resolution Original + Cutout RGBA once from off-React-state store,
-  // releasing the raw JS ArrayBuffers immediately and zeroing canvas surfaces on cleanup.
+  // Paint initial full-resolution Original + Cutout RGBA from off-React-state store.
+  // Uses non-destructive peekInitialBuffers when available (StrictMode-idempotent) and
+  // falls back to token-scoped ref caching if only takeInitialBuffers is present.
   useEffect(() => {
     if (!sessionMeta) return;
-    const buffers = brushBufferStore.takeInitialBuffers(sessionMeta.bufferToken);
+    const store = brushBufferStore as PeekableBrushBufferStore;
+    let buffers: InitialBrushBuffers | null = null;
+    if (typeof store.peekInitialBuffers === 'function') {
+      buffers = store.peekInitialBuffers(sessionMeta.bufferToken);
+    } else if (fallbackBuffersRef.current?.token === sessionMeta.bufferToken) {
+      buffers = fallbackBuffersRef.current.buffers;
+    } else {
+      const taken = store.takeInitialBuffers(sessionMeta.bufferToken);
+      if (taken) {
+        fallbackBuffersRef.current = { token: sessionMeta.bufferToken, buffers: taken };
+        buffers = taken;
+      }
+    }
     if (!buffers) return;
     const { width, height, workRgbaBuffer, origRgbaBuffer } = buffers;
 
@@ -215,15 +295,30 @@ export function BrushRefineModal({
   }, []);
 
   const handleUndoClick = useCallback(async () => {
-    if (!canUndo || isApplyingStroke || isSaving) return;
+    if (!canUndo || isApplyingStroke || isSaving || isLoading) return;
     setIsApplyingStroke(true);
+    setStrokeErrorCode(null);
+    setConfirmDiscardOpen(false);
     try {
       const patch = await onUndo();
       paintDirtyPatch(patch);
+    } catch (err) {
+      console.error('[BrushRefineModal][undo]', err);
+      setStrokeErrorCode(resolveBrushErrorCode(err));
     } finally {
       setIsApplyingStroke(false);
     }
-  }, [canUndo, isApplyingStroke, isSaving, onUndo, paintDirtyPatch]);
+  }, [canUndo, isApplyingStroke, isLoading, isSaving, onUndo, paintDirtyPatch]);
+
+  const requestCancel = useCallback(() => {
+    if (isSaving) return;
+    if (canUndo && !confirmDiscardOpen) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    setConfirmDiscardOpen(false);
+    onCancel();
+  }, [canUndo, confirmDiscardOpen, isSaving, onCancel]);
 
   // Direct DOM cursor ring update (120Hz silky-smooth, zero React re-renders per pointermove)
   const syncBrushCursor = useCallback(() => {
@@ -272,6 +367,23 @@ export function BrushRefineModal({
     syncBrushCursor();
   }, [zoom, pan, syncBrushCursor]);
 
+  // Native non-passive wheel listener to suppress page scroll/pinch-zoom cleanly in React 19
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+
+    const handleNativeWheel = (event: globalThis.WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.15 : 0.87;
+      setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
+    };
+
+    stageEl.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      stageEl.removeEventListener('wheel', handleNativeWheel);
+    };
+  }, []);
+
   const handleZoomIn = useCallback(() => {
     setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
   }, []);
@@ -290,13 +402,19 @@ export function BrushRefineModal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isSaving) {
         event.preventDefault();
-        onCancel();
+        if (confirmDiscardOpen) {
+          setConfirmDiscardOpen(false);
+        } else {
+          requestCancel();
+        }
         return;
       }
 
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
-        event.preventDefault();
-        void handleUndoClick();
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
+        if (!isLoading) {
+          event.preventDefault();
+          void handleUndoClick();
+        }
         return;
       }
 
@@ -305,6 +423,9 @@ export function BrushRefineModal({
       }
 
       if (event.code === 'Space' || event.key === ' ') {
+        if (isInteractiveControlTarget(event.target)) {
+          return;
+        }
         event.preventDefault();
         if (!event.repeat) {
           setIsSpaceHeld(true);
@@ -358,7 +479,16 @@ export function BrushRefineModal({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [handleUndoClick, handleZoomIn, handleZoomOut, handleZoomReset, isSaving, onCancel]);
+  }, [
+    confirmDiscardOpen,
+    handleUndoClick,
+    handleZoomIn,
+    handleZoomOut,
+    handleZoomReset,
+    isLoading,
+    isSaving,
+    requestCancel,
+  ]);
 
   const clientToImageCoords = (clientX: number, clientY: number): [number, number] | null => {
     const canvas = overlayCanvasRef.current;
@@ -401,12 +531,6 @@ export function BrushRefineModal({
     if (canvas && ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-  };
-
-  const handleStageWheel = (event: WheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.15 : 0.87;
-    setZoom((prev) => Math.min(4, Math.max(0.5, Number((prev * factor).toFixed(2)))));
   };
 
   const handleCanvasPointerEnter = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -455,8 +579,6 @@ export function BrushRefineModal({
 
   const handleCanvasPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!sessionMeta || isApplyingStroke || isSaving) return;
-    event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
 
     if (event.pointerType !== 'touch') {
       pointerPosRef.current = {
@@ -468,6 +590,8 @@ export function BrushRefineModal({
     }
 
     if (effectiveTool === 'pan' || event.button === 1) {
+      event.stopPropagation();
+      event.currentTarget.setPointerCapture(event.pointerId);
       setIsPanning(true);
       panStartRef.current = {
         x: event.clientX,
@@ -478,8 +602,16 @@ export function BrushRefineModal({
       return;
     }
 
+    // Only primary pointer button (left click / touch / pen contact) initiates a brush stroke
+    if (event.button !== 0) return;
+
     const pt = clientToImageCoords(event.clientX, event.clientY);
     if (!pt) return;
+
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setConfirmDiscardOpen(false);
+    setStrokeErrorCode(null);
     isDrawingRef.current = true;
     activeBrushModeRef.current = effectiveTool;
     strokePointsRef.current = [pt[0], pt[1]];
@@ -520,6 +652,17 @@ export function BrushRefineModal({
     }
   };
 
+  const abortStroke = () => {
+    if (panStartRef.current) {
+      panStartRef.current = null;
+      setIsPanning(false);
+    }
+    if (!isDrawingRef.current) return;
+    isDrawingRef.current = false;
+    strokePointsRef.current = [];
+    clearOverlay();
+  };
+
   const finishStroke = async () => {
     if (panStartRef.current) {
       panStartRef.current = null;
@@ -535,6 +678,7 @@ export function BrushRefineModal({
 
     if (points.length < 2) return;
     setIsApplyingStroke(true);
+    setStrokeErrorCode(null);
     try {
       const patch = await onApplyStroke({
         points,
@@ -543,6 +687,9 @@ export function BrushRefineModal({
         hardness: hardness / 100,
       });
       paintDirtyPatch(patch);
+    } catch (err) {
+      console.error('[BrushRefineModal][stroke]', err);
+      setStrokeErrorCode(resolveBrushErrorCode(err));
     } finally {
       setIsApplyingStroke(false);
     }
@@ -568,17 +715,19 @@ export function BrushRefineModal({
 
   return (
     <div
+      ref={modalRef}
+      tabIndex={-1}
       data-testid="brush-refine-modal"
       role="dialog"
       aria-modal="true"
       aria-label={t('BRUSH_MODAL_TITLE', locale)}
-      className="animate-studio-fade-in fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--bg-canvas)]"
+      className="animate-studio-fade-in fixed inset-0 z-50 flex flex-col overflow-hidden bg-[var(--bg-canvas)] outline-none"
     >
       {/* Single Sleek Top Studio Header Bar (52px desktop) */}
       <header className="studio-glass-header relative z-30 flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
         {/* Left: Brush Icon + Filename + Dimensions + Subtle Dirty-ROI Telemetry Pill */}
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-primary)]">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--accent-text)]">
             <Brush size={15} />
           </span>
 
@@ -597,7 +746,7 @@ export function BrushRefineModal({
           </div>
 
           {isApplyingStroke ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
               <Loader2 size={11} className="animate-spin" />
               <span>{t('BRUSH_STROKE_APPLYING', locale)}</span>
             </span>
@@ -619,7 +768,7 @@ export function BrushRefineModal({
           <button
             type="button"
             data-testid="brush-undo-btn"
-            disabled={!canUndo || isApplyingStroke || isSaving}
+            disabled={!canUndo || isApplyingStroke || isSaving || isLoading}
             onClick={() => void handleUndoClick()}
             aria-label={t('BRUSH_UNDO_BTN', locale)}
             title={`${t('BRUSH_UNDO_BTN', locale)} (Ctrl+Z)`}
@@ -634,7 +783,7 @@ export function BrushRefineModal({
             type="button"
             data-testid="brush-cancel-btn"
             disabled={isSaving}
-            onClick={onCancel}
+            onClick={requestCancel}
             aria-label={t('BRUSH_CANCEL_BTN', locale)}
             title={`${t('BRUSH_CANCEL_BTN', locale)} (Esc)`}
             className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-secondary)] transition hover:border-[var(--status-error)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -647,7 +796,10 @@ export function BrushRefineModal({
             type="button"
             data-testid="brush-save-btn"
             disabled={isLoading || isSaving || isApplyingStroke || !sessionMeta}
-            onClick={() => void onCommit()}
+            onClick={() => {
+              setConfirmDiscardOpen(false);
+              void onCommit();
+            }}
             aria-label={t('BRUSH_SAVE_BTN', locale)}
             className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--status-ok)] px-3.5 text-xs font-semibold text-[#04130D] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -657,11 +809,68 @@ export function BrushRefineModal({
         </div>
       </header>
 
+      {/* Non-Blocking Inline Discard Confirmation Strip (shown when cancelling with unsaved strokes) */}
+      {confirmDiscardOpen && (
+        <div
+          data-testid="brush-discard-confirm"
+          role="alert"
+          className="animate-studio-fade-in z-30 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-4 py-2 text-xs"
+        >
+          <span className="inline-flex items-center gap-2 font-medium text-[var(--status-warn)]">
+            <AlertTriangle size={14} className="shrink-0" />
+            <span>{t('BRUSH_DISCARD_CONFIRM_TEXT', locale)}</span>
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmDiscardOpen(false)}
+              aria-label={t('BRUSH_DISCARD_KEEP_BTN', locale)}
+              className="inline-flex min-h-[36px] cursor-pointer items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--border-strong)]"
+            >
+              {t('BRUSH_DISCARD_KEEP_BTN', locale)}
+            </button>
+            <button
+              type="button"
+              data-testid="brush-discard-confirm-btn"
+              onClick={() => {
+                setConfirmDiscardOpen(false);
+                onCancel();
+              }}
+              aria-label={t('BRUSH_DISCARD_CONFIRM_BTN', locale)}
+              className="inline-flex min-h-[36px] cursor-pointer items-center rounded-lg border border-[var(--status-error)]/55 bg-[var(--status-error-soft)] px-3 text-xs font-semibold text-[var(--status-error-text)] transition hover:bg-[var(--status-error)]/25"
+            >
+              {t('BRUSH_DISCARD_CONFIRM_BTN', locale)}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* In-Modal Error Banner (surfaces optical/stroke/undo errors cleanly) */}
+      {strokeErrorCode && (
+        <div
+          data-testid="brush-error-banner"
+          role="alert"
+          className="animate-studio-fade-in z-30 flex items-center justify-between gap-3 border-b border-[var(--status-error)]/40 bg-[var(--status-error-soft)] px-4 py-2 text-xs font-medium text-[var(--status-error-text)]"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle size={14} className="shrink-0" />
+            <span>{t(strokeErrorCode, locale)}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setStrokeErrorCode(null)}
+            aria-label={t('BATCH_EXPORT_DISMISS', locale)}
+            className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--status-error-text)] transition hover:bg-[var(--status-error)]/15"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Main Workspace Area: Edge-to-Edge Interactive Canvas Stage + Floating Bottom Tool Dock */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           ref={stageRef}
-          onWheel={handleStageWheel}
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
@@ -706,7 +915,7 @@ export function BrushRefineModal({
 
           {isLoading || !sessionMeta ? (
             <div className="studio-glass-panel inline-flex items-center gap-2.5 rounded-xl px-4 py-3 text-xs font-medium text-[var(--text-primary)]">
-              <Loader2 size={16} className="animate-spin text-[var(--accent-primary)]" />
+              <Loader2 size={16} className="animate-spin text-[var(--accent-text)]" />
               <span>{t('BRUSH_LOADING_SESSION', locale)}</span>
             </div>
           ) : (
@@ -741,7 +950,7 @@ export function BrushRefineModal({
                 onPointerDown={handleCanvasPointerDown}
                 onPointerMove={handleCanvasPointerMove}
                 onPointerUp={() => void finishStroke()}
-                onPointerCancel={() => void finishStroke()}
+                onPointerCancel={abortStroke}
                 className="absolute inset-0 h-full w-full touch-none"
                 style={{ cursor: canvasCursor }}
               />
@@ -875,7 +1084,7 @@ export function BrushRefineModal({
                     className="peer absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0"
                   />
                   {effectiveShowOriginal ? (
-                    <Eye size={14} className="text-[var(--accent-primary)]" />
+                    <Eye size={14} className="text-[var(--accent-text)]" />
                   ) : (
                     <EyeOff size={14} />
                   )}

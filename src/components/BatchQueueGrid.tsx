@@ -1,8 +1,9 @@
-import { type ChangeEvent, useRef, useState } from 'react';
+import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../core/i18n';
 import type {
   BatchItemMeta,
   BatchSnapshot,
+  ExportFormat,
   ExportPreset,
   InspectBackdrop,
   Locale,
@@ -18,7 +19,6 @@ import {
   Loader2,
   Pause,
   Play,
-  Plus,
   SplitSquareHorizontal,
   Trash2,
   WandSparkles,
@@ -49,16 +49,15 @@ interface BatchQueueGridProps {
   onInspectItem: (itemId: string) => void;
   onRefineItem: (itemId: string) => void;
   onQuickSolidRecut: (itemId: string) => void;
-  onAddFiles?: (files: File[]) => void;
-  addDisabled?: boolean;
   onDismissExportSummary?: () => void;
 }
 
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
+function formatDuration(seconds: number, locale: Locale): string {
+  const secUnit = t('TIME_UNIT_SEC', locale);
+  if (seconds < 60) return `${seconds}${secUnit}`;
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
-  return `${mins}m ${secs}s`;
+  return `${mins}${t('TIME_UNIT_MIN', locale)} ${secs}${secUnit}`;
 }
 
 function formatKiB(bytes: number): string {
@@ -75,9 +74,9 @@ function hasManualReviewWarning(item: BatchItemMeta): boolean {
 }
 
 function formatBadgeColor(status: BatchItemMeta['status'], flushed: boolean): string {
-  if (status === 'error') return 'var(--status-error)';
-  if (status === 'processing') return 'var(--accent-primary)';
-  if (status === 'done') return flushed ? 'var(--accent-primary)' : 'var(--status-ok)';
+  if (status === 'error') return 'var(--status-error-text)';
+  if (status === 'processing') return 'var(--accent-text)';
+  if (status === 'done') return flushed ? 'var(--accent-text)' : 'var(--status-ok)';
   return 'var(--text-secondary)';
 }
 
@@ -121,6 +120,288 @@ const BACKDROP_OPTIONS = [
   ['neon', 'BACKDROP_NEON'],
 ] as const;
 
+interface BatchItemCardProps {
+  item: BatchItemMeta;
+  locale: Locale;
+  inspectBackdrop: InspectBackdrop;
+  backdropStyle: CSSProperties | undefined;
+  targetFormat: ExportFormat;
+  isBatchRunning: boolean;
+  isExporting: boolean;
+  isItemExporting: boolean;
+  onInspectItem: (itemId: string) => void;
+  onRefineItem: (itemId: string) => void;
+  onQuickSolidRecut: (itemId: string) => void;
+  onDownloadSingle: (itemId: string) => void;
+}
+
+const BatchItemCard = memo(function BatchItemCard({
+  item,
+  locale,
+  inspectBackdrop,
+  backdropStyle,
+  targetFormat,
+  isBatchRunning,
+  isExporting,
+  isItemExporting,
+  onInspectItem,
+  onRefineItem,
+  onQuickSolidRecut,
+  onDownloadSingle,
+}: BatchItemCardProps) {
+  const badgeColor = formatBadgeColor(item.status, item.chunkFlushed);
+  const manualReview = hasManualReviewWarning(item);
+  const totalMs =
+    item.aiElapsedMs !== null || item.opticalElapsedMs !== null
+      ? (item.aiElapsedMs ?? 0) + (item.opticalElapsedMs ?? 0)
+      : null;
+  const timingTooltip =
+    item.aiElapsedMs !== null || item.opticalElapsedMs !== null
+      ? `AI ${item.aiElapsedMs ?? 0}ms · ${t('CARD_TIMING_OPTICAL_LABEL', locale)} ${item.opticalElapsedMs ?? 0}ms · ${item.savedToOpfs ? 'OPFS' : 'RAM'}`
+      : undefined;
+
+  const cardBorderClass =
+    item.status === 'processing'
+      ? 'border-[var(--accent-primary)]/50'
+      : item.status === 'error'
+        ? 'border-[var(--status-error)]/40'
+        : 'border-[var(--border-subtle)] hover:border-[var(--border-strong)]';
+
+  const workerActionDisabled = isExporting || isBatchRunning;
+
+  return (
+    <article
+      data-testid={`batch-card-${item.itemId}`}
+      className={`studio-batch-card group flex flex-col overflow-hidden rounded-xl border bg-[var(--bg-elevated)]/70 shadow-[var(--shadow-studio-sm)] transition duration-200 hover:-translate-y-0.5 hover:shadow-[var(--shadow-studio-md)] ${cardBorderClass}`}
+    >
+      {/* Preview Stage */}
+      <div
+        className={`relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden p-3 ${
+          inspectBackdrop === 'checker' ? 'bg-inspect-checker' : ''
+        }`}
+        style={backdropStyle}
+      >
+        {item.thumbUrl ? (
+          <button
+            type="button"
+            disabled={item.status !== 'done' || isExporting}
+            onClick={() => onInspectItem(item.itemId)}
+            aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
+            className={`flex h-full w-full items-center justify-center border-0 bg-transparent p-0 ${
+              item.status === 'done' && !isExporting ? 'cursor-zoom-in' : 'cursor-default'
+            }`}
+          >
+            <img
+              src={item.thumbUrl}
+              alt={item.filename}
+              loading="lazy"
+              decoding="async"
+              className="max-h-full max-w-full object-contain drop-shadow-[0_2px_8px_rgba(0,0,0,0.3)] transition-transform duration-200 group-hover:scale-[1.02]"
+            />
+          </button>
+        ) : (
+          <div className="flex flex-col items-center gap-2 rounded-lg bg-[#0B0D12]/75 px-3 py-2 backdrop-blur-sm">
+            {item.status === 'processing' && (
+              <Loader2 size={18} className="animate-spin text-[var(--accent-text)]" />
+            )}
+            {item.status === 'error' && (
+              <AlertCircle size={18} className="text-[var(--status-error-text)]" />
+            )}
+            <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
+              {item.status === 'error'
+                ? t('BATCH_ITEM_ERROR', locale)
+                : item.status === 'processing'
+                  ? t(item.workerStatus, locale)
+                  : t('BATCH_ITEM_QUEUED', locale)}
+            </span>
+          </div>
+        )}
+
+        {/* Top-Left Mode Chip */}
+        {item.status === 'done' &&
+          (item.mattingMode === 'auto' ? (
+            <span
+              data-testid={`card-mode-badge-${item.itemId}`}
+              title={t(item.autoModeReason, locale)}
+              className="pointer-events-none absolute top-2 left-2 rounded-md border border-white/10 bg-[#0B0D12]/80 px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm"
+              style={{
+                color:
+                  item.resolvedMattingMode === 'solid_graphic'
+                    ? 'var(--accent-text)'
+                    : 'var(--status-ok)',
+              }}
+            >
+              {item.resolvedMattingMode === 'solid_graphic'
+                ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
+                : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
+            </span>
+          ) : item.mattingMode === 'solid_graphic' &&
+            item.resolvedMattingMode === 'solid_graphic' ? (
+            <span
+              data-testid={`card-mode-badge-${item.itemId}`}
+              className="pointer-events-none absolute top-2 left-2 rounded-md border border-white/10 bg-[#0B0D12]/80 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-text)] backdrop-blur-sm"
+            >
+              {t('BATCH_CARD_MODE_SOLID', locale)}
+            </span>
+          ) : item.autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' ? (
+            <span
+              data-testid={`card-mode-badge-${item.itemId}`}
+              title={t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
+              className="pointer-events-none absolute top-2 left-2 rounded-md border border-[var(--status-warn)]/30 bg-[#0B0D12]/85 px-2 py-0.5 text-[10px] font-medium text-[var(--status-warn)] backdrop-blur-sm"
+            >
+              {t('BATCH_CARD_MODE_FALLBACK', locale)}
+            </span>
+          ) : null)}
+
+        {/* Top-Right Compact Status Pill */}
+        <span
+          data-testid={`card-status-${item.itemId}`}
+          className="font-mono-metrics pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0B0D12]/85 px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm"
+          style={{ color: badgeColor }}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              item.status === 'processing' ? 'animate-studio-pulse' : ''
+            }`}
+            style={{ backgroundColor: badgeColor }}
+          />
+          <span>
+            {item.status === 'done'
+              ? item.chunkFlushed
+                ? t('BATCH_ITEM_DOWNLOADED', locale)
+                : t('BATCH_ITEM_DONE', locale)
+              : item.status === 'error'
+                ? t('BATCH_ITEM_ERROR', locale)
+                : item.status === 'processing'
+                  ? t('BATCH_ITEM_PROCESSING', locale)
+                  : t('BATCH_ITEM_QUEUED', locale)}
+          </span>
+        </span>
+
+        {/* Hover Inspect Hint */}
+        {item.thumbUrl && item.status === 'done' && (
+          <span className="pointer-events-none absolute bottom-2 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/10 bg-[#0B0D12]/80 px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100">
+            <Eye size={11} />
+            <span>{t('BATCH_CARD_INSPECT_HINT', locale)}</span>
+          </span>
+        )}
+      </div>
+
+      {/* Card Footer Metadata & Actions */}
+      <div className="flex flex-1 flex-col gap-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 p-3">
+        <div className="min-w-0">
+          <p
+            title={item.filename}
+            className="truncate text-xs font-semibold text-[var(--text-primary)]"
+          >
+            {item.filename}
+          </p>
+
+          <div
+            title={timingTooltip}
+            className="font-mono-metrics mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]"
+          >
+            {item.width && item.height && (
+              <span>
+                {item.width}×{item.height}
+              </span>
+            )}
+            {totalMs !== null && <span>· {totalMs}ms</span>}
+            {item.basePngBytes > 0 && <span>· {formatKiB(item.basePngBytes)}</span>}
+          </div>
+        </div>
+
+        {item.status === 'done' &&
+          item.solidBgDetected &&
+          item.resolvedMattingMode === 'photo_ai' && (
+            <button
+              type="button"
+              data-testid={`card-recut-solid-${item.itemId}`}
+              disabled={workerActionDisabled}
+              onClick={() => onQuickSolidRecut(item.itemId)}
+              aria-label={`${t('MATTING_RECUT_SOLID_BTN', locale)} ${item.filename}`}
+              className="inline-flex min-h-[36px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2.5 text-[11px] font-semibold text-[var(--status-warn)] transition hover:bg-[var(--status-warn)]/20 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <WandSparkles size={13} />
+              <span>{t('MATTING_RECUT_SOLID_BTN', locale)}</span>
+            </button>
+          )}
+
+        {item.errorCode && (
+          <div
+            data-testid={`card-error-${item.itemId}`}
+            className="flex items-start gap-1.5 rounded-lg border border-[var(--status-error)]/35 bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-error-text)]"
+          >
+            <AlertCircle size={13} className="mt-0.5 shrink-0" />
+            <span>{t(item.errorCode, locale)}</span>
+          </div>
+        )}
+
+        {item.warnings.length > 0 && (
+          <div
+            data-testid={`card-warnings-${item.itemId}`}
+            className="flex items-start gap-1.5 rounded-lg border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-warn)]"
+          >
+            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 space-y-0.5">
+              {manualReview && (
+                <p className="font-semibold">{t('BATCH_ITEM_MANUAL_REVIEW', locale)}</p>
+              )}
+              {item.warnings.map((code) => (
+                <p key={code}>{t(code, locale)}</p>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {item.status === 'done' && (
+          <div className="mt-auto grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto] gap-1.5 pt-0.5">
+            <button
+              type="button"
+              data-testid={`card-compare-${item.itemId}`}
+              disabled={isExporting}
+              onClick={() => onInspectItem(item.itemId)}
+              aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
+              className="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <SplitSquareHorizontal size={13} className="shrink-0 text-[var(--text-secondary)]" />
+              <span className="truncate">{t('CARD_COMPARE_BTN', locale)}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`card-brush-${item.itemId}`}
+              disabled={workerActionDisabled}
+              onClick={() => onRefineItem(item.itemId)}
+              aria-label={`${t('CARD_BRUSH_BTN', locale)} ${item.filename}`}
+              className="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Brush size={13} className="shrink-0 text-[var(--text-secondary)]" />
+              <span className="truncate">{t('CARD_BRUSH_BTN', locale)}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`card-download-${item.itemId}`}
+              disabled={isExporting || isItemExporting}
+              onClick={() => onDownloadSingle(item.itemId)}
+              aria-label={`${t('BATCH_ITEM_DOWNLOAD_BTN', locale)} ${item.filename}`}
+              className="font-mono-metrics inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isItemExporting ? (
+                <Loader2 size={13} className="animate-spin text-[var(--accent-text)]" />
+              ) : (
+                <Download size={13} className="text-[var(--accent-text)]" />
+              )}
+              <span>.{targetFormat}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
+  );
+});
+
 export function BatchQueueGrid({
   locale,
   snapshot,
@@ -138,17 +419,40 @@ export function BatchQueueGrid({
   onInspectItem,
   onRefineItem,
   onQuickSolidRecut,
-  onAddFiles,
-  addDisabled = false,
   onDismissExportSummary,
 }: BatchQueueGridProps) {
   const [activeFilter, setActiveFilter] = useState<QueueFilter>('all');
-  const quickAddInputRef = useRef<HTMLInputElement | null>(null);
+  const [confirmClearArmed, setConfirmClearArmed] = useState<boolean>(false);
+  const clearTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current !== null) {
+        window.clearTimeout(clearTimerRef.current);
+      }
+    };
+  }, []);
+
+  const disarmClearConfirm = () => {
+    if (clearTimerRef.current !== null) {
+      window.clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+    setConfirmClearArmed(false);
+  };
+
+  const backdropStyle = useMemo<CSSProperties | undefined>(() => {
+    if (inspectBackdrop === 'black') return { backgroundColor: 'var(--inspect-black)' };
+    if (inspectBackdrop === 'white') return { backgroundColor: 'var(--inspect-white)' };
+    if (inspectBackdrop === 'neon') return { backgroundColor: 'var(--inspect-neon)' };
+    return undefined;
+  }, [inspectBackdrop]);
 
   if (snapshot.totalCount === 0) {
     return null;
   }
 
+  const isBatchRunning = snapshot.status === 'running';
   const processedCount = snapshot.completedCount + snapshot.failedCount;
   const progressPct =
     snapshot.totalCount > 0 ? Math.round((processedCount / snapshot.totalCount) * 100) : 0;
@@ -171,22 +475,28 @@ export function BatchQueueGrid({
     return true;
   });
 
-  const handleQuickAddChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = '';
-    if (files.length > 0) {
-      onAddFiles?.(files);
+  const needsClearConfirm = snapshot.completedCount > 0 || isBatchRunning;
+  const handleClearClick = () => {
+    if (needsClearConfirm && !confirmClearArmed) {
+      setConfirmClearArmed(true);
+      if (clearTimerRef.current !== null) {
+        window.clearTimeout(clearTimerRef.current);
+      }
+      clearTimerRef.current = window.setTimeout(() => {
+        clearTimerRef.current = null;
+        setConfirmClearArmed(false);
+      }, 4500);
+      return;
     }
+    disarmClearConfirm();
+    onClear();
   };
 
-  const backdropStyle =
-    inspectBackdrop === 'black'
-      ? { backgroundColor: 'var(--inspect-black)' }
-      : inspectBackdrop === 'white'
-        ? { backgroundColor: 'var(--inspect-white)' }
-        : inspectBackdrop === 'neon'
-          ? { backgroundColor: 'var(--inspect-neon)' }
-          : undefined;
+  const primaryDownloadLabel = isExporting
+    ? t('BATCH_EXPORTING_LABEL', locale)
+    : isSingleDirectBypass
+      ? `${t('BATCH_DOWNLOAD_SINGLE_FILE', locale)} (.${targetFormat})`
+      : `${t('BATCH_DOWNLOAD_ALL_ZIP', locale)} (${exportableNowCount})`;
 
   const filterPillClass = (active: boolean) =>
     `inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
@@ -205,16 +515,14 @@ export function BatchQueueGrid({
       <div className="sticky top-14 z-20 rounded-t-2xl border-b border-[var(--border-subtle)] bg-[var(--bg-glass-elevated)] px-5 py-3.5 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Batch Status & Telemetry */}
-          <div className="min-w-0">
+          <div className="min-w-0" role="status" aria-live="polite">
             <div className="flex flex-wrap items-center gap-2">
               <span
                 data-testid="batch-status-badge"
                 className="font-mono-metrics inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)]"
               >
                 <span
-                  className={`h-2 w-2 rounded-full ${
-                    snapshot.status === 'running' ? 'animate-studio-pulse' : ''
-                  }`}
+                  className={`h-2 w-2 rounded-full ${isBatchRunning ? 'animate-studio-pulse' : ''}`}
                   style={{ backgroundColor: statusDotColor(snapshot.status) }}
                 />
                 <span>
@@ -243,7 +551,7 @@ export function BatchQueueGrid({
 
               {snapshot.etaSeconds !== null && (
                 <span data-testid="batch-eta">
-                  {t('BATCH_ETA_LABEL', locale)}: ~{formatDuration(snapshot.etaSeconds)}
+                  {t('BATCH_ETA_LABEL', locale)}: ~{formatDuration(snapshot.etaSeconds, locale)}
                 </span>
               )}
 
@@ -253,10 +561,10 @@ export function BatchQueueGrid({
                 </span>
               )}
 
-              {snapshot.status === 'running' && (
+              {isBatchRunning && (
                 <span
                   data-testid="worker-status-text"
-                  className="inline-flex items-center gap-1.5 text-[var(--accent-primary)]"
+                  className="inline-flex items-center gap-1.5 text-[var(--accent-text)]"
                 >
                   <Loader2 size={12} className="animate-spin" />
                   <span>{t(snapshot.activeWorkerStatus, locale)}</span>
@@ -267,7 +575,7 @@ export function BatchQueueGrid({
 
           {/* Right-Aligned Action Cluster */}
           <div className="flex flex-wrap items-center gap-2">
-            {snapshot.status === 'running' && (
+            {isBatchRunning && (
               <button
                 type="button"
                 data-testid="batch-pause-btn"
@@ -288,58 +596,60 @@ export function BatchQueueGrid({
                 aria-label={t('BATCH_RESUME_BTN', locale)}
                 className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/60 bg-[var(--accent-soft)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--accent-primary)]/25"
               >
-                <Play size={13} className="text-[var(--accent-primary)]" />
+                <Play size={13} className="text-[var(--accent-text)]" />
                 <span>{t('BATCH_RESUME_BTN', locale)}</span>
               </button>
             )}
 
-            {onAddFiles && (
-              <>
-                <input
-                  ref={quickAddInputRef}
-                  type="file"
-                  multiple
-                  accept="image/*,.heic,.heif,.svg"
-                  disabled={addDisabled || isExporting}
-                  onChange={handleQuickAddChange}
-                  className="sr-only"
-                />
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="batch-clear-btn"
+                disabled={isExporting}
+                onClick={handleClearClick}
+                aria-label={
+                  confirmClearArmed
+                    ? t('BATCH_CLEAR_CONFIRM_BTN', locale)
+                    : t('BATCH_CLEAR_BTN', locale)
+                }
+                className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  confirmClearArmed
+                    ? 'border-[var(--status-error)]/70 bg-[var(--status-error-soft)] font-semibold text-[var(--status-error-text)]'
+                    : 'border-[var(--border-subtle)] bg-transparent text-[var(--text-secondary)] hover:border-[var(--status-error)]/60 hover:bg-[var(--status-error-soft)] hover:text-[var(--status-error-text)]'
+                }`}
+              >
+                <Trash2 size={14} />
+                <span className={confirmClearArmed ? 'inline' : 'hidden sm:inline'}>
+                  {confirmClearArmed
+                    ? t('BATCH_CLEAR_CONFIRM_BTN', locale)
+                    : t('BATCH_CLEAR_BTN', locale)}
+                </span>
+              </button>
+
+              {confirmClearArmed && (
                 <button
                   type="button"
-                  disabled={addDisabled || isExporting}
-                  onClick={() => quickAddInputRef.current?.click()}
-                  aria-label={t('BATCH_ADD_IMAGES_BTN', locale)}
-                  className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={disarmClearConfirm}
+                  aria-label={t('BATCH_CLEAR_CANCEL_LABEL', locale)}
+                  className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
-                  <Plus size={14} />
-                  <span className="hidden sm:inline">{t('BATCH_ADD_IMAGES_BTN', locale)}</span>
+                  <X size={13} />
                 </button>
-              </>
-            )}
+              )}
+            </div>
 
-            <button
-              type="button"
-              data-testid="batch-clear-btn"
-              disabled={isExporting}
-              onClick={onClear}
-              aria-label={t('BATCH_CLEAR_BTN', locale)}
-              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-transparent px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--status-error)]/60 hover:bg-[var(--status-error-soft)] hover:text-[var(--status-error)] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Trash2 size={14} />
-              <span className="hidden sm:inline">{t('BATCH_CLEAR_BTN', locale)}</span>
-            </button>
+            <span
+              aria-hidden="true"
+              className="mx-0.5 hidden h-5 w-px bg-[var(--border-subtle)] sm:block"
+            />
 
             <button
               type="button"
               data-testid="batch-download-primary-btn"
               disabled={isExporting || exportableNowCount === 0}
               onClick={onDownloadAll}
-              aria-label={
-                isSingleDirectBypass
-                  ? t('BATCH_DOWNLOAD_SINGLE_FILE', locale)
-                  : t('BATCH_DOWNLOAD_ALL_ZIP', locale)
-              }
-              className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.4),0_0_20px_var(--accent-glow)] transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
+              aria-label={primaryDownloadLabel}
+              className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg bg-[var(--cta-primary-bg)] px-4 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.4),0_0_20px_var(--accent-glow)] transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
             >
               {isExporting ? (
                 <Loader2 size={15} className="animate-spin" />
@@ -348,13 +658,7 @@ export function BatchQueueGrid({
               ) : (
                 <Archive size={15} />
               )}
-              <span>
-                {isExporting
-                  ? t('BATCH_EXPORTING_LABEL', locale)
-                  : isSingleDirectBypass
-                    ? `${t('BATCH_DOWNLOAD_SINGLE_FILE', locale)} (.${targetFormat})`
-                    : `${t('BATCH_DOWNLOAD_ALL_ZIP', locale)} (${exportableNowCount})`}
-              </span>
+              <span>{primaryDownloadLabel}</span>
             </button>
           </div>
         </div>
@@ -363,8 +667,13 @@ export function BatchQueueGrid({
         <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[var(--bg-canvas)]/90">
           <div
             data-testid="batch-progress-bar"
+            role="progressbar"
+            aria-label={t('BATCH_QUEUE_TITLE', locale)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progressPct}
             className={`h-full rounded-full transition-all duration-300 ${
-              snapshot.status === 'running' ? 'studio-shimmer' : ''
+              isBatchRunning ? 'studio-shimmer' : ''
             }`}
             style={{
               width: `${progressPct}%`,
@@ -387,7 +696,7 @@ export function BatchQueueGrid({
           <button
             type="button"
             aria-pressed={activeFilter === 'all'}
-            aria-label={t('BATCH_FILTER_ALL', locale)}
+            aria-label={`${t('BATCH_FILTER_ALL', locale)} (${snapshot.totalCount})`}
             onClick={() => setActiveFilter('all')}
             className={filterPillClass(activeFilter === 'all')}
           >
@@ -400,7 +709,7 @@ export function BatchQueueGrid({
           <button
             type="button"
             aria-pressed={activeFilter === 'ready'}
-            aria-label={t('BATCH_FILTER_READY', locale)}
+            aria-label={`${t('BATCH_FILTER_READY', locale)} (${readyCount})`}
             onClick={() => setActiveFilter('ready')}
             className={filterPillClass(activeFilter === 'ready')}
           >
@@ -415,7 +724,7 @@ export function BatchQueueGrid({
             <button
               type="button"
               aria-pressed={activeFilter === 'review'}
-              aria-label={t('BATCH_FILTER_REVIEW', locale)}
+              aria-label={`${t('BATCH_FILTER_REVIEW', locale)} (${reviewCount})`}
               onClick={() => setActiveFilter('review')}
               className={filterPillClass(activeFilter === 'review')}
             >
@@ -431,13 +740,13 @@ export function BatchQueueGrid({
             <button
               type="button"
               aria-pressed={activeFilter === 'failed'}
-              aria-label={t('BATCH_FILTER_FAILED', locale)}
+              aria-label={`${t('BATCH_FILTER_FAILED', locale)} (${failedCount})`}
               onClick={() => setActiveFilter('failed')}
               className={filterPillClass(activeFilter === 'failed')}
             >
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-error)]" />
               <span>{t('BATCH_FILTER_FAILED', locale)}</span>
-              <span className="font-mono-metrics rounded-full bg-[var(--status-error-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--status-error)]">
+              <span className="font-mono-metrics rounded-full bg-[var(--status-error-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--status-error-text)]">
                 {failedCount}
               </span>
             </button>
@@ -495,6 +804,8 @@ export function BatchQueueGrid({
       {lastExportSummary && (
         <div
           data-testid="export-feedback"
+          role="status"
+          aria-live="polite"
           className="animate-studio-fade-in mx-5 mt-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--status-ok)]/35 bg-[var(--status-ok-soft)] px-3.5 py-2 text-xs text-[var(--text-primary)]"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -539,267 +850,23 @@ export function BatchQueueGrid({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {filteredItems.map((item) => {
-              const badgeColor = formatBadgeColor(item.status, item.chunkFlushed);
-              const manualReview = hasManualReviewWarning(item);
-              const totalMs =
-                item.aiElapsedMs !== null || item.opticalElapsedMs !== null
-                  ? (item.aiElapsedMs ?? 0) + (item.opticalElapsedMs ?? 0)
-                  : null;
-              const timingTooltip =
-                item.aiElapsedMs !== null || item.opticalElapsedMs !== null
-                  ? `AI ${item.aiElapsedMs ?? 0}ms · Optical ${item.opticalElapsedMs ?? 0}ms · ${item.savedToOpfs ? 'OPFS' : 'RAM'}`
-                  : undefined;
-
-              const cardBorderClass =
-                item.status === 'processing'
-                  ? 'border-[var(--accent-primary)]/50'
-                  : item.status === 'error'
-                    ? 'border-[var(--status-error)]/40'
-                    : 'border-[var(--border-subtle)] hover:border-[var(--border-strong)]';
-
-              return (
-                <article
-                  key={item.itemId}
-                  data-testid={`batch-card-${item.itemId}`}
-                  className={`group flex flex-col overflow-hidden rounded-xl border bg-[var(--bg-elevated)]/70 shadow-[var(--shadow-studio-sm)] transition duration-200 hover:-translate-y-0.5 hover:shadow-[var(--shadow-studio-md)] ${cardBorderClass}`}
-                >
-                  {/* Preview Stage */}
-                  <div
-                    className={`relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden p-3 ${
-                      inspectBackdrop === 'checker' ? 'bg-inspect-checker' : ''
-                    }`}
-                    style={backdropStyle}
-                  >
-                    {item.thumbUrl ? (
-                      <button
-                        type="button"
-                        disabled={item.status !== 'done' || isExporting}
-                        onClick={() => onInspectItem(item.itemId)}
-                        aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
-                        className={`flex h-full w-full items-center justify-center border-0 bg-transparent p-0 ${
-                          item.status === 'done' && !isExporting
-                            ? 'cursor-zoom-in'
-                            : 'cursor-default'
-                        }`}
-                      >
-                        <img
-                          src={item.thumbUrl}
-                          alt={item.filename}
-                          className="max-h-full max-w-full object-contain drop-shadow-[0_2px_8px_rgba(0,0,0,0.3)] transition-transform duration-200 group-hover:scale-[1.02]"
-                        />
-                      </button>
-                    ) : (
-                      <div className="flex flex-col items-center gap-2 rounded-lg bg-[#0B0D12]/75 px-3 py-2 backdrop-blur-sm">
-                        {item.status === 'processing' && (
-                          <Loader2
-                            size={18}
-                            className="animate-spin text-[var(--accent-primary)]"
-                          />
-                        )}
-                        {item.status === 'error' && (
-                          <AlertCircle size={18} className="text-[var(--status-error)]" />
-                        )}
-                        <span className="font-mono-metrics text-[11px] text-[var(--text-secondary)]">
-                          {item.status === 'error'
-                            ? t('BATCH_ITEM_ERROR', locale)
-                            : item.status === 'processing'
-                              ? t(item.workerStatus, locale)
-                              : t('BATCH_ITEM_QUEUED', locale)}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Top-Left Mode Chip */}
-                    {item.status === 'done' &&
-                      (item.mattingMode === 'auto' ? (
-                        <span
-                          data-testid={`card-mode-badge-${item.itemId}`}
-                          title={t(item.autoModeReason, locale)}
-                          className="pointer-events-none absolute top-2 left-2 rounded-md border border-white/10 bg-[#0B0D12]/80 px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm"
-                          style={{
-                            color:
-                              item.resolvedMattingMode === 'solid_graphic'
-                                ? 'var(--accent-primary)'
-                                : 'var(--status-ok)',
-                          }}
-                        >
-                          {item.resolvedMattingMode === 'solid_graphic'
-                            ? t('MATTING_AUTO_RESOLVED_SOLID', locale)
-                            : t('MATTING_AUTO_RESOLVED_PHOTO', locale)}
-                        </span>
-                      ) : item.mattingMode === 'solid_graphic' &&
-                        item.resolvedMattingMode === 'solid_graphic' ? (
-                        <span
-                          data-testid={`card-mode-badge-${item.itemId}`}
-                          className="pointer-events-none absolute top-2 left-2 rounded-md border border-white/10 bg-[#0B0D12]/80 px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] backdrop-blur-sm"
-                        >
-                          {t('BATCH_CARD_MODE_SOLID', locale)}
-                        </span>
-                      ) : item.autoModeReason === 'MANUAL_SOLID_FALLBACK_PHOTO' ? (
-                        <span
-                          data-testid={`card-mode-badge-${item.itemId}`}
-                          title={t('MANUAL_SOLID_FALLBACK_PHOTO', locale)}
-                          className="pointer-events-none absolute top-2 left-2 rounded-md border border-[var(--status-warn)]/30 bg-[#0B0D12]/85 px-2 py-0.5 text-[10px] font-medium text-[var(--status-warn)] backdrop-blur-sm"
-                        >
-                          {t('BATCH_CARD_MODE_FALLBACK', locale)}
-                        </span>
-                      ) : null)}
-
-                    {/* Top-Right Compact Status Pill */}
-                    <span
-                      data-testid={`card-status-${item.itemId}`}
-                      className="font-mono-metrics pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0B0D12]/85 px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm"
-                      style={{ color: badgeColor }}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          item.status === 'processing' ? 'animate-studio-pulse' : ''
-                        }`}
-                        style={{ backgroundColor: badgeColor }}
-                      />
-                      <span>
-                        {item.status === 'done'
-                          ? item.chunkFlushed
-                            ? t('BATCH_ITEM_DOWNLOADED', locale)
-                            : t('BATCH_ITEM_DONE', locale)
-                          : item.status === 'error'
-                            ? t('BATCH_ITEM_ERROR', locale)
-                            : item.status === 'processing'
-                              ? t('BATCH_ITEM_PROCESSING', locale)
-                              : t('BATCH_ITEM_QUEUED', locale)}
-                      </span>
-                    </span>
-
-                    {/* Hover Inspect Hint */}
-                    {item.thumbUrl && item.status === 'done' && (
-                      <span className="pointer-events-none absolute bottom-2 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/10 bg-[#0B0D12]/80 px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100">
-                        <Eye size={11} />
-                        <span>{t('BATCH_CARD_INSPECT_HINT', locale)}</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Card Footer Metadata & Actions */}
-                  <div className="flex flex-1 flex-col gap-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 p-3">
-                    <div className="min-w-0">
-                      <p
-                        title={item.filename}
-                        className="truncate text-xs font-semibold text-[var(--text-primary)]"
-                      >
-                        {item.filename}
-                      </p>
-
-                      <div
-                        title={timingTooltip}
-                        className="font-mono-metrics mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]"
-                      >
-                        {item.width && item.height && (
-                          <span>
-                            {item.width}×{item.height}
-                          </span>
-                        )}
-                        {totalMs !== null && <span>· {totalMs}ms</span>}
-                        {item.basePngBytes > 0 && <span>· {formatKiB(item.basePngBytes)}</span>}
-                      </div>
-                    </div>
-
-                    {item.status === 'done' &&
-                      item.solidBgDetected &&
-                      item.resolvedMattingMode === 'photo_ai' && (
-                        <button
-                          type="button"
-                          data-testid={`card-recut-solid-${item.itemId}`}
-                          disabled={isExporting}
-                          onClick={() => onQuickSolidRecut(item.itemId)}
-                          aria-label={`${t('MATTING_RECUT_SOLID_BTN', locale)} ${item.filename}`}
-                          className="inline-flex min-h-[36px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2.5 text-[11px] font-semibold text-[var(--status-warn)] transition hover:bg-[var(--status-warn)]/20 disabled:opacity-50"
-                        >
-                          <WandSparkles size={13} />
-                          <span>{t('MATTING_RECUT_SOLID_BTN', locale)}</span>
-                        </button>
-                      )}
-
-                    {item.errorCode && (
-                      <div
-                        data-testid={`card-error-${item.itemId}`}
-                        className="flex items-start gap-1.5 rounded-lg border border-[var(--status-error)]/35 bg-[var(--status-error-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-error)]"
-                      >
-                        <AlertCircle size={13} className="mt-0.5 shrink-0" />
-                        <span>{t(item.errorCode, locale)}</span>
-                      </div>
-                    )}
-
-                    {item.warnings.length > 0 && (
-                      <div
-                        data-testid={`card-warnings-${item.itemId}`}
-                        className="flex items-start gap-1.5 rounded-lg border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--status-warn)]"
-                      >
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                        <div className="min-w-0 space-y-0.5">
-                          {manualReview && (
-                            <p className="font-semibold">{t('BATCH_ITEM_MANUAL_REVIEW', locale)}</p>
-                          )}
-                          {item.warnings.map((code) => (
-                            <p key={code}>{t(code, locale)}</p>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {item.status === 'done' && (
-                      <div className="mt-auto grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto] gap-1.5 pt-0.5">
-                        <button
-                          type="button"
-                          data-testid={`card-compare-${item.itemId}`}
-                          disabled={isExporting}
-                          onClick={() => onInspectItem(item.itemId)}
-                          aria-label={`${t('CARD_COMPARE_BTN', locale)} ${item.filename}`}
-                          className="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                        >
-                          <SplitSquareHorizontal
-                            size={13}
-                            className="shrink-0 text-[var(--text-secondary)]"
-                          />
-                          <span className="truncate">{t('CARD_COMPARE_BTN', locale)}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`card-brush-${item.itemId}`}
-                          disabled={isExporting}
-                          onClick={() => onRefineItem(item.itemId)}
-                          aria-label={`${t('CARD_BRUSH_BTN', locale)} ${item.filename}`}
-                          className="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
-                        >
-                          <Brush size={13} className="shrink-0 text-[var(--text-secondary)]" />
-                          <span className="truncate">{t('CARD_BRUSH_BTN', locale)}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`card-download-${item.itemId}`}
-                          disabled={isExporting || exportingItemId === item.itemId}
-                          onClick={() => onDownloadSingle(item.itemId)}
-                          aria-label={`${t('BATCH_ITEM_DOWNLOAD_BTN', locale)} ${item.filename}`}
-                          className="font-mono-metrics inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/25 disabled:opacity-50"
-                        >
-                          {exportingItemId === item.itemId ? (
-                            <Loader2
-                              size={13}
-                              className="animate-spin text-[var(--accent-primary)]"
-                            />
-                          ) : (
-                            <Download size={13} className="text-[var(--accent-primary)]" />
-                          )}
-                          <span>.{targetFormat}</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
+            {filteredItems.map((item) => (
+              <BatchItemCard
+                key={item.itemId}
+                item={item}
+                locale={locale}
+                inspectBackdrop={inspectBackdrop}
+                backdropStyle={backdropStyle}
+                targetFormat={targetFormat}
+                isBatchRunning={isBatchRunning}
+                isExporting={isExporting}
+                isItemExporting={exportingItemId === item.itemId}
+                onInspectItem={onInspectItem}
+                onRefineItem={onRefineItem}
+                onQuickSolidRecut={onQuickSolidRecut}
+                onDownloadSingle={onDownloadSingle}
+              />
+            ))}
           </div>
         )}
       </div>

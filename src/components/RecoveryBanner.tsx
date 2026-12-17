@@ -59,7 +59,7 @@ export function RecoveryBanner({
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-error)]/30 bg-[var(--bg-surface)]/80 text-[var(--status-error)]">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--status-error)]/30 bg-[var(--bg-surface)]/80 text-[var(--status-error-text)]">
                 <AlertCircle size={17} />
               </div>
               <div>
@@ -81,7 +81,7 @@ export function RecoveryBanner({
                   data-testid="device-lost-download-btn"
                   disabled={isBusy}
                   onClick={onDownloadDeviceLostCompleted}
-                  aria-label={t('DEVICE_LOST_DOWNLOAD_BTN', locale)}
+                  aria-label={`${t('DEVICE_LOST_DOWNLOAD_BTN', locale)} (${completedCountOnDeviceLost})`}
                   className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--status-error)]/45 bg-[var(--bg-surface)] px-3.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--status-error)] hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Download size={14} />
@@ -96,7 +96,7 @@ export function RecoveryBanner({
                 disabled={isBusy}
                 onClick={onReinitGpuAndResume}
                 aria-label={t('DEVICE_LOST_REINIT_BTN', locale)}
-                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--cta-primary-bg)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw size={14} />
                 <span>{t('DEVICE_LOST_REINIT_BTN', locale)}</span>
@@ -132,7 +132,7 @@ export function RecoveryBanner({
               data-testid="incognito-chunk-cta"
               disabled={isBusy}
               onClick={onDownloadIncognitoChunk}
-              aria-label={t('INCOGNITO_CHUNK_CTA', locale)}
+              aria-label={`${t('INCOGNITO_CHUNK_CTA', locale)} (${incognitoPausedCount})`}
               className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--status-warn)] px-4 text-xs font-semibold text-[#0B0D12] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Download size={14} />
@@ -163,7 +163,7 @@ export function RecoveryBanner({
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--bg-surface)]/80 text-[var(--accent-primary)]">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--bg-surface)]/80 text-[var(--accent-text)]">
                 <Archive size={17} />
               </div>
               <div>
@@ -185,8 +185,8 @@ export function RecoveryBanner({
                 data-testid="recovery-download-btn"
                 disabled={isBusy}
                 onClick={() => onRecoverSession(session)}
-                aria-label={t('RECOVERY_DOWNLOAD_BTN', locale)}
-                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                aria-label={`${t('RECOVERY_DOWNLOAD_BTN', locale)} (${session.completedItems.length})`}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--cta-primary-bg)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Download size={14} />
                 <span>

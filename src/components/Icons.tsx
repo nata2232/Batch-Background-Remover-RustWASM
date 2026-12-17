@@ -254,28 +254,6 @@ export function ZoomOut(props: IconProps) {
   );
 }
 
-export function Maximize2(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <polyline points="15 3 21 3 21 9" />
-      <polyline points="9 21 3 21 3 15" />
-      <line x1="21" y1="3" x2="14" y2="10" />
-      <line x1="3" y1="21" x2="10" y2="14" />
-    </StrokeIcon>
-  );
-}
-
-export function Minimize2(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <polyline points="4 14 10 14 10 20" />
-      <polyline points="20 10 14 10 14 4" />
-      <line x1="14" y1="10" x2="21" y2="3" />
-      <line x1="3" y1="21" x2="10" y2="14" />
-    </StrokeIcon>
-  );
-}
-
 export function Undo2(props: IconProps) {
   return (
     <StrokeIcon {...props}>
@@ -368,24 +346,6 @@ export function ChevronDown(props: IconProps) {
   );
 }
 
-export function ChevronRight(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <path d="m9 18 6-6-6-6" />
-    </StrokeIcon>
-  );
-}
-
-export function Globe(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
-      <path d="M2 12h20" />
-    </StrokeIcon>
-  );
-}
-
 export function Layers(props: IconProps) {
   return (
     <StrokeIcon {...props}>
@@ -403,27 +363,6 @@ export function RefreshCw(props: IconProps) {
       <path d="M21 3v5h-5" />
       <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
       <path d="M8 16H3v5" />
-    </StrokeIcon>
-  );
-}
-
-export function Settings2(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <path d="M20 7h-9" />
-      <path d="M14 17H5" />
-      <circle cx="17" cy="17" r="3" />
-      <circle cx="7" cy="7" r="3" />
-    </StrokeIcon>
-  );
-}
-
-export function Info(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <path d="M12 16v-4" />
-      <path d="M12 8h.01" />
     </StrokeIcon>
   );
 }
@@ -494,14 +433,6 @@ export function Loader2(props: IconProps) {
   );
 }
 
-export function Zap(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-    </StrokeIcon>
-  );
-}
-
 export function HardDrive(props: IconProps) {
   return (
     <StrokeIcon {...props}>
@@ -509,43 +440,6 @@ export function HardDrive(props: IconProps) {
       <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
       <line x1="6" y1="16" x2="6.01" y2="16" />
       <line x1="10" y1="16" x2="10.01" y2="16" />
-    </StrokeIcon>
-  );
-}
-
-export function Keyboard(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <rect x="2" y="4" width="20" height="16" rx="2" />
-      <path d="M6 8h.01" />
-      <path d="M10 8h.01" />
-      <path d="M14 8h.01" />
-      <path d="M18 8h.01" />
-      <path d="M8 12h.01" />
-      <path d="M12 12h.01" />
-      <path d="M16 12h.01" />
-      <path d="M7 16h10" />
-    </StrokeIcon>
-  );
-}
-
-export function Palette(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <circle cx="13.5" cy="6.5" r="0.5" fill="currentColor" />
-      <circle cx="17.5" cy="10.5" r="0.5" fill="currentColor" />
-      <circle cx="8.5" cy="7.5" r="0.5" fill="currentColor" />
-      <circle cx="6.5" cy="12.5" r="0.5" fill="currentColor" />
-      <path d="M12 2a10 10 0 0 0 0 20 1.67 1.67 0 0 0 1.65-1.67c0-.43-.18-.83-.44-1.12-.29-.29-.44-.65-.44-1.14a1.64 1.64 0 0 1 1.67-1.67h2A5.56 5.56 0 0 0 22 10.89C22 6.01 17.52 2 12 2Z" />
-    </StrokeIcon>
-  );
-}
-
-export function Plus(props: IconProps) {
-  return (
-    <StrokeIcon {...props}>
-      <path d="M12 5v14" />
-      <path d="M5 12h14" />
     </StrokeIcon>
   );
 }
