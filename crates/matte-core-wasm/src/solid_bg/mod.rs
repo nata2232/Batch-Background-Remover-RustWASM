@@ -9,6 +9,7 @@
 
 mod ai_shield;
 pub mod auto_classifier;
+pub mod bg_field;
 pub mod border_profile;
 mod flood_fill;
 mod narrow_band;
@@ -16,11 +17,12 @@ mod narrow_band;
 mod tests;
 
 pub use auto_classifier::classify_auto_matting_mode;
+pub use bg_field::{fit_smooth_studio_bg_field, SmoothStudioBgFit, StudioBgField};
 pub use border_profile::{analyze_border_background, BorderBgProfile};
 
 use ai_shield::AiToneShield;
 use border_profile::UnmixContext;
-use flood_fill::{detect_interior_holes, scanline_flood_fill};
+use flood_fill::{detect_interior_holes, scanline_flood_fill, scanline_flood_fill_with_field};
 use narrow_band::run_narrow_band_unmix_in_place;
 
 /// Matting pipeline mode selectable per batch or per image.
@@ -103,27 +105,31 @@ pub(super) struct SolidPresetParams {
 // Compact 1-byte/pixel state encoding (strictly 1 byte/px O(N) state array):
 // - 0            : STATE_FG (deep unvisited interior foreground — primary clean core RGB seed!)
 // - 1..=30       : STATE_BAND pixel at inward step distance `d = state`
+// - bit 6 (0x40) : STATE_RIDGE_BIT (exempts verified 1-2px continuous stroke ridges from choke_steps)
 // - 128..=158    : STATE_WALL pixel (solid ink stop) at inward step distance `d = state - 128`
 // - 254          : STATE_HOLE_VISITED (temporary BFS marker for component-level interior holes)
 // - 255          : STATE_BG (definite background)
 pub(super) const STATE_FG: u8 = 0;
 pub(super) const STATE_BAND_MAX: u8 = 30;
+pub(super) const STATE_RIDGE_BIT: u8 = 64;
 pub(super) const STATE_WALL_BASE: u8 = 128;
 pub(super) const STATE_HOLE_VISITED: u8 = 254;
 pub(super) const STATE_BG: u8 = 255;
 
 #[inline(always)]
 pub(super) fn is_band_or_wall(st: u8) -> bool {
-    (1..=STATE_BAND_MAX).contains(&st)
-        || (STATE_WALL_BASE..=STATE_WALL_BASE + STATE_BAND_MAX).contains(&st)
+    let raw = st & !STATE_RIDGE_BIT;
+    (1..=STATE_BAND_MAX).contains(&raw)
+        || (STATE_WALL_BASE..=STATE_WALL_BASE + STATE_BAND_MAX).contains(&raw)
 }
 
 #[inline(always)]
 pub(super) fn band_step_of(st: u8) -> u8 {
-    if st >= STATE_WALL_BASE {
-        st - STATE_WALL_BASE
+    let raw = st & !STATE_RIDGE_BIT;
+    if raw >= STATE_WALL_BASE {
+        raw - STATE_WALL_BASE
     } else {
-        st
+        raw
     }
 }
 
@@ -181,6 +187,29 @@ pub fn run_solid_graphic_matte_in_place(
     profile: BorderBgProfile,
     cfg: SolidBgConfig,
 ) -> Vec<u8> {
+    run_solid_graphic_matte_with_field_in_place(
+        rgba,
+        coarse_alpha,
+        width,
+        height,
+        profile,
+        None,
+        cfg,
+    )
+}
+
+/// Same as [`run_solid_graphic_matte_in_place`], optionally accepting a fitted spatially varying
+/// [`StudioBgField`] (`QuadraticPoly` or `HarmonicGrid`) for smooth gradient/vignette studio
+/// backdrops while keeping the flat-solid `None` path at zero overhead.
+pub fn run_solid_graphic_matte_with_field_in_place(
+    rgba: &mut [u8],
+    coarse_alpha: &[u8],
+    width: usize,
+    height: usize,
+    profile: BorderBgProfile,
+    bg_field: Option<&StudioBgField>,
+    cfg: SolidBgConfig,
+) -> Vec<u8> {
     let Some(n) = width.checked_mul(height) else {
         return coarse_alpha.to_vec();
     };
@@ -193,7 +222,7 @@ pub fn run_solid_graphic_matte_in_place(
 
     let scale = (width.max(height) as f32 / 1024.0).clamp(1.0, 6.0);
     let preset = preset_params(cfg.tolerance, scale);
-    let bg = profile.bg_rgb;
+    let bg = bg_field.map_or(profile.bg_rgb, StudioBgField::mean_rgb);
     let bg_i32 = [
         bg[0].round() as i32,
         bg[1].round() as i32,
@@ -227,51 +256,65 @@ pub fn run_solid_graphic_matte_in_place(
             bg_i32,
             tight_bg_tol_sq_i32,
         );
-        let spans = match (max_bg_chroma_u8 != 255, shield.is_active()) {
-            (false, false) => scanline_flood_fill::<false, false>(
+        let spans = if let Some(field) = bg_field {
+            scanline_flood_fill_with_field(
                 width,
                 height,
                 pixels,
                 coarse_alpha,
                 &shield,
                 &mut state,
-                bg_i32,
+                field,
                 tight_bg_tol_sq_i32,
                 max_bg_chroma_u8,
-            ),
-            (false, true) => scanline_flood_fill::<false, true>(
-                width,
-                height,
-                pixels,
-                coarse_alpha,
-                &shield,
-                &mut state,
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-            ),
-            (true, false) => scanline_flood_fill::<true, false>(
-                width,
-                height,
-                pixels,
-                coarse_alpha,
-                &shield,
-                &mut state,
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-            ),
-            (true, true) => scanline_flood_fill::<true, true>(
-                width,
-                height,
-                pixels,
-                coarse_alpha,
-                &shield,
-                &mut state,
-                bg_i32,
-                tight_bg_tol_sq_i32,
-                max_bg_chroma_u8,
-            ),
+            )
+        } else {
+            match (max_bg_chroma_u8 != 255, shield.is_active()) {
+                (false, false) => scanline_flood_fill::<false, false>(
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    &shield,
+                    &mut state,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                ),
+                (false, true) => scanline_flood_fill::<false, true>(
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    &shield,
+                    &mut state,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                ),
+                (true, false) => scanline_flood_fill::<true, false>(
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    &shield,
+                    &mut state,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                ),
+                (true, true) => scanline_flood_fill::<true, true>(
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    &shield,
+                    &mut state,
+                    bg_i32,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                ),
+            }
         };
         let is_light_bg = bg_luma >= 180.0;
         let is_dark_bg = bg_luma <= 24.0;
@@ -304,6 +347,7 @@ pub fn run_solid_graphic_matte_in_place(
         interior_bg_pixels,
         bg,
         bg_i32,
+        bg_field,
         unmix,
         preset,
         scale,

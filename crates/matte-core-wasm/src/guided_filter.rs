@@ -116,9 +116,126 @@ pub fn box_mean_f32(
     }
 }
 
-/// Applies Trimap-Constrained O(N) Color Fast Guided Filter:
+/// Range sensitivity for 2-pass Recursive Filter Domain Transform (Gastal & Oliveira, SIGGRAPH 2011)
+/// on `(a_r, a_g, a_b, b_coef)` coefficient planes (`[0, 1]` per-channel L1 scale).
+const RF_DOMAIN_SIGMA_R: f32 = 0.25;
+/// Small variance stabilizer for WGIF edge-aware weighting (`Li et al., IEEE TIP 2015`).
+const WGIF_NU: f64 = 1e-4;
+/// Upper bound on Clamped WGIF weight `Gamma_k` (`[1.0, 4.0]`), ensuring low-contrast edges never
+/// over-regularize (`Gamma_k >= 1.0`) while strong high-contrast edges sharpen up to 4x tighter.
+const WGIF_GAMMA_MAX: f64 = 4.0;
+
+/// Quantized L1 RGB edge distance (`0..=255`, representing `(|dr|+|dg|+|db|) / 3` on `[0, 1]` planes).
+#[inline(always)]
+fn quantized_rgb_l1_u8(r0: f32, g0: f32, b0: f32, r1: f32, g1: f32, b1: f32) -> u8 {
+    let mean_diff = ((r0 - r1).abs() + (g0 - g1).abs() + (b0 - b1).abs()) * (255.0 / 3.0);
+    (mean_diff + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Applies 2 iterations of separable 1D Recursive Filter Domain Transform (Gastal & Oliveira, 2011)
+/// **in-place** simultaneously across `(ar, ag, ab, b_coef)` using precomputed `256`-entry L1-cached
+/// exponential weight LUTs (zero `exp()` calls inside pixel loops, strict convex combination =>
+/// unconditionally zero overshoot/ringing).
+#[allow(clippy::too_many_arguments)]
+fn domain_transform_rf_4ch_in_place(
+    ar: &mut [f32],
+    ag: &mut [f32],
+    ab: &mut [f32],
+    bc: &mut [f32],
+    dh_u8: &[u8],
+    dv_u8: &[u8],
+    width: usize,
+    height: usize,
+    sigma_s: f32,
+) {
+    let n = width * height;
+    if n <= 1 || sigma_s <= 0.25 {
+        return;
+    }
+
+    // Exact N=2 Gastal-Oliveira schedule:
+    //   sigma_H0 = sigma_s * 2 / sqrt(5), sigma_H1 = sigma_H0 / 2
+    //   => sum(sigma_Ht^2) = sigma_s^2, and v1(d) = v0(d)^2!
+    let sigma_h0 = f64::from(sigma_s) * (2.0 / 5.0f64.sqrt());
+    let k0 = -(2.0f64.sqrt()) / sigma_h0;
+    let range_scale = f64::from(sigma_s) / f64::from(RF_DOMAIN_SIGMA_R);
+
+    let mut lut0 = [0.0f32; 256];
+    let mut lut1 = [0.0f32; 256];
+    for q in 0..256usize {
+        // q represents mean per-channel diff in [0, 255]; total 3-channel L1 in [0, 3] is 3*q/255
+        let l1_3ch = (q as f64) * (3.0 / 255.0);
+        let d = 1.0 + range_scale * l1_3ch;
+        let v0 = (k0 * d).exp().clamp(0.0, 0.9999);
+        lut0[q] = v0 as f32;
+        lut1[q] = (v0 * v0) as f32;
+    }
+
+    for lut in [&lut0, &lut1] {
+        // 1. Horizontal forward & backward pass
+        if width > 1 {
+            for y in 0..height {
+                let row = y * width;
+                for x in 1..width {
+                    let i = row + x;
+                    let v = lut[usize::from(dh_u8[i])];
+                    let p = i - 1;
+                    ar[i] += v * (ar[p] - ar[i]);
+                    ag[i] += v * (ag[p] - ag[i]);
+                    ab[i] += v * (ab[p] - ab[i]);
+                    bc[i] += v * (bc[p] - bc[i]);
+                }
+                for x in (0..(width - 1)).rev() {
+                    let i = row + x;
+                    let nxt = i + 1;
+                    let v = lut[usize::from(dh_u8[nxt])];
+                    ar[i] += v * (ar[nxt] - ar[i]);
+                    ag[i] += v * (ag[nxt] - ag[i]);
+                    ab[i] += v * (ab[nxt] - ab[i]);
+                    bc[i] += v * (bc[nxt] - bc[i]);
+                }
+            }
+        }
+
+        // 2. Vertical forward & backward pass
+        if height > 1 {
+            for y in 1..height {
+                let row = y * width;
+                let prev_row = row - width;
+                for x in 0..width {
+                    let i = row + x;
+                    let p = prev_row + x;
+                    let v = lut[usize::from(dv_u8[i])];
+                    ar[i] += v * (ar[p] - ar[i]);
+                    ag[i] += v * (ag[p] - ag[i]);
+                    ab[i] += v * (ab[p] - ab[i]);
+                    bc[i] += v * (bc[p] - bc[i]);
+                }
+            }
+            for y in (0..(height - 1)).rev() {
+                let row = y * width;
+                let next_row = row + width;
+                for x in 0..width {
+                    let i = row + x;
+                    let nxt = next_row + x;
+                    let v = lut[usize::from(dv_u8[nxt])];
+                    ar[i] += v * (ar[nxt] - ar[i]);
+                    ag[i] += v * (ag[nxt] - ag[i]);
+                    ab[i] += v * (ab[nxt] - ab[i]);
+                    bc[i] += v * (bc[nxt] - bc[i]);
+                }
+            }
+        }
+    }
+}
+
+/// Applies Trimap-Constrained O(N) Color Clamped-WGIF + Recursive-Filter Domain Transform:
 /// - Computes linear RGB coefficients `(a_r, a_g, a_b, b)` at subsampled resolution using
-///   exact `O(N)` separable box filters and closed-form 3x3 symmetric covariance inversion.
+///   exact `O(N)` separable box filters, Clamped WGIF edge-aware regularization (`Gamma_k in [1, 4]`
+///   so strong edges tighten up to 4x while low-contrast hair never collapses), and closed-form 3x3
+///   symmetric covariance inversion in `f64`.
+/// - Smooths `(a_r, a_g, a_b, b)` in-place via 2-pass RF Domain Transform so linear models stop
+///   cleanly at high-contrast boundaries with zero overshoot halos.
 /// - Applies coefficients at full resolution **exclusively inside the Unknown Transition Band**.
 /// - Hard-locks definite FG core to `alpha = 255` and definite BG to `alpha = 0` so white shirts
 ///   or bright products never drop into false semi-transparency.
@@ -319,7 +436,7 @@ pub fn trimap_guided_filter(
     }
     drop(p);
 
-    // 6 upper-triangle variance/covariance planes of RGB guide
+    // 6 upper-triangle variance/covariance planes of RGB guide (raw variances first for Clamped WGIF)
     let eps = cfg.eps;
 
     let mut var_rr = vec![0.0f32; sn];
@@ -328,7 +445,7 @@ pub fn trimap_guided_filter(
     }
     box_mean_f32(&prod, &mut var_rr, &mut scratch, &mut col_acc, sw, sh, r_sub);
     for i in 0..sn {
-        var_rr[i] = var_rr[i] - mean_r[i] * mean_r[i] + eps;
+        var_rr[i] = (var_rr[i] - mean_r[i] * mean_r[i]).max(0.0);
     }
 
     let mut var_rg = vec![0.0f32; sn];
@@ -355,7 +472,7 @@ pub fn trimap_guided_filter(
     }
     box_mean_f32(&prod, &mut var_gg, &mut scratch, &mut col_acc, sw, sh, r_sub);
     for i in 0..sn {
-        var_gg[i] = var_gg[i] - mean_g[i] * mean_g[i] + eps;
+        var_gg[i] = (var_gg[i] - mean_g[i] * mean_g[i]).max(0.0);
     }
 
     let mut var_gb = vec![0.0f32; sn];
@@ -373,30 +490,91 @@ pub fn trimap_guided_filter(
     }
     box_mean_f32(&prod, &mut var_bb, &mut scratch, &mut col_acc, sw, sh, r_sub);
     for i in 0..sn {
-        var_bb[i] = var_bb[i] - mean_b[i] * mean_b[i] + eps;
+        var_bb[i] = (var_bb[i] - mean_b[i] * mean_b[i]).max(0.0);
+    }
+
+    // Precompute compact 1-byte/sub_px edge steps for 2-pass RF Domain Transform before dropping RGB planes
+    let mut dh_u8 = vec![0u8; sn];
+    let mut dv_u8 = vec![0u8; sn];
+    for y in 0..sh {
+        let row = y * sw;
+        for x in 1..sw {
+            let i = row + x;
+            dh_u8[i] = quantized_rgb_l1_u8(ir[i], ig[i], ib[i], ir[i - 1], ig[i - 1], ib[i - 1]);
+        }
+    }
+    for y in 1..sh {
+        let row = y * sw;
+        let prev = row - sw;
+        for x in 0..sw {
+            let i = row + x;
+            let p = prev + x;
+            dv_u8[i] = quantized_rgb_l1_u8(ir[i], ig[i], ib[i], ir[p], ig[p], ib[p]);
+        }
     }
 
     drop(ir);
     drop(ig);
     drop(ib);
     drop(prod);
+    drop(scratch);
+    drop(col_acc);
 
-    // 2. Solve 3x3 symmetric positive-definite system per subsampled pixel -> (ar, ag, ab, b)
+    // Compute harmonic-mean variance denominator inside the Unknown Transition Band for Clamped WGIF
+    let mut band_inv_sum = 0.0f64;
+    let mut band_cnt = 0usize;
+    let mut all_inv_sum = 0.0f64;
+    let half_s = s / 2;
+    for sy in 0..sh {
+        let fy = (sy * s + half_s).min(height - 1);
+        let frow = fy * width;
+        let srow = sy * sw;
+        for sx in 0..sw {
+            let i = srow + sx;
+            let sigma_sq =
+                (f64::from(var_rr[i]) + f64::from(var_gg[i]) + f64::from(var_bb[i])) * (1.0 / 3.0);
+            let inv_v = 1.0 / (sigma_sq + WGIF_NU);
+            all_inv_sum += inv_v;
+            let fx = (sx * s + half_s).min(width - 1);
+            let t = trimap[frow + fx];
+            if t != TRIMAP_FG && t != TRIMAP_BG {
+                band_inv_sum += inv_v;
+                band_cnt += 1;
+            }
+        }
+    }
+    let inv_var_mean = if band_cnt >= 4 {
+        band_inv_sum / band_cnt as f64
+    } else {
+        all_inv_sum / sn.max(1) as f64
+    };
+
+    // 2. Solve 3x3 symmetric positive-definite system per subsampled pixel with Clamped WGIF -> (ar, ag, ab, b)
     let mut ar = vec![0.0f32; sn];
     let mut ag = vec![0.0f32; sn];
     let mut ab = vec![0.0f32; sn];
     let mut b_coef = vec![0.0f32; sn];
-    let det_min = (f64::from(eps).powi(3) * 0.25).max(1e-18);
+    let base_eps_f64 = f64::from(eps);
 
     for i in 0..sn {
-        let rr = f64::from(var_rr[i]);
+        let v_rr = f64::from(var_rr[i]);
+        let v_gg = f64::from(var_gg[i]);
+        let v_bb = f64::from(var_bb[i]);
+        let sigma_sq = (v_rr + v_gg + v_bb) * (1.0 / 3.0);
+        // Clamped WGIF: Gamma_k in [1.0, 4.0] => eps_k in [eps/4, eps]
+        // Guarantees low-contrast hair/neutral edges NEVER over-regularize while strong edges sharpen 4x!
+        let gamma_k = ((sigma_sq + WGIF_NU) * inv_var_mean).clamp(1.0, WGIF_GAMMA_MAX);
+        let eps_k = base_eps_f64 / gamma_k;
+        let det_min = (eps_k * eps_k * eps_k * 0.25).max(1e-18);
+
+        let rr = v_rr + eps_k;
         let rg = f64::from(var_rg[i]);
         let rb = f64::from(var_rb[i]);
-        let gg = f64::from(var_gg[i]);
+        let gg = v_gg + eps_k;
         let gb = f64::from(var_gb[i]);
-        let bb = f64::from(var_bb[i]);
+        let bb = v_bb + eps_k;
 
-        // Cofactors of symmetric 3x3 covariance matrix solved in f64; scale floor with eps^3
+        // Cofactors of symmetric 3x3 covariance matrix solved in f64; scale floor with eps_k^3
         // so low-contrast neutral edges (e.g. [245] vs [230] at eps=2e-4) never collapse to a=0.
         let c00 = gg * bb - gb * gb;
         let c01 = gb * rb - rg * bb;
@@ -436,24 +614,26 @@ pub fn trimap_guided_filter(
     drop(mean_b);
     drop(mean_p);
 
-    // 3. Smooth linear coefficients (mean_ar, mean_ag, mean_ab, mean_b)
-    let mut mean_ar = vec![0.0f32; sn];
-    let mut mean_ag = vec![0.0f32; sn];
-    let mut mean_ab = vec![0.0f32; sn];
-    let mut mean_b_coef = vec![0.0f32; sn];
-
-    box_mean_f32(&ar, &mut mean_ar, &mut scratch, &mut col_acc, sw, sh, r_sub);
-    box_mean_f32(&ag, &mut mean_ag, &mut scratch, &mut col_acc, sw, sh, r_sub);
-    box_mean_f32(&ab, &mut mean_ab, &mut scratch, &mut col_acc, sw, sh, r_sub);
-    box_mean_f32(
-        &b_coef,
-        &mut mean_b_coef,
-        &mut scratch,
-        &mut col_acc,
+    // 3. Edge-preserving in-place 2-pass RF Domain Transform on linear coefficients (zero halo bleed!)
+    // Match exact spatial variance of box_mean(r_sub): sigma_box = sqrt(r*(r+1)/3)
+    let rf_sigma_s = ((r_sub * (r_sub + 1)) as f32 / 3.0).sqrt();
+    domain_transform_rf_4ch_in_place(
+        &mut ar,
+        &mut ag,
+        &mut ab,
+        &mut b_coef,
+        &dh_u8,
+        &dv_u8,
         sw,
         sh,
-        r_sub,
+        rf_sigma_s,
     );
+    drop(dh_u8);
+    drop(dv_u8);
+    let mean_ar = ar;
+    let mean_ag = ag;
+    let mean_ab = ab;
+    let mean_b_coef = b_coef;
 
     // 4. Trimap-Constrained full-resolution apply (hard-lock core FG=255 and BG=0)
     let mut out = vec![0u8; n];
@@ -691,6 +871,41 @@ mod tests {
         assert!(
             left_edge >= 210 && right_edge <= 45,
             "low-contrast neutral step must stay crisp (got left={left_edge}, right={right_edge})"
+        );
+    }
+
+    #[test]
+    fn rf_domain_transform_obeys_maximum_principle_and_stops_edge_bleed() {
+        let w = 64usize;
+        let h = 16usize;
+        let n = w * h;
+        let mut ar = vec![0.0f32; n];
+        let mut ag = vec![0.0f32; n];
+        let mut ab = vec![0.0f32; n];
+        let mut bc = vec![0.0f32; n];
+        let mut dh_u8 = vec![0u8; n];
+        let dv_u8 = vec![0u8; n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let v = if x < 32 { 0.0 } else { 1.0 };
+                ar[i] = v;
+                ag[i] = v;
+                ab[i] = v;
+                bc[i] = v;
+                if x == 32 {
+                    dh_u8[i] = 230; // sharp RGB step edge
+                }
+            }
+        }
+        domain_transform_rf_4ch_in_place(&mut ar, &mut ag, &mut ab, &mut bc, &dh_u8, &dv_u8, w, h, 4.0);
+        // Zero overshoot (convex combination) and < 1% leak across sharp edge
+        assert!(ar.iter().all(|&v| (-1e-6..=1.0 + 1e-6).contains(&v)));
+        let left = ar[8 * w + 31];
+        let right = ar[8 * w + 32];
+        assert!(
+            left < 0.01 && right > 0.99,
+            "RF Domain Transform must stop coefficient bleed across sharp edge: left={left}, right={right}"
         );
     }
 }

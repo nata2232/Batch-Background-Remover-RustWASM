@@ -1038,13 +1038,13 @@ fn golden_quantitative_matting_baselines_tier1_synthetic() {
     let m_a = evaluate_straight_rgba(&dec_a, &gt_a, w, h);
     eprintln!("[tier1-baseline][FixtureA_BacklitHair] {m_a:?}");
     assert!(
-        m_a.mad <= 0.016
-            && m_a.mse_1000 <= 2.2
-            && m_a.grad_mse <= 0.0007
-            && m_a.halo_rgb_l1_mean <= 6.0
-            && m_a.halo_rgb_l1_p95 <= 18.0
-            && m_a.composite_l1_max <= 2.8,
-        "Fixture A (Backlit 1-2px Hair) regressed beyond baseline ceiling: {m_a:?}"
+        m_a.mad <= 0.014
+            && m_a.mse_1000 <= 1.85
+            && m_a.grad_mse <= 0.00055
+            && m_a.halo_rgb_l1_mean <= 4.8
+            && m_a.halo_rgb_l1_p95 <= 14.0
+            && m_a.composite_l1_max <= 2.4,
+        "Fixture A (Backlit 1-2px Hair) regressed beyond post-Dot-2 ceiling: {m_a:?}"
     );
 
     // -------------------------------------------------------------------------
@@ -1154,10 +1154,140 @@ fn golden_quantitative_matting_baselines_tier1_synthetic() {
     let m_c = evaluate_straight_rgba(&dec_c, &gt_c, w, h);
     eprintln!("[tier1-baseline][FixtureC_WhiteStudioShadow] {m_c:?}");
     assert!(
-        m_c.mad <= 0.010
-            && m_c.mse_1000 <= 2.4
-            && m_c.grad_mse <= 0.0009
-            && m_c.composite_l1_max <= 2.5,
-        "Fixture C (White Garment + Studio Shadow) regressed beyond baseline ceiling: {m_c:?}"
+        m_c.mad <= 0.0085
+            && m_c.mse_1000 <= 1.9
+            && m_c.grad_mse <= 0.00075
+            && m_c.composite_l1_max <= 2.0,
+        "Fixture C (White Garment + Studio Shadow) regressed beyond post-Dot-2 ceiling: {m_c:?}"
+    );
+}
+
+#[test]
+fn u4_smooth_vignette_studio_bg_jpeg_420_balanced_and_thin_stroke_ridge_protection() {
+    let w = 128usize;
+    let h = 128usize;
+
+    // 1. Smooth softbox/vignette studio backdrop [250 center -> 208 corners] (flat Uniform rejects!)
+    //    SolidGraphic mode MUST use StudioBgField::QuadraticPoly and cut all 4 corners cleanly to 0!
+    let mut vig_rgba = vec![0u8; w * h * 4];
+    let mut vig_mask = vec![0.0f32; w * h];
+    for y in 0..h {
+        let yn = 2.0 * y as f32 / (h - 1) as f32 - 1.0;
+        for x in 0..w {
+            let xn = 2.0 * x as f32 / (w - 1) as f32 - 1.0;
+            let bg_v = (250.0 - 21.0 * (xn * xn + yn * yn)).clamp(0.0, 255.0).round() as u8;
+            let i = (y * w + x) * 4;
+            if (40..88).contains(&x) && (36..92).contains(&y) {
+                vig_rgba[i..i + 4].copy_from_slice(&[20, 120, 215, 255]);
+                vig_mask[y * w + x] = 1.0;
+            } else {
+                vig_rgba[i..i + 4].copy_from_slice(&[bg_v, bg_v, bg_v, 255]);
+            }
+        }
+    }
+    let mut out_vig = run_optical_matte_pipeline_with_mode(
+        &vig_rgba,
+        w as u32,
+        h as u32,
+        &vig_mask,
+        w as u32,
+        h as u32,
+        64,
+        MattingMode::SolidGraphic,
+        SolidBgConfig::default(),
+    )
+    .expect("vignette SolidGraphic pipeline must succeed");
+    assert_eq!(
+        out_vig.resolved_matting_mode(),
+        1,
+        "Smooth vignette studio backdrop must resolve to SolidGraphic via StudioBgField"
+    );
+    assert!(out_vig.solid_bg_detected());
+    let (dec_vig, _, _) =
+        decode_straight_rgba_png(&out_vig.take_base_png()).expect("decode vignette PNG");
+    // Corners (darkest vignette [208]) AND near-subject center-bg ([245]) MUST both be alpha=0!
+    assert_eq!(dec_vig[(4 * w + 4) * 4 + 3], 0, "top-left vignette corner must cut to 0");
+    assert_eq!(dec_vig[(123 * w + 123) * 4 + 3], 0, "bottom-right vignette corner must cut to 0");
+    assert_eq!(dec_vig[(30 * w + 64) * 4 + 3], 0, "bright central studio bg above subject must cut to 0");
+    assert_eq!(dec_vig[(64 * w + 64) * 4 + 3], 255, "blue subject interior must stay opaque");
+
+    // 2. JPEG 4:2:0 pink chroma bleed right outside bright crimson text on Balanced (choke=0)
+    let mut j_rgba = fill_solid(w, h, [255, 255, 255]);
+    let mut j_mask = vec![0.0f32; w * h];
+    for y in 25..103 {
+        for x in 41..87 {
+            let i = (y * w + x) * 4;
+            j_rgba[i..i + 4].copy_from_slice(&[215, 22, 32, 255]);
+            j_mask[y * w + x] = 1.0;
+        }
+    }
+    simulate_jpeg_420_chroma_bleed(&mut j_rgba, w, h);
+    // Confirm the 4:2:0 simulation genuinely injected pink bleed on x=40 (outside crimson)
+    let bleed_i = (64 * w + 40) * 4;
+    assert!(
+        j_rgba[bleed_i] == 255 && j_rgba[bleed_i + 1] < 240,
+        "4:2:0 simulation must create pink bleed on white neighbor, got {:?}",
+        &j_rgba[bleed_i..bleed_i + 4]
+    );
+    let mut out_j = run_optical_matte_pipeline_with_mode(
+        &j_rgba,
+        w as u32,
+        h as u32,
+        &j_mask,
+        w as u32,
+        h as u32,
+        64,
+        MattingMode::SolidGraphic,
+        SolidBgConfig {
+            tolerance: 1.0, // Balanced (choke_steps = 0)
+            remove_all_interior_holes: false,
+        },
+    )
+    .expect("Balanced 4:2:0 pipeline must succeed");
+    let (dec_j, _, _) = decode_straight_rgba_png(&out_j.take_base_png()).expect("decode 4:2:0 PNG");
+    assert!(
+        dec_j[bleed_i + 3] <= 10,
+        "Luma-guided 4:2:0 chroma re-snapping must remove pink bleed even on Balanced (choke=0), got {:?}",
+        &dec_j[bleed_i..bleed_i + 4]
+    );
+    assert_eq!(dec_j[(64 * w + 64) * 4 + 3], 255, "crimson fill must stay 100% opaque");
+
+    // 3. 1px continuous thin medium-gray stroke on Tight preset (choke_steps >= 1) MUST survive
+    //    via 4-axis medial-ridge exemption while isolated 1x1 noise specks are still removed!
+    let mut r_rgba = fill_solid(w, h, [255, 255, 255]);
+    let mut r_mask = vec![0.0f32; w * h];
+    // Continuous 1px horizontal line at y=64, x=24..104 with RGB [145,145,145] (raw_alpha ~ 0.43 < 0.68!)
+    for x in 24..104 {
+        set_px(&mut r_rgba, w, x, 64, [145, 145, 145]);
+        r_mask[64 * w + x] = 1.0;
+    }
+    // Isolated 1x1 faint noise speck at (20, 20)
+    set_px(&mut r_rgba, w, 20, 20, [190, 190, 190]);
+    let mut out_r = run_optical_matte_pipeline_with_mode(
+        &r_rgba,
+        w as u32,
+        h as u32,
+        &r_mask,
+        w as u32,
+        h as u32,
+        64,
+        MattingMode::SolidGraphic,
+        SolidBgConfig {
+            tolerance: 1.65, // Tight (choke_steps >= 1)
+            remove_all_interior_holes: false,
+        },
+    )
+    .expect("Tight thin-stroke ridge pipeline must succeed");
+    let (dec_r, _, _) =
+        decode_straight_rgba_png(&out_r.take_base_png()).expect("decode ridge PNG");
+    let line_a = dec_r[(64 * w + 64) * 4 + 3];
+    let speck_a = dec_r[(20 * w + 20) * 4 + 3];
+    assert!(
+        line_a >= 15,
+        "1px continuous stroke ridge must survive Tight choke via 4-axis ridge exemption, got alpha={line_a}"
+    );
+    assert_eq!(
+        speck_a, 0,
+        "isolated 1x1 faint noise speck must NOT be protected by ridge guard, got alpha={speck_a}"
     );
 }

@@ -6,14 +6,17 @@ use crate::crop_export::{
     self, compute_clean_bbox, downscale_straight_rgba_thumbnail, filter_speckles_with_trimap,
     CleanAlphaBBox, CLEAN_BBOX_ALPHA_THRESHOLD, SPECKLE_MIN_PIXELS,
 };
-use crate::decontamination::{decontaminate_foreground_in_place, DecontaminationConfig};
+use crate::decontamination::{
+    decontaminate_foreground_with_field_in_place, DecontaminationConfig,
+};
 use crate::guided_filter::{trimap_guided_filter, GuidedFilterConfig};
 use crate::png_encode::{
     decode_straight_rgba_png, encode_straight_rgba_png, MAX_DECODED_PNG_PIXELS,
 };
 use crate::solid_bg::{
-    analyze_border_background, classify_auto_matting_mode, run_solid_graphic_matte_in_place,
-    AutoModeReason, MattingMode, SolidBgConfig,
+    analyze_border_background, classify_auto_matting_mode, fit_smooth_studio_bg_field,
+    run_solid_graphic_matte_with_field_in_place, AutoModeReason, BorderBgProfile, MattingMode,
+    SolidBgConfig,
 };
 use crate::trimap_band::{
     adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4,
@@ -170,8 +173,9 @@ pub fn run_pipeline_in_place(
     };
 
     let border_profile = analyze_border_background(&rgba_buf, w, h);
-    let solid_bg_detected = border_profile.is_uniform_bg;
     let coarse_u8 = upsample_mask_bilinear_u8(coarse_mask, mw, mh, w, h);
+    let smooth_studio_fit = fit_smooth_studio_bg_field(&rgba_buf, &coarse_u8, w, h, border_profile);
+    let solid_bg_detected = border_profile.is_uniform_bg || smooth_studio_fit.is_some();
 
     let (resolved_mode, auto_reason) = match mode {
         MattingMode::Auto => {
@@ -212,12 +216,34 @@ pub fn run_pipeline_in_place(
     };
 
     let (mut refined_alpha, mut bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
-        let alpha_out = run_solid_graphic_matte_in_place(
+        let (effective_profile, field_ref) = if !border_profile.is_uniform_bg {
+            if let Some(ref fit) = smooth_studio_fit {
+                (
+                    BorderBgProfile {
+                        is_uniform_bg: true,
+                        bg_rgb: fit.field.mean_rgb(),
+                        p90_inlier: fit.residual_p90,
+                        p95_inlier: fit.residual_p99,
+                        p99_inlier: fit.residual_p99,
+                        ch_noise_p99: fit.ch_noise_p99,
+                        border_chroma_p99: fit.border_chroma_p99,
+                        ..border_profile
+                    },
+                    Some(&fit.field),
+                )
+            } else {
+                (border_profile, None)
+            }
+        } else {
+            (border_profile, None)
+        };
+        let alpha_out = run_solid_graphic_matte_with_field_in_place(
             &mut rgba_buf,
             &coarse_u8,
             w,
             h,
-            border_profile,
+            effective_profile,
+            field_ref,
             effective_solid_cfg,
         );
         drop(coarse_u8);
@@ -241,13 +267,14 @@ pub fn run_pipeline_in_place(
         );
         drop(trimap);
 
-        decontaminate_foreground_in_place(
+        decontaminate_foreground_with_field_in_place(
             &mut rgba_buf,
             &alpha_out,
+            smooth_studio_fit.as_ref().map(|f| &f.field),
             w,
             h,
             DecontaminationConfig {
-                studio_bg_rgb: solid_bg_detected.then_some(border_profile.bg_rgb),
+                studio_bg_rgb: border_profile.is_uniform_bg.then_some(border_profile.bg_rgb),
                 ..DecontaminationConfig::default()
             },
         );

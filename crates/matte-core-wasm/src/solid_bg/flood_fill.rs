@@ -3,6 +3,7 @@
 //! strict AI consensus (`mean_ai < 15`) and Shaded-White Specular Highlight Guard.
 
 use super::ai_shield::AiToneShield;
+use super::bg_field::StudioBgField;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32};
 use super::{STATE_BG, STATE_FG, STATE_HOLE_VISITED};
 
@@ -548,6 +549,163 @@ pub(super) fn scanline_flood_fill<const CHECK_CHROMA: bool, const USE_SHIELD: bo
             }
         }
 
+        if flags != 0 {
+            bg_spans.push((y_u32, xl as u32, xr as u32, flags));
+        }
+    }
+
+    bg_spans
+}
+
+/// Scanline span flood fill using a spatially varying [`StudioBgField`] (`B(x, y)`) for smooth
+/// studio lighting gradients, softbox vignettes, and cyclorama backdrops.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scanline_flood_fill_with_field(
+    width: usize,
+    height: usize,
+    pixels: &[[u8; 4]],
+    coarse_alpha: &[u8],
+    shield: &AiToneShield,
+    state: &mut [u8],
+    field: &StudioBgField,
+    tight_bg_tol_sq_i32: i32,
+    max_bg_chroma_u8: u8,
+) -> Vec<(u32, u32, u32, u8)> {
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if pixels.len() < n || coarse_alpha.len() < n || state.len() < n || n == 0 {
+        return Vec::new();
+    }
+    let pixels = &pixels[..n];
+    let coarse_alpha = &coarse_alpha[..n];
+    let state = &mut state[..n];
+    let use_shield = shield.is_active();
+    let check_chroma = max_bg_chroma_u8 < 255;
+
+    let matches_xy = |x: usize, y: usize, px: [u8; 4], ai: u8| -> bool {
+        if use_shield && shield.blocks_bg_flood(x, y, ai) {
+            return false;
+        }
+        let bg_xy = field.eval_i32(x, y);
+        if rgb_dist_sq_i32(px[0], px[1], px[2], bg_xy) > tight_bg_tol_sq_i32 {
+            return false;
+        }
+        if check_chroma && rgb_chroma_u8(px[0], px[1], px[2]) > max_bg_chroma_u8 {
+            return false;
+        }
+        true
+    };
+
+    let mut span_stack: Vec<(u32, u32)> =
+        Vec::with_capacity(height.saturating_mul(4).min(n).min(65_536));
+    for x in 0..width {
+        if state[x] == STATE_FG && matches_xy(x, 0, pixels[x], coarse_alpha[x]) {
+            span_stack.push((0, x as u32));
+        }
+        let bot_y = height - 1;
+        let bot = bot_y * width + x;
+        if state[bot] == STATE_FG && matches_xy(x, bot_y, pixels[bot], coarse_alpha[bot]) {
+            span_stack.push((bot_y as u32, x as u32));
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        let left = y * width;
+        if state[left] == STATE_FG && matches_xy(0, y, pixels[left], coarse_alpha[left]) {
+            span_stack.push((y as u32, 0));
+        }
+        let right_x = width - 1;
+        let right = left + right_x;
+        if state[right] == STATE_FG && matches_xy(right_x, y, pixels[right], coarse_alpha[right]) {
+            span_stack.push((y as u32, right_x as u32));
+        }
+    }
+
+    let mut bg_spans: Vec<(u32, u32, u32, u8)> = Vec::with_capacity(height.min(65_536));
+    while let Some((y_u32, sx_u32)) = span_stack.pop() {
+        let y = y_u32 as usize;
+        let row = y * width;
+        let sx = sx_u32 as usize;
+        if state[row + sx] == STATE_BG || !matches_xy(sx, y, pixels[row + sx], coarse_alpha[row + sx])
+        {
+            continue;
+        }
+
+        let mut xl = sx;
+        while xl > 0
+            && state[row + xl - 1] == STATE_FG
+            && matches_xy(xl - 1, y, pixels[row + xl - 1], coarse_alpha[row + xl - 1])
+        {
+            xl -= 1;
+        }
+        let mut xr = sx;
+        while xr + 1 < width
+            && state[row + xr + 1] == STATE_FG
+            && matches_xy(xr + 1, y, pixels[row + xr + 1], coarse_alpha[row + xr + 1])
+        {
+            xr += 1;
+        }
+
+        let mut flags = 0u8;
+        if xl > 0 && state[row + xl - 1] == STATE_FG {
+            flags |= 1;
+        }
+        if xr + 1 < width && state[row + xr + 1] == STATE_FG {
+            flags |= 2;
+        }
+        state[row + xl..=row + xr].fill(STATE_BG);
+
+        if y > 0 {
+            let up_y = y - 1;
+            let up_row = row - width;
+            let mut in_run = false;
+            let mut saw_non_bg = false;
+            for x in xl..=xr {
+                let st = state[up_row + x];
+                if st == STATE_BG {
+                    in_run = false;
+                } else if st == STATE_FG
+                    && matches_xy(x, up_y, pixels[up_row + x], coarse_alpha[up_row + x])
+                {
+                    if !in_run {
+                        span_stack.push((up_y as u32, x as u32));
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                    saw_non_bg = true;
+                }
+            }
+            if saw_non_bg {
+                flags |= 4;
+            }
+        }
+        if y + 1 < height {
+            let dn_y = y + 1;
+            let dn_row = row + width;
+            let mut in_run = false;
+            let mut saw_non_bg = false;
+            for x in xl..=xr {
+                let st = state[dn_row + x];
+                if st == STATE_BG {
+                    in_run = false;
+                } else if st == STATE_FG
+                    && matches_xy(x, dn_y, pixels[dn_row + x], coarse_alpha[dn_row + x])
+                {
+                    if !in_run {
+                        span_stack.push((dn_y as u32, x as u32));
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                    saw_non_bg = true;
+                }
+            }
+            if saw_non_bg {
+                flags |= 8;
+            }
+        }
         if flags != 0 {
             bg_spans.push((y_u32, xl as u32, xr as u32, flags));
         }
