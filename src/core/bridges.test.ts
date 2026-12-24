@@ -268,6 +268,92 @@ describe('OpticalBridge resilience, preview contract and worker recycling', () =
     expect(created).toHaveLength(2);
     bridge.terminate();
   });
+
+  it('ignores stale events from terminated workers, only times out head-of-queue, refreshes on STATUS, and recycles on BRUSH_CLOSED', async () => {
+    vi.useFakeTimers();
+    try {
+      const created: FakeWorker[] = [];
+      const bridge = new OpticalBridge({
+        healthTimeoutMs: 60,
+        requestTimeoutMs: 60,
+        recycleHeapThresholdBytes: 50 * 1024 * 1024,
+        workerFactory: () => {
+          const w = new FakeWorker();
+          created.push(w);
+          return w;
+        },
+      });
+
+      // Spawn worker #1, capture its original onerror before terminating, then spawn worker #2
+      const p1 = bridge.healthCheck();
+      const staleWorker = created[0];
+      const staleOnError = staleWorker?.onerror;
+      staleWorker?.emitError('boom');
+      await expect(p1).rejects.toBeInstanceOf(OpticalWorkerError);
+
+      // Spawn worker #2 and queue two requests (reqA at head, reqB behind it)
+      const pA = bridge.healthCheck();
+      const pB = bridge.healthCheck();
+      const liveWorker = created[1];
+      expect(liveWorker).toBeDefined();
+
+      // Late error fired on terminated worker #1 MUST NOT kill healthy worker #2
+      staleOnError?.({ message: 'late stale crash' } as ErrorEvent);
+      expect(liveWorker?.terminated).toBe(false);
+
+      // Emit STATUS heartbeat at 40ms -> refreshes reqA timer and reqB hasn't started its timer yet
+      const reqA = liveWorker?.posted[0] as { requestId: string };
+      const reqB = liveWorker?.posted[1] as { requestId: string };
+      await vi.advanceTimersByTimeAsync(40);
+      liveWorker?.emitMessage({
+        type: 'STATUS',
+        requestId: reqA.requestId,
+        code: 'OPTICAL_MATTING',
+      } satisfies OpticalWorkerResponse);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(liveWorker?.terminated).toBe(false);
+
+      // Resolve reqA -> reqB timer arms now and completes cleanly
+      liveWorker?.emitMessage({
+        type: 'HEALTH_RESULT',
+        requestId: reqA.requestId,
+        report: {
+          status: 'WASM_READY',
+          coreVersion: '0.1.0',
+          simd128Enabled: true,
+          pngEncoderOk: true,
+          jpgEncoderOk: true,
+        },
+      } satisfies OpticalWorkerResponse);
+      liveWorker?.emitMessage({
+        type: 'HEALTH_RESULT',
+        requestId: reqB.requestId,
+        report: {
+          status: 'WASM_READY',
+          coreVersion: '0.1.0',
+          simd128Enabled: true,
+          pngEncoderOk: true,
+          jpgEncoderOk: true,
+        },
+      } satisfies OpticalWorkerResponse);
+      await expect(pA).resolves.toMatchObject({ status: 'WASM_READY' });
+      await expect(pB).resolves.toMatchObject({ status: 'WASM_READY' });
+
+      // BRUSH_CLOSED with wasmHeapBytes > threshold recycles idle worker immediately
+      const closePromise = bridge.closeBrushSession({ jobId: 'j1', itemId: 'i1' });
+      const closeReq = liveWorker?.posted[2] as { requestId: string };
+      liveWorker?.emitMessage({
+        type: 'BRUSH_CLOSED',
+        requestId: closeReq.requestId,
+        wasmHeapBytes: 80 * 1024 * 1024,
+      } satisfies OpticalWorkerResponse);
+      await closePromise;
+      expect(liveWorker?.terminated).toBe(true);
+      bridge.terminate();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('InferenceBridge crash, fatalWasmTrap, onmessageerror, and recycle sync', () => {
@@ -391,6 +477,18 @@ describe('brushBufferStore StrictMode safety', () => {
     const taken = brushBufferStore.takeInitialBuffers(token);
     expect(taken).toBe(firstPeek);
     expect(brushBufferStore.peekInitialBuffers(token)).toBeNull();
+
+    // releaseIfToken frees matching active token while ignoring mismatched tokens
+    const token2 = brushBufferStore.storeInitialBuffers({
+      width: 4,
+      height: 4,
+      origRgbaBuffer: new ArrayBuffer(64),
+      workRgbaBuffer: new ArrayBuffer(64),
+    });
+    brushBufferStore.releaseIfToken(token2 + 1);
+    expect(brushBufferStore.peekInitialBuffers(token2)).not.toBeNull();
+    brushBufferStore.releaseIfToken(token2);
+    expect(brushBufferStore.peekInitialBuffers(token2)).toBeNull();
 
     brushBufferStore.clear();
   });

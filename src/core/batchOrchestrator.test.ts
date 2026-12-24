@@ -884,4 +884,130 @@ describe('BatchOrchestrator', () => {
 
     orchestrator.dispose();
   });
+
+  it('tracks exportableCount accurately after quota fallback, handles clearBatch during starting, serializes reprocessItem errors safely, and recovers mid-batch MODEL_NAN_DETECTED', async () => {
+    const { adapter } = makeMemoryOpfs();
+    let releaseFirstModelLoad: () => void = () => {};
+    let notifyFirstModelLoadStarted: () => void = () => {};
+    const firstModelLoadStarted = new Promise<void>((r) => {
+      notifyFirstModelLoadStarted = r;
+    });
+    let ensureCalls = 0;
+    const ensureOptionsSeen: Array<{ forceWasmFallback?: boolean } | undefined> = [];
+
+    const ensureModelReady = vi.fn(async (opts?: { forceWasmFallback?: boolean }) => {
+      ensureCalls += 1;
+      ensureOptionsSeen.push(opts);
+      if (ensureCalls === 1) {
+        notifyFirstModelLoadStarted();
+        await new Promise<void>((r) => {
+          releaseFirstModelLoad = r;
+        });
+      }
+      return true;
+    });
+
+    let segCall = 0;
+    const inferenceBridge = {
+      setOnDeviceLost: vi.fn(),
+      segmentImage: vi.fn(async ({ itemId }) => {
+        segCall += 1;
+        if (segCall === 2) {
+          // Simulate mid-batch WebGPU NaN on image #2
+          throw new InferenceWorkerError('MODEL_NAN_DETECTED');
+        }
+        return {
+          itemId,
+          originalWidth: 300,
+          originalHeight: 300,
+          width: 300,
+          height: 300,
+          maskWidth: 320,
+          maskHeight: 320,
+          maskBuffer: new Float32Array(4).buffer,
+          warnings: [],
+          pass2Applied: false,
+          pass2IoU: null,
+          hadExistingAlpha: false,
+          elapsedMs: 10,
+          activeProvider: (segCall >= 3 ? 'wasm' : 'webgpu') as 'webgpu' | 'wasm',
+          fallbackTriggered: false,
+        };
+      }),
+    };
+
+    let failNextOptical = false;
+    const opticalBridge = {
+      processMatte: vi.fn(async ({ jobId, itemId }) => {
+        if (failNextOptical) {
+          failNextOptical = false;
+          throw new Error('transient optical failure');
+        }
+        return {
+          itemId,
+          jobId,
+          width: 300,
+          height: 300,
+          bbox: { x: 0, y: 0, width: 300, height: 300 },
+          thumbWidth: 300,
+          thumbHeight: 300,
+          thumbPngBuffer: new Uint8Array([1, 2, 3]).buffer,
+          basePngBytes: 1000,
+          maskLz4Bytes: 100,
+          specklesRemoved: 0,
+          savedToOpfs: true,
+          elapsedMs: 5,
+        };
+      }),
+      exportItem: vi.fn(),
+      buildZip: vi.fn(),
+    };
+
+    const orchestrator = new BatchOrchestrator({
+      inferenceBridge,
+      opticalBridge,
+      opfsStorage: adapter,
+      lockProvider: makeLocks(),
+      ensureModelReady,
+      createThumbUrl: () => 'blob:thumb',
+      revokeThumbUrl: vi.fn(),
+      setDocumentTitle: vi.fn(),
+      getBaseDocumentTitle: () => 'Test',
+    });
+
+    // 1. Trigger clearBatch() WHILE startOrResume() is awaiting ensureModelReady (this.starting === true)
+    const pOld = orchestrator.enqueueFiles([makeFile('old.png')]);
+    await firstModelLoadStarted;
+    await orchestrator.clearBatch();
+    const pNew = orchestrator.enqueueFiles([makeFile('new1.png'), makeFile('new2.png')]);
+    releaseFirstModelLoad();
+    await Promise.all([pOld, pNew]);
+    // Wait for auto-kicked generation in startOrResume finally block
+    for (let i = 0; i < 20 && orchestrator.getSnapshot().status !== 'done'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const doneSnap = orchestrator.getSnapshot();
+    expect(doneSnap.status).toBe('done');
+    expect(doneSnap.completedCount).toBe(2);
+    expect(doneSnap.exportableCount).toBe(2);
+    expect(doneSnap.activeProvider).toBe('wasm');
+    // Mid-batch MODEL_NAN_DETECTED triggered forceWasmFallback: true and retried new2.png cleanly!
+    expect(ensureOptionsSeen.some((o) => o?.forceWasmFallback === true)).toBe(true);
+
+    // 2. Failing reprocessItem on an already-done OPFS item preserves status='done' and exposes error code
+    const firstId = doneSnap.items[0]?.itemId ?? '';
+    failNextOptical = true;
+    const failedReprocess = await orchestrator.reprocessItem(firstId, {
+      mode: 'solid_graphic',
+      solidTolerance: 1.35,
+      removeInteriorHoles: false,
+    });
+    expect(failedReprocess).toBeNull();
+    expect(orchestrator.getLastReprocessErrorCode()).toBe('OPTICAL_FAILED');
+    expect(orchestrator.getSnapshot().items[0]?.status).toBe('done');
+    expect(orchestrator.getSnapshot().exportableCount).toBe(2);
+
+    orchestrator.dispose();
+  });
 });

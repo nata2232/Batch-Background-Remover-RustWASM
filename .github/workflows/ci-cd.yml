@@ -96,7 +96,7 @@ jobs:
         run: npm run deploy:dry-run
 
       - name: Verify live R2 CDN headers (manual dispatch)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_r2_cdn && vars.VITE_MODEL_BASE_URL != '' && vars.VITE_BIREFNET_MODEL_PATH != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_r2_cdn }}
         env:
           VITE_MODEL_BASE_URL: ${{ vars.VITE_MODEL_BASE_URL }}
           VITE_BIREFNET_MODEL_PATH: ${{ vars.VITE_BIREFNET_MODEL_PATH }}
@@ -104,11 +104,17 @@ jobs:
           R2_VERIFY_ORIGIN: ${{ vars.R2_VERIFY_ORIGIN }}
           VITE_SITE_URL: ${{ vars.VITE_SITE_URL }}
         run: |
+          if [ -z "${VITE_MODEL_BASE_URL}" ] || [ -z "${VITE_BIREFNET_MODEL_PATH}" ]; then
+            echo "::error::verify_r2_cdn was requested, but VITE_MODEL_BASE_URL or VITE_BIREFNET_MODEL_PATH repository variable is missing."
+            exit 1
+          fi
           MODEL_BASE="${VITE_MODEL_BASE_URL%/}"
+          BIREFNET_PATH="/${VITE_BIREFNET_MODEL_PATH#/}"
           ORIGIN_ARG="${R2_VERIFY_ORIGIN:-${VITE_SITE_URL:-https://batch-background-remover.clouds-workers.workers.dev}}"
-          npm run verify:r2 -- "${MODEL_BASE}${VITE_BIREFNET_MODEL_PATH}" "${ORIGIN_ARG}"
+          npm run verify:r2 -- "${MODEL_BASE}${BIREFNET_PATH}" "${ORIGIN_ARG}"
           if [ -n "${VITE_FALLBACK_MODEL_PATH}" ]; then
-            npm run verify:r2 -- "${MODEL_BASE}${VITE_FALLBACK_MODEL_PATH}" "${ORIGIN_ARG}"
+            FALLBACK_PATH="/${VITE_FALLBACK_MODEL_PATH#/}"
+            npm run verify:r2 -- "${MODEL_BASE}${FALLBACK_PATH}" "${ORIGIN_ARG}"
           fi
 
       - name: Upload Cloudflare Workers build bundle

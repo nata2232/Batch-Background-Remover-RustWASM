@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   acquireJobLock,
   type BatchOpfsAdapter,
+  createBrowserBatchOpfsAdapter,
   isValidOpfsId,
   jobLockName,
   type LockProvider,
@@ -285,5 +286,74 @@ describe('opfsSession', () => {
     const scan = await scanAndCleanBatchSessions({ storage: adapter, lockProvider: null, now });
     expect(deleted).toEqual(['job_bad_items']);
     expect(scan.recoverable.map((r) => r.jobId)).toEqual(['job_good']);
+  });
+
+  it('rejects 0-byte .base.png in hasBasePng and falls back to workerWriteOpfs when createWritable is absent (Safari)', async () => {
+    const writtenViaWorker: Array<{ path: string[]; bytes: number }> = [];
+    const origStorage = Object.getOwnPropertyDescriptor(navigator, 'storage');
+
+    const files = new Map<string, Uint8Array>([['empty.base.png', new Uint8Array(0)]]);
+    const fakeJobDir = {
+      async getFileHandle(name: string, opts?: { create?: boolean }) {
+        let bytes = files.get(name);
+        if (!bytes) {
+          if (!opts?.create) throw new DOMException('NotFoundError', 'NotFoundError');
+          bytes = new Uint8Array(0);
+          files.set(name, bytes);
+        }
+        return {
+          // Intentionally NO createWritable() — mimics Safari Main Thread
+          async getFile() {
+            return new File([new Uint8Array(bytes)], name);
+          },
+        };
+      },
+    };
+    const fakeBatchRoot = {
+      async getDirectoryHandle() {
+        return fakeJobDir;
+      },
+    };
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => fakeBatchRoot,
+        }),
+      },
+    });
+
+    try {
+      const workerWriteOpfs = vi.fn(
+        async ({ path, data }: { path: string[]; data: ArrayBuffer }) => {
+          writtenViaWorker.push({ path, bytes: data.byteLength });
+          return { ok: true, quotaExceeded: false };
+        },
+      );
+      const adapter = createBrowserBatchOpfsAdapter({ workerWriteOpfs });
+
+      // 0-byte truncated .base.png must return false
+      expect(await adapter.hasBasePng('job_safari', 'empty')).toBe(false);
+      files.set('valid.base.png', new Uint8Array([137, 80, 78, 71]));
+      expect(await adapter.hasBasePng('job_safari', 'valid')).toBe(true);
+
+      // writeCheckpoint routes through workerWriteOpfs on Safari
+      const wrote = await adapter.writeCheckpoint('job_safari', {
+        jobId: 'job_safari',
+        createdAt: 1000,
+        updatedAt: 2000,
+        downloaded: false,
+        totalCount: 1,
+        completedItems: [],
+      });
+      expect(wrote).toBe(true);
+      expect(workerWriteOpfs).toHaveBeenCalledTimes(1);
+      expect(writtenViaWorker[0]?.path).toEqual(['batch', 'job_safari', 'checkpoint.json']);
+      expect((writtenViaWorker[0]?.bytes ?? 0) > 20).toBe(true);
+    } finally {
+      if (origStorage) {
+        Object.defineProperty(navigator, 'storage', origStorage);
+      }
+    }
   });
 });

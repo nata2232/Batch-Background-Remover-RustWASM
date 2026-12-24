@@ -353,4 +353,59 @@ describe('modelManager', () => {
       (err: unknown) => err instanceof ModelManagerError && err.code === 'MODEL_DOWNLOAD_FAILED',
     );
   });
+
+  it('blocks cross-origin or http:// downgrade redirects and handles HTTP 206 at offset 0', async () => {
+    const payload = new Uint8Array([5, 6, 7, 8, 9, 10]);
+    const expectedSha = await sha256Hex(payload);
+    const store = createMemoryCacheStore();
+
+    // Cross-origin redirect MUST be rejected
+    await expect(
+      loadModelWithResume(
+        {
+          id: 'cpu-fallback',
+          url: 'https://bg-models.example.com/v1/redirect-test.onnx',
+          sha256: expectedSha,
+        },
+        {
+          cacheStore: store,
+          retryDelayMs: 0,
+          fetchImpl: async () =>
+            ({
+              ok: true,
+              status: 200,
+              redirected: true,
+              url: 'https://evil-cdn.attacker.test/payload.onnx',
+              headers: new Headers(),
+              body: null,
+              arrayBuffer: async () => payload.buffer.slice(0),
+            }) as unknown as Response,
+        },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ModelManagerError && err.code === 'MODEL_DOWNLOAD_FAILED',
+    );
+
+    // Valid HTTP 206 at byte 0 (bytes 0-5/6) succeeds cleanly
+    const res206 = await loadModelWithResume(
+      {
+        id: 'cpu-fallback',
+        url: 'https://bg-models.example.com/v1/range-zero.onnx',
+        sha256: expectedSha,
+      },
+      {
+        cacheStore: store,
+        retryDelayMs: 0,
+        fetchImpl: async () =>
+          new Response(payload, {
+            status: 206,
+            headers: {
+              'Content-Length': String(payload.byteLength),
+              'Content-Range': `bytes 0-${payload.byteLength - 1}/${payload.byteLength}`,
+            },
+          }),
+      },
+    );
+    expect(new Uint8Array(res206.bytes)).toEqual(payload);
+  });
 });

@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   extractDroppedFiles,
   type FileSystemEntryLike,
+  filterSupportedImageFiles,
   hasDraggedFiles,
   isSupportedImageFile,
   MAX_DROP_DEPTH,
   MAX_DROP_FILES,
+  MAX_VISITED_ENTRIES,
   readEntryRecursively,
 } from './fileDrop';
 
@@ -90,5 +92,57 @@ describe('fileDrop', () => {
 
     const extracted = await extractDroppedFiles(fakeTransfer);
     expect(extracted.length).toBe(MAX_DROP_FILES);
+  });
+
+  it('caps total visited entries against non-image folder floods, supports .jfif, and filters folder picker lists', async () => {
+    expect(isSupportedImageFile(new File([''], 'camera.jfif', { type: '' }))).toBe(true);
+
+    // Flood of 8000 non-image files must stop at MAX_VISITED_ENTRIES without spinning forever
+    let visitedCount = 0;
+    const hugeNonImageDir: FileSystemEntryLike = {
+      isFile: false,
+      isDirectory: true,
+      name: 'huge',
+      createReader: () => {
+        let emitted = false;
+        return {
+          readEntries: (cb) => {
+            if (emitted) {
+              cb([]);
+              return;
+            }
+            emitted = true;
+            cb(
+              Array.from({ length: MAX_VISITED_ENTRIES + 500 }, (_, idx) => ({
+                isFile: true,
+                isDirectory: false,
+                name: `junk-${idx}.txt`,
+                file: (ok) => {
+                  visitedCount += 1;
+                  ok(new File(['x'], `junk-${idx}.txt`, { type: 'text/plain' }));
+                },
+              })),
+            );
+          },
+        };
+      },
+    };
+    const out: File[] = [];
+    await readEntryRecursively(hugeNonImageDir, out);
+    expect(out).toHaveLength(0);
+    expect(visitedCount).toBeLessThanOrEqual(MAX_VISITED_ENTRIES);
+
+    // filterSupportedImageFiles strips OS metadata and caps at maxFiles
+    const folderList = [
+      new File(['x'], '.DS_Store', { type: '' }),
+      new File(['x'], 'readme.txt', { type: 'text/plain' }),
+      new File(['x'], 'a.png', { type: 'image/png' }),
+      new File(['x'], 'b.jfif', { type: '' }),
+      new File(['x'], 'c.webp', { type: 'image/webp' }),
+    ];
+    expect(filterSupportedImageFiles(folderList, 2).map((f) => f.name)).toEqual([
+      'a.png',
+      'b.jfif',
+    ]);
   });
 });

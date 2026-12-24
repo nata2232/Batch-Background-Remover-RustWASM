@@ -84,11 +84,24 @@ def main() -> None:
     parser.add_argument("--model", required=True, type=Path, help="Path to .onnx model")
     parser.add_argument("--images-dir", type=Path, default=None, help="Optional folder with >=5 sample images")
     parser.add_argument("--size", type=int, default=1024, help="Model input resolution (default 1024)")
+    parser.add_argument(
+        "--output-index",
+        type=int,
+        default=None,
+        help="Output tensor index to inspect (default: auto — 0 for u2net*, -1 for BiRefNet)",
+    )
     args = parser.parse_args()
 
     session = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
     input_meta = session.get_inputs()[0]
-    output_meta = session.get_outputs()[-1]
+    outputs = session.get_outputs()
+    if args.output_index is not None:
+        out_idx = args.output_index
+    elif "u2net" in args.model.name.lower():
+        out_idx = 0
+    else:
+        out_idx = -1
+    output_meta = outputs[out_idx]
     print(f"Input:  {input_meta.name} {input_meta.shape} ({input_meta.type})")
     print(f"Output: {output_meta.name} {output_meta.shape} ({output_meta.type})")
 

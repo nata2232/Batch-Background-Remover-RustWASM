@@ -167,4 +167,30 @@ describe('classifyHardware', () => {
       });
     }
   });
+
+  it('detects iPadOS 13+ desktop Safari UA (MacIntel + maxTouchPoints > 1) as mobile', async () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    const origTouch = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    const origUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    const origUaData = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+
+    Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: undefined });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+    });
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+
+    try {
+      const caps = await probeHardware();
+      expect(caps.isMobile).toBe(true);
+      expect(caps.maxLongEdgePx).toBeLessThanOrEqual(MOBILE_MAX_LONG_EDGE_PX);
+    } finally {
+      if (origPlatform) Object.defineProperty(navigator, 'platform', origPlatform);
+      if (origTouch) Object.defineProperty(navigator, 'maxTouchPoints', origTouch);
+      if (origUa) Object.defineProperty(navigator, 'userAgent', origUa);
+      if (origUaData) Object.defineProperty(navigator, 'userAgentData', origUaData);
+    }
+  });
 });

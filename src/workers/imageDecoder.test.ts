@@ -357,4 +357,175 @@ describe('imageDecoder header guards', () => {
     expect(ok.downscaled).toBe(false);
     expect(ok.width).toBe(4000);
   });
+
+  it('never misclassifies AVIF carrying mif1 as HEIC and blocks >64MP ISOBMFF ispe bombs before decode', async () => {
+    const strBytes = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const u32be = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    const makeBox = (type: string, payload: number[]) => [
+      ...u32be(8 + payload.length),
+      ...strBytes(type),
+      ...payload,
+    ];
+
+    const ftypAvif = makeBox('ftyp', [
+      ...strBytes('avif'),
+      0,
+      0,
+      0,
+      0,
+      ...strBytes('mif1'),
+      ...strBytes('miaf'),
+    ]);
+    const avifHeader = new Uint8Array(ftypAvif);
+    expect(isHeicMagicBytes(avifHeader)).toBe(false);
+    expect(isHeicInput(avifHeader, 'photo.avif', 'image/avif')).toBe(false);
+
+    // Construct AVIF with meta -> iprp -> ipco -> ispe (12000x12000 = 144 MP bomb) + irot (90 deg)
+    const ispeBomb = makeBox('ispe', [0, 0, 0, 0, ...u32be(12000), ...u32be(12000)]);
+    const ipcoBomb = makeBox('ipco', ispeBomb);
+    const iprpBomb = makeBox('iprp', ipcoBomb);
+    const metaBomb = makeBox('meta', [0, 0, 0, 0, ...iprpBomb]);
+    const avifBomb = new Uint8Array([...ftypAvif, ...metaBomb]);
+    await expect(
+      inspectImageBeforeDecode(new File([avifBomb], 'bomb.avif', { type: 'image/avif' })),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ImageDecodeError && err.code === 'DECODE_CORRUPT',
+    );
+
+    // Safe rotated AVIF (1000x600 with irot=1 -> 90 deg CCW -> oriented 600x1000)
+    const ispeSafe = makeBox('ispe', [0, 0, 0, 0, ...u32be(1000), ...u32be(600)]);
+    const irot90 = makeBox('irot', [1]);
+    const metaSafe = makeBox('meta', [
+      0,
+      0,
+      0,
+      0,
+      ...makeBox('iprp', makeBox('ipco', [...ispeSafe, ...irot90])),
+    ]);
+    const avifSafe = new Uint8Array([...ftypAvif, ...metaSafe]);
+    const inspected = await inspectImageBeforeDecode(
+      new File([avifSafe], 'rotated.avif', { type: 'image/avif' }),
+    );
+    expect(inspected.isHeic).toBe(false);
+    expect(inspected.orientedDimensions).toEqual({ width: 600, height: 1000 });
+  });
+
+  it('handles JPEG SOF across 64-byte probe boundary and fails closed when JPEG lacks SOF', async () => {
+    // Place 61 bytes of padding before FF C0 so 0xFF lands right on byte 63 (split across probe boundary)
+    const prefix = new Uint8Array(63);
+    prefix[0] = 0xff;
+    prefix[1] = 0xd8; // SOI
+    prefix[2] = 0xff;
+    prefix[3] = 0xfe; // COM
+    prefix[4] = 0x00;
+    prefix[5] = 59; // length 59 -> segment ends at index 63
+    const sof0 = new Uint8Array([
+      0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x00, 0x03, 0x00, 0x03, 0x01, 0x11, 0x00, 0, 0, 0, 0, 0,
+      0,
+    ]);
+    const boundaryJpeg = new Uint8Array(prefix.length + sof0.length);
+    boundaryJpeg.set(prefix, 0);
+    boundaryJpeg.set(sof0, prefix.length);
+
+    const sof = await inspectJpegSofFromFile(
+      new File([boundaryJpeg], 'boundary.jpg', { type: 'image/jpeg' }),
+    );
+    expect(sof).toMatchObject({ width: 768, height: 512, isCmyk: false });
+
+    // Truncated / marker-flooded JPEG without SOF must fail closed with DECODE_CORRUPT
+    const noSofJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0x00, 0x04, 0x41, 0x42, 0xff, 0xd9]);
+    await expect(
+      inspectImageBeforeDecode(new File([noSofJpeg], 'broken.jpg', { type: 'image/jpeg' })),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ImageDecodeError && err.code === 'DECODE_CORRUPT',
+    );
+  });
+
+  it('reads PNG eXIf Orientation=6, WebP EXIF Orientation=6, and OS/2 BMP biSize=12 dimensions', async () => {
+    // Minimal Little-Endian TIFF with Orientation tag (0x0112) = 6 (90 deg CW)
+    const tiffOrient6 = new Uint8Array([
+      0x49,
+      0x49,
+      0x2a,
+      0x00, // II *
+      0x08,
+      0x00,
+      0x00,
+      0x00, // IFD0 offset = 8
+      0x01,
+      0x00, // 1 entry
+      0x12,
+      0x01, // tag 0x0112 (Orientation)
+      0x03,
+      0x00, // SHORT
+      0x01,
+      0x00,
+      0x00,
+      0x00, // count = 1
+      0x06,
+      0x00,
+      0x00,
+      0x00, // value = 6
+      0x00,
+      0x00,
+      0x00,
+      0x00, // next IFD = 0
+    ]);
+
+    // PNG 400x200 with eXIf Orientation=6 -> oriented 200x400
+    const pngBytes = new Uint8Array(8 + (12 + 13) + (12 + tiffOrient6.length) + 12);
+    const dv = new DataView(pngBytes.buffer);
+    pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    dv.setUint32(8, 13, false);
+    pngBytes.set([0x49, 0x48, 0x44, 0x52], 12); // IHDR
+    dv.setUint32(16, 400, false);
+    dv.setUint32(20, 200, false);
+    const exifOff = 8 + 25;
+    dv.setUint32(exifOff, tiffOrient6.length, false);
+    pngBytes.set([0x65, 0x58, 0x49, 0x66], exifOff + 4); // eXIf
+    pngBytes.set(tiffOrient6, exifOff + 8);
+    const iendOff = exifOff + 12 + tiffOrient6.length;
+    pngBytes.set([0x49, 0x45, 0x4e, 0x44], iendOff + 4);
+
+    const pngInfo = await inspectImageBeforeDecode(
+      new File([pngBytes], 'orient6.png', { type: 'image/png' }),
+    );
+    expect(pngInfo.orientedDimensions).toEqual({ width: 200, height: 400 });
+
+    // WebP VP8X 300x150 with EXIF chunk Orientation=6 -> oriented 150x300
+    const webpBytes = new Uint8Array(12 + 18 + 8 + tiffOrient6.length);
+    const wdv = new DataView(webpBytes.buffer);
+    webpBytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    wdv.setUint32(4, webpBytes.length - 8, true);
+    webpBytes.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+    webpBytes.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+    wdv.setUint32(16, 10, true);
+    webpBytes[20] = 0x08; // EXIF flag
+    const wM1 = 299;
+    const hM1 = 149;
+    webpBytes[24] = wM1 & 0xff;
+    webpBytes[25] = (wM1 >> 8) & 0xff;
+    webpBytes[26] = (wM1 >> 16) & 0xff;
+    webpBytes[27] = hM1 & 0xff;
+    webpBytes[28] = (hM1 >> 8) & 0xff;
+    webpBytes[29] = (hM1 >> 16) & 0xff;
+    webpBytes.set([0x45, 0x58, 0x49, 0x46], 30); // EXIF
+    wdv.setUint32(34, tiffOrient6.length, true);
+    webpBytes.set(tiffOrient6, 38);
+
+    const webpInfo = await inspectImageBeforeDecode(
+      new File([webpBytes], 'orient6.webp', { type: 'image/webp' }),
+    );
+    expect(webpInfo.orientedDimensions).toEqual({ width: 150, height: 300 });
+
+    // OS/2 BMP BITMAPCOREHEADER (biSize = 12, u16 width=320, height=240)
+    const os2Bmp = new Uint8Array(26);
+    const bdv = new DataView(os2Bmp.buffer);
+    os2Bmp[0] = 0x42;
+    os2Bmp[1] = 0x4d; // BM
+    bdv.setUint32(14, 12, true); // biSize = 12
+    bdv.setUint16(18, 320, true);
+    bdv.setUint16(20, 240, true);
+    expect(parseHeaderDimensions(os2Bmp)).toEqual({ width: 320, height: 240 });
+  });
 });

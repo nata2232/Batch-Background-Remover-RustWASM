@@ -42,30 +42,68 @@ function readOrtVersion(rootDir: string): string {
   return '1.25.1';
 }
 
-function extractHttpOrigin(rawUrl: string | undefined): string | null {
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+}
+
+function extractHttpOrigin(
+  rawUrl: string | undefined,
+  options: { requireHttps?: boolean; label?: string } = {},
+): string | null {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed || trimmed.startsWith('/')) {
     return null;
   }
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.origin;
-    }
+    parsed = new URL(trimmed);
   } catch {
+    if (options.label) {
+      throw new Error(`[vite.config] Invalid ${options.label}: "${trimmed}"`);
+    }
     return null;
   }
-  return null;
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    if (options.label) {
+      throw new Error(
+        `[vite.config] ${options.label} must use http(s) protocol (got "${trimmed}")`,
+      );
+    }
+    return null;
+  }
+  if (options.requireHttps && parsed.protocol !== 'https:' && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `[vite.config] ${options.label ?? 'URL'} must use https:// in production builds (got "${trimmed}")`,
+    );
+  }
+  return parsed.origin;
 }
 
-function resolvePinnedConnectOrigins(env: Record<string, string | undefined>): string[] | null {
-  const modelOrigin = extractHttpOrigin(env.VITE_MODEL_BASE_URL);
-  if (!modelOrigin) {
+function resolvePinnedConnectOrigins(
+  env: Record<string, string | undefined>,
+  strictProduction = false,
+): string[] | null {
+  const rawModelBase = (env.VITE_MODEL_BASE_URL ?? '').trim();
+  if (!rawModelBase) {
     return null;
   }
 
-  const origins = ["'self'", modelOrigin];
-  const ortOrigin = extractHttpOrigin(env.VITE_ORT_WASM_BASE_URL);
+  const origins = ["'self'"];
+  if (!rawModelBase.startsWith('/')) {
+    const modelOrigin = extractHttpOrigin(rawModelBase, {
+      requireHttps: strictProduction,
+      label: strictProduction ? 'VITE_MODEL_BASE_URL' : undefined,
+    });
+    if (!modelOrigin) {
+      return null;
+    }
+    origins.push(modelOrigin);
+  }
+
+  const ortOrigin = extractHttpOrigin(env.VITE_ORT_WASM_BASE_URL, {
+    requireHttps: strictProduction,
+    label: strictProduction ? 'VITE_ORT_WASM_BASE_URL' : undefined,
+  });
   if (ortOrigin && !origins.includes(ortOrigin)) {
     origins.push(ortOrigin);
   }
@@ -152,7 +190,7 @@ function pinProductionHeaders(env: Record<string, string | undefined>): Plugin {
       publicHeadersPath = path.resolve(resolved.root, 'public', '_headers');
     },
     closeBundle() {
-      const pinnedOrigins = resolvePinnedConnectOrigins(env);
+      const pinnedOrigins = resolvePinnedConnectOrigins(env, true);
       if (!pinnedOrigins) {
         return;
       }
@@ -160,12 +198,23 @@ function pinProductionHeaders(env: Record<string, string | undefined>): Plugin {
       const distHeadersPath = path.join(outDir, '_headers');
       const sourcePath = fs.existsSync(distHeadersPath) ? distHeadersPath : publicHeadersPath;
       if (!fs.existsSync(sourcePath)) {
-        return;
+        throw new Error(
+          `[vite.config] Missing _headers file when pinning CSP connect-src (${sourcePath})`,
+        );
       }
 
       const raw = fs.readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
       const pinnedDirective = `connect-src ${pinnedOrigins.join(' ')}`;
-      const updated = raw.replace(/connect-src 'self' https:(?=\s|;|$)/, pinnedDirective);
+      const connectWildcardRe = /connect-src 'self' https:(?=\s|;|$)/;
+      if (!connectWildcardRe.test(raw)) {
+        if (!raw.includes(pinnedDirective)) {
+          throw new Error(
+            `[vite.config] Unable to pin CSP connect-src in ${sourcePath}: expected placeholder "connect-src 'self' https:"`,
+          );
+        }
+        return;
+      }
+      const updated = raw.replace(connectWildcardRe, pinnedDirective);
 
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(distHeadersPath, updated, 'utf8');
@@ -187,7 +236,10 @@ function rewritePublicSiteOrigin(env: Record<string, string | undefined>): Plugi
       outDir = path.resolve(resolved.root, resolved.build.outDir);
     },
     closeBundle() {
-      const targetOrigin = extractHttpOrigin(env.VITE_SITE_URL);
+      const targetOrigin = extractHttpOrigin(env.VITE_SITE_URL, {
+        requireHttps: true,
+        label: 'VITE_SITE_URL',
+      });
       if (!targetOrigin || targetOrigin === DEFAULT_SITE_ORIGIN) {
         return;
       }

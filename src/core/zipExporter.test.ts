@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { type BatchOpfsAdapter, jobLockName, type LockProvider } from './opfsSession';
+import { OpticalWorkerError } from './opticalBridge';
 import {
   buildBoundedStoreZipParts,
   buildUniqueExportFilenames,
@@ -338,5 +339,66 @@ describe('zipExporter', () => {
     const text = new TextDecoder('latin1').decode(merged);
     expect(text).toContain('a.png');
     expect(text).toContain('a-2.png');
+  });
+
+  it('normalizes Unicode NFC, strips lone surrogates, blocks COM0/LPT0/CON space-dot, and falls back to bounded chunks on BUILD_ZIP QUOTA_EXCEEDED', async () => {
+    // NFD "cafe\u0301" vs NFC "caf\u00e9" must deduplicate cleanly instead of colliding on macOS
+    const nfcMap = buildUniqueExportFilenames(
+      [
+        { itemId: '1', filename: 'cafe\u0301.png' },
+        { itemId: '2', filename: 'caf\u00e9.jpg' },
+        { itemId: '3', filename: 'bad\uD800name.png' },
+        { itemId: '4', filename: 'bad\uD801name.png' },
+      ],
+      'png',
+    );
+    expect(nfcMap.get('1')).toBe('caf\u00e9.png');
+    expect(nfcMap.get('2')).toBe('caf\u00e9-2.png');
+    expect(nfcMap.get('3')).not.toBe(nfcMap.get('4'));
+
+    // Extended Windows reserved device names (COM0, LPT0, CON .foo)
+    expect(replaceOutputExtension('COM0.png', 'png')).toBe('_COM0.png');
+    expect(replaceOutputExtension('LPT0.jpg', 'png')).toBe('_LPT0.png');
+    expect(replaceOutputExtension('CON .foo.png', 'png')).toBe('_CON .foo.png');
+
+    // BUILD_ZIP throwing QUOTA_EXCEEDED falls back automatically to bounded chunk ZIP
+    const downloads: string[] = [];
+    const buildZip = vi.fn(async () => {
+      throw new OpticalWorkerError('QUOTA_EXCEEDED');
+    });
+    const exportItem = vi.fn(async (req) => ({
+      itemId: req.itemId,
+      format: 'png' as const,
+      outputBuffer: new Uint8Array([1, 2, 3, 4]).buffer,
+      elapsedMs: 2,
+    }));
+
+    const outcome = await exportBatchItems({
+      jobId: 'job_quota_zip',
+      items: [
+        {
+          itemId: 'q1',
+          filename: 'a.png',
+          bbox: { x: 0, y: 0, width: 10, height: 10 },
+          savedToOpfs: true,
+        },
+        {
+          itemId: 'q2',
+          filename: 'b.png',
+          bbox: { x: 0, y: 0, width: 10, height: 10 },
+          savedToOpfs: true,
+        },
+      ],
+      preset: DEFAULT_TRANSPARENT_PNG_PRESET,
+      opticalBridge: { exportItem, buildZip },
+      opfsStorage: makeDummyOpfs(),
+      downloadFn: (_blob, filename) => downloads.push(filename),
+    });
+
+    expect(buildZip).toHaveBeenCalledTimes(1);
+    expect(exportItem).toHaveBeenCalledTimes(2);
+    expect(outcome.mode).toBe('zip-bounded-chunk');
+    expect(outcome.downloadCount).toBe(1);
+    expect(downloads).toHaveLength(1);
   });
 });

@@ -13,7 +13,7 @@
 - **AI Inference**: `onnxruntime-web` (`1.25.1`) inside a Dedicated Web Worker; prefer `webgpu`, fallback to `wasm` (`+simd128`, multi-threaded when `crossOriginIsolated === true`).
   - **Self-Hosting ORT WASM**: Self-host only the 2 runtime files actually used (`ort-wasm-simd-threaded.asyncify.mjs` and `ort-wasm-simd-threaded.asyncify.wasm`, `< 25 MiB`) under versioned `/ort/v<ver>/` (inject `VITE_ORT_VERSION` from `node_modules/onnxruntime-web/package.json` in `vite.config.ts`), never from `cdn.jsdelivr.net`. `/ort/v*` uses `immutable` caching; unversioned `/ort/*` uses `max-age=0, must-revalidate`. If a future upgrade exceeds `25 MiB`: keep `.mjs` same-origin and host only `.wasm` on R2 at a versioned path (`VITE_ORT_WASM_BASE_URL`).
 - **AI Models** (URLs & 64-hex `SHA-256` configured via `VITE_MODEL_BASE_URL` on R2 Custom Domain):
-  - Primary: `BiRefNet-lite` Mixed-FP16 (MIT, `keep_io_types=True`, keeping FP32 for `LayerNormalization` / `Softmax` / `Resize` / `Sigmoid`).
+  - Primary: `BiRefNet-lite` Mixed-FP16 (MIT, `keep_io_types=True`, keeping FP32 for `LayerNormalization` / `SimplifiedLayerNormalization` / `Softmax` / `Sigmoid` / `ReduceMean` / `ReduceSum` / `Pow` / `Sqrt` / `Floor`).
   - CPU Tier 3 Fallback: `u2netp` (Apache-2.0).
 - **Optical & Encoding Core**: Rust → WASM (`crates/matte-core-wasm`, zero `unsafe`), configuring `rustflags = ["-C", "target-feature=+simd128"]` **strictly under `[target.wasm32-unknown-unknown]`** in `crates/matte-core-wasm/.cargo/config.toml` (never under global `[build]`, so `cargo test` on x86_64/ARM64 never fails).
   - Crates: `wasm-bindgen`, `bytemuck`, `png`, `jpeg-encoder` (`(MIT OR Apache-2.0) AND IJG`, pure Rust), `lz4_flex` (`safe-encode`/`safe-decode`).
@@ -80,7 +80,7 @@ batch-bg-remover/
 │   │   ├── mattingStorage.ts          # Incognito-safe localStorage persistence for matting preferences
 │   │   ├── fileDrop.ts                # Depth/count-capped recursive drop & image filter helper
 │   │   ├── opfsSession.ts             # Web Locks workspace & multi-tab safe GC
-│   │   ├── batchOrchestrator.ts       # Promise/MessageChannel sequential queue, ETA, checkpoint, Incognito chunking
+│   │   ├── batchOrchestrator.ts       # Promise-driven sequential queue, ETA, checkpoint, Incognito chunking
 │   │   └── zipExporter.ts             # client-zip STORE -> OPFS SyncAccessHandle -> File URL (single-file bypass)
 │   ├── hooks/
 │   │   ├── useModelLoader.ts          # Single-flight model download & Worker recycle sync
@@ -137,8 +137,8 @@ batch-bg-remover/
 3. **Apply**: Implement in small verifiable steps, run all required checks (`cargo clippy`/`cargo test`, `tsc`, `biome`, `vitest`, `build`, `test:golden`), and verify via two layers (Browser Automation E2E + real WebGPU checklist when touching GPU stages). After each completed milestone passing 100%, create an atomic Conventional Commit (`feat(...)`, `fix(...)`, `ci(...)`, `docs(...)`, `chore(...)`).
 
 ## 6. Hard System Guardrails (DO NOT VIOLATE)
-1. **NO heavy work on the Main Thread**: Never decode large images (`imageDecoder.ts` runs in Workers only), run ONNX, or run pixel loops on the Main Thread; always transfer binary buffers via `Transferable` (`ArrayBuffer`) or `MessageChannel`.
-2. **NO simultaneous full-res image + WebGPU tensors for standard images**: Standard formats (JPG/PNG/WebP/AVIF) must decode independently in the two Workers (`inference.worker.ts` calls `ImageBitmap.close()` immediately after `1024x1024` warp, before GPU execution); `.heic` decodes once and transfers zero-copy via `MessageChannel`.
+1. **NO heavy work on the Main Thread**: Never decode large images (`imageDecoder.ts` runs in Workers only), run ONNX, or run pixel loops on the Main Thread; always transfer binary buffers via `Transferable` `ArrayBuffer`s.
+2. **NO simultaneous full-res image + WebGPU tensors for standard images**: Standard formats (JPG/PNG/WebP/AVIF) must decode independently in the two Workers (`inference.worker.ts` calls `ImageBitmap.close()` immediately after `1024x1024` warp, before GPU execution); `.heic` decodes once and transfers zero-copy via `Transferable` `ArrayBuffer`.
 3. **NO full-resolution images in React State**: React State holds only lightweight metadata and `<= 300px` thumbnail URLs. Keep original `File` objects in a static `Map` outside React; write `.base.png` and `.mask.lz4` outputs to OPFS.
 4. **NO final PNG or JPG export through `Canvas 2D` / `OffscreenCanvas`**: Premultiplied Alpha destroys decontaminated RGB and causes Safari Worker discrepancies; straight-alpha PNG (`png`) and JPG (`jpeg-encoder`) encoding must execute strictly inside Rust (`crates/matte-core-wasm`).
 5. **NO RAM-buffered ZIP blobs**: Never call `new Response(stream).blob()`; always stream `client-zip` (`STORE`) into an OPFS `FileSystemSyncAccessHandle` and download from disk via `getFile()` + `URL.createObjectURL()`.
@@ -147,7 +147,7 @@ batch-bg-remover/
 8. **NO display text from Web Workers**: Workers emit strictly typed status/error codes (`WorkerStatusCode` / `BatchErrorCode`); the UI layer localizes centrally via `src/core/i18n.ts`.
 9. **NO resource leaks on exceptions**: Every `ImageBitmap.close()`, `ort.Tensor.dispose()`, `SyncAccessHandle.close()`, and `URL.revokeObjectURL()` must reside in a `try ... finally` block.
 10. **NO single corrupt image aborting a batch**: Per-image decode or inference errors must be isolated, surfaced on that item card, and allow the queue to continue automatically.
-11. **NO `setTimeout` / `requestAnimationFrame` for batch queue orchestration**: Drive sequential execution via `Promise` / `MessageChannel` in Workers while holding `navigator.locks` so background tabs do not throttle or stall.
+11. **NO `setTimeout` / `requestAnimationFrame` for batch queue orchestration**: Drive sequential execution via `Promise` chains in Workers while holding `navigator.locks` so background tabs do not throttle or stall.
 12. **NO incompatible commercial licenses**: Never bundle `CC BY-NC` weights (e.g., BRIA RMBG-2.0) or GPL/AGPL libraries into core; core code & weights must remain MIT / Apache-2.0 / BSD / Zlib / IJG; the sole exception is `libheif-js` (**LGPL-3.0**), which must remain an isolated lazy-loaded dynamic chunk (never statically linked into Rust/WASM or `dist/assets/index-*.js`) with intact notices, upstream links, and verbatim license texts in `THIRD_PARTY_NOTICES.md`, `public/THIRD_PARTY_NOTICES.txt`, and `public/LICENSES/{LGPL,GPL}-3.0.txt`.
 13. **NO external font CDNs, analytics beacons, external ORT WASM CDNs, or image uploads**: Use the native system font stack; self-host versioned ORT `asyncify` `.wasm` under `/ort/v<ver>/` (or versioned R2 if `> 25 MiB`); pin CSP `connect-src` strictly to `'self'` and `VITE_MODEL_BASE_URL`.
 14. **NO global `+simd128` under `[build]` in `.cargo/config.toml`**, no hardcoded model domains in source code, and no unapproved tech-stack swaps, unapproved packages, or unconfirmed `wrangler deploy` / `git push` runs.

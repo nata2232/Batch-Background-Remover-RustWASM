@@ -15,7 +15,7 @@ Thank you for your interest in contributing! This project prioritizes **100% cli
 ## Architectural Rules
 
 Please respect these strict boundaries when opening a pull request:
-- **No heavy work on the Main Thread**: Large image decoding (`src/workers/imageDecoder.ts`), ONNX inference (`src/workers/inference.worker.ts`), and optical matting (`src/workers/optical.worker.ts`) must stay inside Dedicated Web Workers using `Transferable` `ArrayBuffer`s or `MessageChannel`.
+- **No heavy work on the Main Thread**: Large image decoding (`src/workers/imageDecoder.ts`), ONNX inference (`src/workers/inference.worker.ts`), and optical matting (`src/workers/optical.worker.ts`) must stay inside Dedicated Web Workers using zero-copy `Transferable` `ArrayBuffer`s.
 - **No million-pixel JS/TS loops**: All pixel-level matting, unmixing, morphology, brush ROI refinement, and final straight-alpha PNG/JPG encoding must be written in Rust (`crates/matte-core-wasm/src/`) with **zero `unsafe`** blocks.
 - **No Canvas 2D final export**: Final PNG/JPG bytes must be encoded directly in Rust (`png` / `jpeg-encoder`) to preserve straight-alpha decontaminated RGB.
 - **No RAM-buffered ZIPs**: Multi-image ZIP exports must stream `client-zip` (`STORE`) to OPFS `FileSystemSyncAccessHandle` (except Incognito bounded 10-image chunks).

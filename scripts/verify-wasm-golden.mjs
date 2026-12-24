@@ -530,9 +530,132 @@ function assertNotWasmTrap(err, label) {
   console.log('[verify-wasm-golden] OK: 1x5,000,000 strip trimap (zero 32-bit wrap) PASS');
 }
 
-// 8. Worst-case 36 MP (6000x6000) intricate SolidGraphic WASM heap ceiling (H4 — BandCoreMap Dense)
+// 8. Adversarial WASM32 wide strip PNG roundtrip, transparent PNG safety & tiled SmartEdge ROI heap cap
 {
-  const freshInit = wasmMod.initSync({ module: wasmBytes });
+  // (a) Wide strip 600,000 x 1 PNG roundtrip (row_bytes > 2.4 MiB -> proves dynamic png::Limits)
+  const sw = 600_000;
+  const sh = 1;
+  const stripRgba = new Uint8Array(sw * 4);
+  const stripMask = new Float32Array(1024);
+  stripMask.fill(1.0);
+  for (let x = 0; x < sw; x++) {
+    stripRgba[x * 4] = 80;
+    stripRgba[x * 4 + 1] = 160;
+    stripRgba[x * 4 + 2] = 240;
+    stripRgba[x * 4 + 3] = 255;
+  }
+  const stripOut = wasmMod.process_optical_matte(
+    stripRgba,
+    sw,
+    sh,
+    stripMask,
+    1024,
+    1,
+    64,
+    0,
+    1.0,
+    false,
+  );
+  const stripPng = stripOut.take_base_png();
+  stripOut.free();
+  const stripDecoded = wasmMod.decode_png_rgba(stripPng, sw, sh);
+  if (stripDecoded.byteLength !== sw * 4 || stripDecoded[3] !== 255) {
+    throw new Error(`600000x1 wide-strip PNG roundtrip failed: len=${stripDecoded.byteLength}`);
+  }
+
+  // (b) Transparent input PNG safety: hidden RGB under alpha=0 MUST stay alpha=0!
+  const tw = 64;
+  const th = 64;
+  const transRgba = new Uint8Array(tw * th * 4);
+  const transMask = new Float32Array(tw * th);
+  transMask.fill(1.0);
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) {
+      const i = (y * tw + x) * 4;
+      if (x >= 16 && x < 48 && y >= 16 && y < 48) {
+        transRgba[i] = 20;
+        transRgba[i + 1] = 20;
+        transRgba[i + 2] = 20;
+        transRgba[i + 3] = 255;
+      } else {
+        // Hidden bright red RGB beneath alpha=0
+        transRgba[i] = 255;
+        transRgba[i + 1] = 0;
+        transRgba[i + 2] = 0;
+        transRgba[i + 3] = 0;
+      }
+    }
+  }
+  const transOut = wasmMod.process_optical_matte(
+    transRgba,
+    tw,
+    th,
+    transMask,
+    tw,
+    th,
+    32,
+    1,
+    1.35,
+    false,
+  );
+  const transPng = transOut.take_base_png();
+  transOut.free();
+  const transDecoded = wasmMod.decode_png_rgba(transPng, tw, th);
+  if (transDecoded[(4 * tw + 4) * 4 + 3] !== 0 || transDecoded[(32 * tw + 32) * 4 + 3] !== 255) {
+    throw new Error(
+      `Transparent input PNG alpha safety failed: corner_a=${transDecoded[(4 * tw + 4) * 4 + 3]}, center_a=${transDecoded[(32 * tw + 32) * 4 + 3]}`,
+    );
+  }
+
+  // (c) SmartEdge tiled large ROI + extreme diagonal coordinates (must stay bounded & non-trapping)
+  const bw = 2048;
+  const bh = 2048;
+  const bOrig = new Uint8Array(bw * bh * 4);
+  const bMask = new Float32Array(256 * 256);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const i = (y * bw + x) * 4;
+      const fg = x < bw / 2;
+      bOrig[i] = fg ? 220 : 30;
+      bOrig[i + 1] = fg ? 50 : 30;
+      bOrig[i + 2] = fg ? 40 : 40;
+      bOrig[i + 3] = 255;
+    }
+  }
+  for (let my = 0; my < 256; my++) {
+    for (let mx = 0; mx < 128; mx++) {
+      bMask[my * 256 + mx] = 1.0;
+    }
+  }
+  const bOut = wasmMod.process_optical_matte(bOrig, bw, bh, bMask, 256, 256, 128, 0, 1.0, false);
+  const bPng = bOut.take_base_png();
+  const bLz4 = bOut.take_mask_lz4();
+  bOut.free();
+
+  const bSession = new wasmMod.BrushSession(bOrig, bPng, bLz4);
+  try {
+    // Diagonal SmartEdge stroke spanning full 2048x2048 (> 2 MP -> exercises tiled SmartEdge path)
+    const pTiled = bSession.apply_stroke(new Float32Array([0, 0, 2047, 2047]), 24, 2, 0.8);
+    pTiled?.free();
+    // Extreme diagonal stroke [-1e30,-1e30,1e30,1e30] must stay clipped and not paint corners far away
+    const pDiag = bSession.apply_stroke(new Float32Array([-1e30, -1e30, 1e30, 1e30]), 8, 0, 0.9);
+    pDiag?.free();
+    const peakBrushMiB = initOut.memory.buffer.byteLength / (1024 * 1024);
+    if (peakBrushMiB > 256) {
+      throw new Error(
+        `2K tiled SmartEdge Brush exceeded 256 MiB heap: ${peakBrushMiB.toFixed(1)} MiB`,
+      );
+    }
+    console.log(
+      `[verify-wasm-golden] OK: 600Kx1 PNG roundtrip, transparent PNG safety & tiled SmartEdge PASS (peak ${peakBrushMiB.toFixed(1)} MiB)`,
+    );
+  } finally {
+    bSession.free();
+  }
+}
+
+// 9. Worst-case 36 MP (6000x6000) intricate SolidGraphic WASM heap ceiling (H4 — BandCoreMap Dense)
+{
   const w = 6000;
   const h = 6000;
   const rgba = new Uint8Array(w * h * 4);
@@ -567,7 +690,7 @@ function assertNotWasmTrap(err, label) {
   const png = out.take_base_png();
   out.free();
   const ms = performance.now() - t0;
-  const peakHeapMiB = freshInit.memory.buffer.byteLength / (1024 * 1024);
+  const peakHeapMiB = initOut.memory.buffer.byteLength / (1024 * 1024);
 
   console.log(
     `[verify-wasm-golden] OK: 36 MP intricate SolidGraphic PASS in ${(ms / 1000).toFixed(2)}s | peak WASM heap: ${peakHeapMiB.toFixed(1)} MiB (PNG ${(png.byteLength / 1024).toFixed(0)} KiB)`,

@@ -37,12 +37,52 @@ function readOrtVersion() {
   return version;
 }
 
+function loadViteEnv(mode = 'production') {
+  const merged = {};
+  const candidates = ['.env', '.env.local', `.env.${mode}`, `.env.${mode}.local`];
+  for (const filename of candidates) {
+    const filePath = path.join(ROOT_DIR, filename);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      continue;
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      } else {
+        const hashIdx = val.indexOf(' #');
+        if (hashIdx !== -1) {
+          val = val.slice(0, hashIdx).trim();
+        }
+      }
+      merged[key] = val;
+    }
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
+
 function main() {
   if (!fs.existsSync(ORT_DIST_DIR)) {
     console.error(`[prepare:ort] Missing ${ORT_DIST_DIR}. Run npm install first.`);
     process.exit(1);
   }
 
+  const env = loadViteEnv('production');
   const ortVersion = readOrtVersion();
   const versionedDirName = `v${ortVersion}`;
   const targetDir = path.join(ORT_PUBLIC_ROOT, versionedDirName);
@@ -51,7 +91,7 @@ function main() {
   fs.rmSync(ORT_PUBLIC_ROOT, { recursive: true, force: true });
   fs.mkdirSync(targetDir, { recursive: true });
 
-  const customOrtBase = (process.env.VITE_ORT_WASM_BASE_URL ?? '').trim();
+  const customOrtBase = (env.VITE_ORT_WASM_BASE_URL ?? '').trim();
 
   for (const filename of REQUIRED_ORT_FILES) {
     const src = path.join(ORT_DIST_DIR, filename);

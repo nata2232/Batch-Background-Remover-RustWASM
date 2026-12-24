@@ -26,11 +26,11 @@
 ### F3. Multi-Format Decoder & 2-Pass AI Inference (`src/workers/imageDecoder.ts`, `inference.worker.ts`)
 - Holds original `File` references in a static `Map<itemId, File>` outside React state.
 - **Decompression Bomb Defense & Peak RAM Discipline**:
-  - Parses binary image headers (PNG IHDR, JPEG SOF across large EXIF/ICC chunks, WebP VP8/L/X, GIF LSD, HEIC) and rejects inputs exceeding `64 MP` **before** allocating pixel buffers; rejects `.svg`/`.svgz` (MIME + extension + magic bytes) and CMYK JPEGs.
-  - Standard images (JPG/PNG/WebP/AVIF): `inference.worker.ts` decodes from `File`, warps to `1024x1024`, and immediately calls `ImageBitmap.close()` before executing GPU inference; `optical.worker.ts` decodes independently at native resolution (preferring pure-Rust PNG decoding when no resize is needed and no `eXIf` chunk exists).
-  - `.heic`/`.heif`: dynamically imports WASM `libheif-js` inside the Worker only when native browser decoding is unavailable, decodes **once**, and transfers zero-copy via `MessageChannel`.
+  - Parses binary image headers (PNG IHDR/`eXIf`, JPEG SOF across large EXIF/ICC chunks, WebP VP8/L/X/`EXIF`, GIF LSD, OS/2 & Windows BMP, and bounded ISOBMFF `ispe`/`irot` boxes for AVIF/HEIC) and rejects inputs exceeding `64 MP` **before** allocating pixel buffers; rejects `.svg`/`.svgz` (MIME + extension + magic bytes) and CMYK JPEGs.
+  - Standard images (JPG/PNG/WebP/AVIF): `inference.worker.ts` decodes from `File`, warps to `1024x1024`, and immediately calls `ImageBitmap.close()` before executing GPU inference; `optical.worker.ts` decodes independently at native resolution (preferring pure-Rust PNG decoding when no resize is needed, not animated, and no `eXIf` chunk exists).
+  - `.heic`/`.heif`: dynamically imports WASM `libheif-js` inside the Worker only when native browser decoding is unavailable, decodes **once** (selecting `is_primary()` and freeing `heif_context_free` in `finally`), and transfers zero-copy via `Transferable` `ArrayBuffer`.
 - Input normalization: EXIF orientation (`imageOrientation: 'from-image'`), sRGB (`premultiplyAlpha: 'none'`), `#808080` pre-composite for RGBA inputs with $\alpha_{final} = \min(\alpha_{in}, \alpha_{pred})$ (optional toggle), safe downscaling (`> 6000px` Desktop / `> 4096px` Mobile), first-frame extraction for animated images.
-- **Pass 1 (Global Direct Warp)**: Direct bilinear warp (zero letterbox) to `1024x1024`, ImageNet normalization, logit `sigmoid`, and `NaN`/`Infinity` fuse that falls back to FP32/WASM.
+- **Pass 1 (Global Direct Warp)**: Direct bilinear warp (zero letterbox) to `1024x1024`, ImageNet normalization, logit `sigmoid`, and `NaN`/`Infinity` fuse that falls back to WASM SIMD (recycling the inference worker into multi-threaded WASM SIMD when mid-batch WebGPU instability occurs).
 - **Pass 2 (Safe Crop-to-Subject)**: Activates only when Pass 1 bbox ($\alpha \ge 0.15$) covers `< 32%` area on images with max edge `> 1600px` and a single compact subject cluster; expands margins `>= 22%`, blends with `16px` cosine feathering, and discards Pass 2 if $IoU < 0.55$ against Pass 1.
 
 ### F4. Full-Resolution Dual-Engine Rust/WASM Optical Core (`matte-core-wasm`, `optical.worker.ts`)
@@ -40,7 +40,7 @@
 - Removes tiny isolated speckles (`< 12px`), computes `cleanAlphaBBox` ($\alpha \ge 12$), encodes straight-alpha `RGBA8` PNG (`png_encode.rs`) and size-bounded `.mask.lz4`, saves `/batch/<jobId>/<itemId>.base.png` + `.mask.lz4` to OPFS, and returns only a `<= 300px` thumbnail to React UI.
 
 ### F5. $O(1)$ RAM Batch Queue, Multi-Tab Locks, Incognito & Recovery (`opfsSession.ts`, `batchOrchestrator.ts`, `fileDrop.ts`)
-- Supports multi-file/recursive folder drag-and-drop (depth/count capped, global window drop overlay) and Clipboard paste; sequential `Promise`/`MessageChannel` queue with `batchGeneration` race protection, `document.title` progress, and live ETA after image 1.
+- Supports multi-file/recursive folder drag-and-drop (depth/file/visited-entry capped, global window drop overlay) and Clipboard paste; sequential `Promise` queue with `batchGeneration` race protection, `document.title` progress, and live ETA after image 1.
 - Flags `EMPTY_MASK_WARNING` ($\max(\alpha) < 0.05$) and `FULL_MASK_WARNING` ($\min(\alpha) > 0.95$) visibly on cards for manual review.
 - **Incognito Mode (`In-Memory Bounded Batch`)**: Auto-pauses every `10` images with a *"Download Chunk & Continue"* CTA; never pulls OPFS-stored images into a RAM ZIP; retains `300px` thumbnails + *Downloaded* badges + `Map<itemId, File>` for post-download brush editing.
 - Multi-tab safety via `navigator.locks` (`bg_job_<jobId>`, `ifAvailable: true` during GC/cleanup), strict `checkpoint.json` schema validation, `RecoveryBanner` for sessions `< 2 hours` old, and automatic cleanup of expired/completed sessions.
