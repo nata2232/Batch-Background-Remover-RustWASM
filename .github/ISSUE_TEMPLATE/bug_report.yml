@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a cutout quality issue, crash, memory leak, or browser compatibility bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/nata2232/Batch-Background-Remover-RustWASM/security/advisories/new) instead of a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear summary of what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the app with Cutout Mode set to Auto (Smart)
+        2. Drop image (format, dimensions, background type)
+        3. Observe...
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Cutout Mode & Hardware Tier
+      options:
+        - Auto (Smart) — WebGPU (Tier 1 / 2)
+        - Solid / Graphic BG (POD & Logos) — WebGPU
+        - Photo / AI — WebGPU
+        - CPU WASM Fallback (Tier 3)
+        - Incognito / Low-Quota Mode
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Browser, OS & GPU
+      placeholder: "e.g., Chrome 134, Windows 11, RTX 4070 / Safari 18, macOS"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console logs or screenshots (optional)
+      description: Paste any DevTools console errors or attach Before/After screenshots.

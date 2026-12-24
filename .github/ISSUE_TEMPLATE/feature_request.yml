@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest an improvement to matting quality, export presets, or studio UX
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or image type are you trying to handle?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, preset, or matting improvement you would like to see.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Alignment check
+      options:
+        - label: Compatible with 100% client-side, zero-upload execution
+        - label: Compatible with flat O(1) RAM batch processing
