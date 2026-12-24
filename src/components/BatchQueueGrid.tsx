@@ -453,13 +453,14 @@ export function BatchQueueGrid({
   }
 
   const isBatchRunning = snapshot.status === 'running';
+  const hasItemReprocessing =
+    !isBatchRunning && snapshot.items.some((item) => item.status === 'processing');
+  const isWorkerBusy = isBatchRunning || hasItemReprocessing;
   const processedCount = snapshot.completedCount + snapshot.failedCount;
   const progressPct =
     snapshot.totalCount > 0 ? Math.round((processedCount / snapshot.totalCount) * 100) : 0;
 
-  const exportableNowCount = snapshot.isBoundedMemoryMode
-    ? snapshot.pendingIncognitoChunkCount
-    : snapshot.completedCount;
+  const exportableNowCount = snapshot.exportableCount;
 
   const targetFormat = exportPreset.format;
   const isSingleDirectBypass = exportableNowCount === 1;
@@ -646,7 +647,7 @@ export function BatchQueueGrid({
             <button
               type="button"
               data-testid="batch-download-primary-btn"
-              disabled={isExporting || exportableNowCount === 0}
+              disabled={isExporting || hasItemReprocessing || exportableNowCount === 0}
               onClick={onDownloadAll}
               aria-label={primaryDownloadLabel}
               className="inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg bg-[var(--cta-primary-bg)] px-4 text-xs font-semibold text-white shadow-[0_1px_2px_rgba(0,0,0,0.4),0_0_20px_var(--accent-glow)] transition hover:bg-[var(--cta-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
@@ -858,7 +859,7 @@ export function BatchQueueGrid({
                 inspectBackdrop={inspectBackdrop}
                 backdropStyle={backdropStyle}
                 targetFormat={targetFormat}
-                isBatchRunning={isBatchRunning}
+                isBatchRunning={isWorkerBusy}
                 isExporting={isExporting}
                 isItemExporting={exportingItemId === item.itemId}
                 onInspectItem={onInspectItem}

@@ -1,4 +1,4 @@
-import { type PointerEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type PointerEvent, type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { brushBufferStore, type InitialBrushBuffers } from '../core/brushBufferStore';
 import { t } from '../core/i18n';
 import type {
@@ -41,6 +41,7 @@ interface BrushRefineModalProps {
   sessionMeta: BrushSessionMeta | null;
   isLoading: boolean;
   isSaving: boolean;
+  triggerRef?: RefObject<HTMLElement | null>;
   onDirtyChange?: (dirty: boolean) => void;
   onApplyStroke: (params: {
     points: number[];
@@ -137,6 +138,7 @@ export function BrushRefineModal({
   sessionMeta,
   isLoading,
   isSaving,
+  triggerRef,
   onDirtyChange,
   onApplyStroke,
   onUndo,
@@ -170,6 +172,7 @@ export function BrushRefineModal({
 
   const strokePointsRef = useRef<number[]>([]);
   const isDrawingRef = useRef<boolean>(false);
+  const activePointerIdRef = useRef<number | null>(null);
   const activeBrushModeRef = useRef<BrushToolMode>('smart_edge');
   const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const pointerPosRef = useRef<{ clientX: number; clientY: number; visible: boolean }>({
@@ -181,6 +184,7 @@ export function BrushRefineModal({
   useFocusTrap({
     isOpen: true,
     containerRef: modalRef,
+    triggerRef,
     lockScroll: true,
   });
 
@@ -200,6 +204,7 @@ export function BrushRefineModal({
 
   useEffect(() => {
     return () => {
+      fallbackBuffersRef.current = null;
       onDirtyChange?.(false);
     };
   }, [onDirtyChange]);
@@ -261,7 +266,18 @@ export function BrushRefineModal({
       overlayCanvas.height = height;
     }
 
+    // Release 96–288 MiB off-React-state RGBA buffers on the next paint frame (StrictMode-safe:
+    // cancelled synchronously during StrictMode double-mount cleanup, freed immediately on real mount).
+    const releaseToken = sessionMeta.bufferToken;
+    const releaseRaf = window.requestAnimationFrame(() => {
+      brushBufferStore.releaseIfToken(releaseToken);
+      if (fallbackBuffersRef.current?.token === releaseToken) {
+        fallbackBuffersRef.current = null;
+      }
+    });
+
     return () => {
+      window.cancelAnimationFrame(releaseRaf);
       if (origCanvas) {
         origCanvas.width = 0;
         origCanvas.height = 0;
@@ -397,11 +413,35 @@ export function BrushRefineModal({
     setPan({ x: 0, y: 0 });
   }, []);
 
+  const clearOverlay = useCallback(() => {
+    const canvas = overlayCanvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (canvas && ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
+  const abortActivePointer = useCallback(() => {
+    activePointerIdRef.current = null;
+    if (panStartRef.current) {
+      panStartRef.current = null;
+      setIsPanning(false);
+    }
+    if (!isDrawingRef.current) return;
+    isDrawingRef.current = false;
+    strokePointsRef.current = [];
+    clearOverlay();
+  }, [clearOverlay]);
+
   // Keyboard shortcuts: Esc cancel, Ctrl+Z undo, [ / ] resize, 1/2/3/4 tool, Space hold pan, O hold original, +/-/0 zoom
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isSaving) {
         event.preventDefault();
+        if (isDrawingRef.current || panStartRef.current) {
+          abortActivePointer();
+          return;
+        }
         if (confirmDiscardOpen) {
           setConfirmDiscardOpen(false);
         } else {
@@ -411,7 +451,7 @@ export function BrushRefineModal({
       }
 
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
-        if (!isLoading) {
+        if (!isLoading && !isDrawingRef.current) {
           event.preventDefault();
           void handleUndoClick();
         }
@@ -480,6 +520,7 @@ export function BrushRefineModal({
       window.removeEventListener('blur', onBlur);
     };
   }, [
+    abortActivePointer,
     confirmDiscardOpen,
     handleUndoClick,
     handleZoomIn,
@@ -525,14 +566,6 @@ export function BrushRefineModal({
     ctx.restore();
   };
 
-  const clearOverlay = () => {
-    const canvas = overlayCanvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (canvas && ctx) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-    }
-  };
-
   const handleCanvasPointerEnter = (event: PointerEvent<HTMLCanvasElement>) => {
     if (event.pointerType === 'touch') return;
     pointerPosRef.current = {
@@ -553,7 +586,13 @@ export function BrushRefineModal({
   const handleStagePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (!sessionMeta || isSaving) return;
     if (effectiveTool !== 'pan' && event.button !== 1) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
+    if (activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = event.pointerId;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or detached pointer events may not support capture
+    }
     setIsPanning(true);
     panStartRef.current = {
       x: event.clientX,
@@ -564,14 +603,18 @@ export function BrushRefineModal({
   };
 
   const handleStagePointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!panStartRef.current) return;
+    if (activePointerIdRef.current !== event.pointerId || !panStartRef.current) return;
     setPan({
       x: panStartRef.current.panX + (event.clientX - panStartRef.current.x),
       y: panStartRef.current.panY + (event.clientY - panStartRef.current.y),
     });
   };
 
-  const handleStagePointerUp = () => {
+  const handleStagePointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== event.pointerId) {
+      return;
+    }
+    activePointerIdRef.current = null;
     if (!panStartRef.current) return;
     panStartRef.current = null;
     setIsPanning(false);
@@ -589,9 +632,16 @@ export function BrushRefineModal({
       syncBrushCursor();
     }
 
+    if (activePointerIdRef.current !== null) return;
+
     if (effectiveTool === 'pan' || event.button === 1) {
       event.stopPropagation();
-      event.currentTarget.setPointerCapture(event.pointerId);
+      activePointerIdRef.current = event.pointerId;
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic or detached pointer events may not support capture
+      }
       setIsPanning(true);
       panStartRef.current = {
         x: event.clientX,
@@ -609,7 +659,12 @@ export function BrushRefineModal({
     if (!pt) return;
 
     event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    activePointerIdRef.current = event.pointerId;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or detached pointer events may not support capture
+    }
     setConfirmDiscardOpen(false);
     setStrokeErrorCode(null);
     isDrawingRef.current = true;
@@ -627,6 +682,8 @@ export function BrushRefineModal({
       };
       syncBrushCursor();
     }
+
+    if (activePointerIdRef.current !== event.pointerId) return;
 
     if (panStartRef.current) {
       event.stopPropagation();
@@ -652,18 +709,18 @@ export function BrushRefineModal({
     }
   };
 
-  const abortStroke = () => {
-    if (panStartRef.current) {
-      panStartRef.current = null;
-      setIsPanning(false);
+  const abortStroke = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== event.pointerId) {
+      return;
     }
-    if (!isDrawingRef.current) return;
-    isDrawingRef.current = false;
-    strokePointsRef.current = [];
-    clearOverlay();
+    abortActivePointer();
   };
 
-  const finishStroke = async () => {
+  const finishStroke = async (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== event.pointerId) {
+      return;
+    }
+    activePointerIdRef.current = null;
     if (panStartRef.current) {
       panStartRef.current = null;
       setIsPanning(false);
@@ -676,7 +733,7 @@ export function BrushRefineModal({
     strokePointsRef.current = [];
     clearOverlay();
 
-    if (points.length < 2) return;
+    if (points.length < 2 || isApplyingStroke || isSaving) return;
     setIsApplyingStroke(true);
     setStrokeErrorCode(null);
     try {
@@ -875,7 +932,7 @@ export function BrushRefineModal({
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerUp}
-          className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none ${
+          className={`relative flex min-h-0 flex-1 touch-none items-center justify-center overflow-hidden select-none ${
             backdrop === 'checker' ? 'bg-inspect-checker' : ''
           }`}
           style={{
@@ -949,7 +1006,7 @@ export function BrushRefineModal({
                 onPointerLeave={handleCanvasPointerLeave}
                 onPointerDown={handleCanvasPointerDown}
                 onPointerMove={handleCanvasPointerMove}
-                onPointerUp={() => void finishStroke()}
+                onPointerUp={(e) => void finishStroke(e)}
                 onPointerCancel={abortStroke}
                 className="absolute inset-0 h-full w-full touch-none"
                 style={{ cursor: canvasCursor }}

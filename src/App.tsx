@@ -78,6 +78,7 @@ interface CompareModalState {
   autoModeReason: AutoModeReasonCode;
   isLoading: boolean;
   isReprocessing: boolean;
+  errorCode: BatchErrorCode | null;
 }
 
 interface BrushModalState {
@@ -168,8 +169,14 @@ export function App() {
   const compareUrlsRef = useRef<string[]>([]);
   const compareReqIdRef = useRef<number>(0);
   const brushReqIdRef = useRef<number>(0);
+  const modalTriggerRef = useRef<HTMLElement | null>(null);
+  const isModalOpenRef = useRef<boolean>(false);
+  const brushModalRef = useRef<BrushModalState | null>(null);
   const pasteToastTimerRef = useRef<number | null>(null);
   const pasteUnsupportedTimerRef = useRef<number | null>(null);
+
+  isModalOpenRef.current = Boolean(compareModal || brushModal);
+  brushModalRef.current = brushModal;
 
   const assetConfig = RUNTIME_ASSET_CONFIG;
   const isIsolated = Boolean(globalThis.crossOriginIsolated);
@@ -193,6 +200,7 @@ export function App() {
   } = useModelLoader({
     assetConfig,
     inferenceBridgeRef,
+    opticalBridgeRef,
     capabilitiesRef,
   });
 
@@ -259,7 +267,12 @@ export function App() {
     const orchestrator = new BatchOrchestrator({
       inferenceBridge,
       opticalBridge,
-      ensureModelReady: () => ensureModelLoaded(selectedModelRef.current),
+      ensureModelReady: (opts) =>
+        ensureModelLoaded(
+          selectedModelRef.current,
+          Boolean(opts?.forceWasmFallback),
+          opts?.forceWasmFallback ? 'wasm' : undefined,
+        ),
     });
     orchestratorRef.current = orchestrator;
 
@@ -571,6 +584,9 @@ export function App() {
       console.error(`[App][download-single:${itemId}]`, err);
       const code: BatchErrorCode = err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
       setExportErrorCode(code);
+      setCompareModal((prev) =>
+        prev && prev.itemId === itemId ? { ...prev, errorCode: code } : prev,
+      );
     } finally {
       setExportingItemId(null);
     }
@@ -685,6 +701,9 @@ export function App() {
       const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
       if (!existing) return;
 
+      if (!isModalOpenRef.current && document.activeElement instanceof HTMLElement) {
+        modalTriggerRef.current = document.activeElement;
+      }
       const reqId = ++compareReqIdRef.current;
       revokeCompareUrls();
       setCompareModal({
@@ -700,6 +719,7 @@ export function App() {
         autoModeReason: existing.autoModeReason,
         isLoading: true,
         isReprocessing: false,
+        errorCode: null,
       });
 
       try {
@@ -791,6 +811,7 @@ export function App() {
           autoModeReason: prepared.item.autoModeReason,
           isLoading: false,
           isReprocessing: false,
+          errorCode: null,
         });
       } catch (err) {
         if (compareReqIdRef.current !== reqId) return;
@@ -812,7 +833,7 @@ export function App() {
 
       const reqId = ++compareReqIdRef.current;
       setCompareModal((prev) =>
-        prev && prev.itemId === itemId ? { ...prev, isReprocessing: true } : prev,
+        prev && prev.itemId === itemId ? { ...prev, isReprocessing: true, errorCode: null } : prev,
       );
       setExportErrorCode(null);
 
@@ -820,8 +841,11 @@ export function App() {
         const updated = await orch.reprocessItem(itemId, nextSettings);
         if (compareReqIdRef.current !== reqId) return false;
         if (!updated) {
+          const failCode = orch.getLastReprocessErrorCode() ?? 'OPTICAL_FAILED';
           setCompareModal((prev) =>
-            prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
+            prev && prev.itemId === itemId
+              ? { ...prev, isReprocessing: false, errorCode: failCode }
+              : prev,
           );
           return false;
         }
@@ -867,6 +891,7 @@ export function App() {
                 resolvedMattingMode: updated.resolvedMattingMode,
                 autoModeReason: updated.autoModeReason,
                 isReprocessing: false,
+                errorCode: null,
               }
             : prev,
         );
@@ -878,7 +903,9 @@ export function App() {
           err instanceof OpticalWorkerError ? err.code : 'OPTICAL_FAILED';
         setExportErrorCode(code);
         setCompareModal((prev) =>
-          prev && prev.itemId === itemId ? { ...prev, isReprocessing: false } : prev,
+          prev && prev.itemId === itemId
+            ? { ...prev, isReprocessing: false, errorCode: code }
+            : prev,
         );
         return false;
       }
@@ -907,7 +934,9 @@ export function App() {
     brushReqIdRef.current += 1;
     brushBufferStore.clear();
     setBrushHasUnsavedEdits(false);
-    void opticalBridgeRef.current?.closeBrushSession().catch((err) => {
+    const active = brushModalRef.current;
+    const scope = active ? { jobId: active.jobId, itemId: active.itemId } : undefined;
+    void opticalBridgeRef.current?.closeBrushSession(scope).catch((err) => {
       console.warn('[App][close-brush]', err);
     });
     setBrushModal(null);
@@ -919,8 +948,14 @@ export function App() {
       const opticalBridge = opticalBridgeRef.current;
       if (!orch || !opticalBridge) return;
 
-      const existing = orch.getSnapshot().items.find((i) => i.itemId === itemId);
+      const snap = orch.getSnapshot();
+      if (snap.status === 'running') return;
+      const existing = snap.items.find((i) => i.itemId === itemId);
       if (!existing?.width || !existing.height) return;
+
+      if (!isModalOpenRef.current && document.activeElement instanceof HTMLElement) {
+        modalTriggerRef.current = document.activeElement;
+      }
 
       // Close CompareViewport cleanly if transitioning from Compare -> Brush
       handleCloseCompare();
@@ -930,7 +965,7 @@ export function App() {
       brushBufferStore.clear();
 
       setBrushModal({
-        jobId: orch.getSnapshot().jobId,
+        jobId: snap.jobId,
         itemId,
         filename: existing.filename,
         savedToOpfs: existing.savedToOpfs,
@@ -954,9 +989,11 @@ export function App() {
         });
 
         if (brushReqIdRef.current !== reqId) {
-          void opticalBridge.closeBrushSession().catch((closeErr) => {
-            console.warn('[App][brush-open-cancel]', closeErr);
-          });
+          void opticalBridge
+            .closeBrushSession({ jobId: prepared.jobId, itemId: prepared.item.itemId })
+            .catch((closeErr) => {
+              console.warn('[App][brush-open-cancel]', closeErr);
+            });
           return;
         }
 
@@ -1205,7 +1242,7 @@ export function App() {
       locale={locale}
       recoverableSessions={recoverableSessions}
       deviceLost={Boolean(batchSnapshot?.deviceLost)}
-      completedCountOnDeviceLost={batchSnapshot?.completedCount ?? 0}
+      completedCountOnDeviceLost={batchSnapshot?.exportableCount ?? 0}
       incognitoPausedCount={
         batchSnapshot?.status === 'paused_incognito_chunk'
           ? batchSnapshot.pendingIncognitoChunkCount
@@ -1578,7 +1615,12 @@ export function App() {
       )}
 
       {compareModal && (
-        <StudioErrorBoundary variant="modal" locale={locale} onReset={handleCloseCompare}>
+        <StudioErrorBoundary
+          variant="modal"
+          locale={locale}
+          triggerRef={modalTriggerRef}
+          onReset={handleCloseCompare}
+        >
           <CompareViewport
             locale={locale}
             filename={compareModal.filename}
@@ -1588,7 +1630,13 @@ export function App() {
             cutoutUrl={compareModal.cutoutUrl}
             isLoading={compareModal.isLoading}
             isReprocessing={compareModal.isReprocessing}
+            isBatchRunning={isRunning}
             isDownloading={exportingItemId === compareModal.itemId}
+            errorCode={compareModal.errorCode}
+            onDismissError={() =>
+              setCompareModal((prev) => (prev ? { ...prev, errorCode: null } : null))
+            }
+            triggerRef={modalTriggerRef}
             solidBgDetected={compareModal.solidBgDetected}
             currentMattingMode={compareModal.mattingMode}
             resolvedMattingMode={compareModal.resolvedMattingMode}
@@ -1606,7 +1654,12 @@ export function App() {
       )}
 
       {brushModal && (
-        <StudioErrorBoundary variant="modal" locale={locale} onReset={handleCloseBrush}>
+        <StudioErrorBoundary
+          variant="modal"
+          locale={locale}
+          triggerRef={modalTriggerRef}
+          onReset={handleCloseBrush}
+        >
           <BrushRefineModal
             locale={locale}
             filename={brushModal.filename}
@@ -1615,6 +1668,7 @@ export function App() {
             sessionMeta={brushModal.sessionMeta}
             isLoading={brushModal.isLoading}
             isSaving={brushModal.isSaving}
+            triggerRef={modalTriggerRef}
             onDirtyChange={setBrushHasUnsavedEdits}
             onApplyStroke={handleApplyBrushStroke}
             onUndo={handleUndoBrushStroke}

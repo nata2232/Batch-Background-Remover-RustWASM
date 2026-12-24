@@ -162,8 +162,22 @@ export function useFocusTrap({
       }
 
       if (restoreFocus) {
-        const triggerEl = triggerRef?.current;
-        restoreFocusSafely(triggerEl?.isConnected ? triggerEl : previouslyFocused);
+        const activeEl = document.activeElement;
+        const focusMovedOutsideIntentionally =
+          activeEl instanceof HTMLElement &&
+          activeEl !== document.body &&
+          activeEl !== document.documentElement &&
+          !container.contains(activeEl);
+        if (!focusMovedOutsideIntentionally) {
+          const triggerEl = triggerRef?.current;
+          const fallbackEl =
+            previouslyFocused &&
+            previouslyFocused !== document.body &&
+            previouslyFocused !== document.documentElement
+              ? previouslyFocused
+              : null;
+          restoreFocusSafely(triggerEl?.isConnected ? triggerEl : fallbackEl);
+        }
       }
     };
   }, [containerRef, initialFocusRef, isOpen, lockScroll, restoreFocus, triggerRef]);

@@ -294,7 +294,7 @@ export function HardwareStatusBadge({
             </button>
           </div>
 
-          <div className="studio-scroll mt-3.5 max-h-[calc(100vh-140px)] space-y-3.5 overflow-y-auto pr-0.5">
+          <div className="studio-scroll mt-3.5 max-h-[calc(100dvh-140px)] space-y-3.5 overflow-y-auto pr-0.5">
             {/* Hardware Tier & Device Limits */}
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
               {!capabilities ? (

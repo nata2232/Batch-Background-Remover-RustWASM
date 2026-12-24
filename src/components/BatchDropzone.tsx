@@ -1,5 +1,5 @@
 import { type ChangeEvent, type DragEvent, useEffect, useId, useRef, useState } from 'react';
-import { extractDroppedFiles } from '../core/fileDrop';
+import { extractDroppedFiles, filterSupportedImageFiles, MAX_DROP_FILES } from '../core/fileDrop';
 import { t } from '../core/i18n';
 import type { Locale, MattingSettings } from '../core/types';
 import { useFocusTrap } from '../hooks/useFocusTrap';
@@ -131,7 +131,16 @@ export function BatchDropzone({
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []);
+    const files = Array.from(event.target.files ?? []).slice(0, MAX_DROP_FILES);
+    event.target.value = '';
+    if (files.length > 0) {
+      onFilesSelected(files);
+    }
+  };
+
+  const handleFolderInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    // Strip OS metadata (.DS_Store, Thumbs.db) & non-image files and enforce MAX_DROP_FILES
+    const files = filterSupportedImageFiles(event.target.files ?? [], MAX_DROP_FILES);
     event.target.value = '';
     if (files.length > 0) {
       onFilesSelected(files);
@@ -161,7 +170,7 @@ export function BatchDropzone({
         disabled={disabled}
         tabIndex={-1}
         aria-hidden="true"
-        onChange={handleFileInputChange}
+        onChange={handleFolderInputChange}
         className="sr-only"
       />
     </>

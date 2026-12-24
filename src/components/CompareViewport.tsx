@@ -1,6 +1,7 @@
 import {
   type PointerEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
@@ -10,6 +11,7 @@ import {
 import { t } from '../core/i18n';
 import type {
   AutoModeReasonCode,
+  BatchErrorCode,
   InspectBackdrop,
   Locale,
   MattingMode,
@@ -18,6 +20,7 @@ import type {
 } from '../core/types';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
+  AlertCircle,
   AlertTriangle,
   Brush,
   Download,
@@ -40,7 +43,11 @@ interface CompareViewportProps {
   cutoutUrl: string | null;
   isLoading: boolean;
   isReprocessing: boolean;
+  isBatchRunning?: boolean;
   isDownloading: boolean;
+  errorCode?: BatchErrorCode | null;
+  onDismissError?: () => void;
+  triggerRef?: RefObject<HTMLElement | null>;
   solidBgDetected: boolean;
   currentMattingMode: MattingMode;
   resolvedMattingMode: ResolvedMattingMode;
@@ -88,7 +95,11 @@ export function CompareViewport({
   cutoutUrl,
   isLoading,
   isReprocessing,
+  isBatchRunning = false,
   isDownloading,
+  errorCode = null,
+  onDismissError,
+  triggerRef,
   solidBgDetected,
   currentMattingMode,
   resolvedMattingMode,
@@ -116,6 +127,8 @@ export function CompareViewport({
   const modalRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const activePanPointerIdRef = useRef<number | null>(null);
+  const activeSplitPointerIdRef = useRef<number | null>(null);
   const imageFrameRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSplitRef = useRef<boolean>(false);
   const tuningPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -127,6 +140,7 @@ export function CompareViewport({
   useFocusTrap({
     isOpen: true,
     containerRef: modalRef,
+    triggerRef,
     lockScroll: true,
   });
 
@@ -247,7 +261,13 @@ export function CompareViewport({
 
   const handleStagePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (zoom <= 1 && event.button !== 1) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
+    if (activePanPointerIdRef.current !== null || isDraggingSplitRef.current) return;
+    activePanPointerIdRef.current = event.pointerId;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or detached pointer events may not support capture
+    }
     setIsPanning(true);
     dragStartRef.current = {
       x: event.clientX,
@@ -258,6 +278,7 @@ export function CompareViewport({
   };
 
   const handleStagePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (activePanPointerIdRef.current !== event.pointerId) return;
     const start = dragStartRef.current;
     if (!start) return;
     setPan({
@@ -266,7 +287,14 @@ export function CompareViewport({
     });
   };
 
-  const handleStagePointerUp = () => {
+  const handleStagePointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (
+      activePanPointerIdRef.current !== null &&
+      activePanPointerIdRef.current !== event.pointerId
+    ) {
+      return;
+    }
+    activePanPointerIdRef.current = null;
     dragStartRef.current = null;
     setIsPanning(false);
   };
@@ -282,21 +310,34 @@ export function CompareViewport({
 
   const handleSplitPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    if (activeSplitPointerIdRef.current !== null) return;
+    activeSplitPointerIdRef.current = event.pointerId;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or detached pointer events may not support capture
+    }
     isDraggingSplitRef.current = true;
     setIsDraggingSplit(true);
     updateSplitFromClientX(event.clientX);
   };
 
   const handleSplitPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSplitRef.current) return;
+    if (!isDraggingSplitRef.current || activeSplitPointerIdRef.current !== event.pointerId) return;
     event.stopPropagation();
     updateSplitFromClientX(event.clientX);
   };
 
   const handleSplitPointerUp = (event: PointerEvent<HTMLDivElement>) => {
     if (!isDraggingSplitRef.current) return;
+    if (
+      activeSplitPointerIdRef.current !== null &&
+      activeSplitPointerIdRef.current !== event.pointerId
+    ) {
+      return;
+    }
     event.stopPropagation();
+    activeSplitPointerIdRef.current = null;
     isDraggingSplitRef.current = false;
     setIsDraggingSplit(false);
   };
@@ -445,7 +486,7 @@ export function CompareViewport({
             <button
               type="button"
               data-testid="compare-mode-auto"
-              disabled={isReprocessing || isLoading}
+              disabled={isReprocessing || isLoading || isBatchRunning}
               onClick={() => handleSelectMode('auto')}
               aria-label={t('MATTING_MODE_AUTO', locale)}
               aria-pressed={draftMode === 'auto'}
@@ -461,7 +502,7 @@ export function CompareViewport({
             <button
               type="button"
               data-testid="compare-mode-photo"
-              disabled={isReprocessing || isLoading}
+              disabled={isReprocessing || isLoading || isBatchRunning}
               onClick={() => handleSelectMode('photo_ai')}
               aria-label={t('MATTING_MODE_PHOTO_AI', locale)}
               aria-pressed={draftMode === 'photo_ai'}
@@ -477,7 +518,7 @@ export function CompareViewport({
             <button
               type="button"
               data-testid="compare-mode-solid"
-              disabled={isReprocessing || isLoading}
+              disabled={isReprocessing || isLoading || isBatchRunning}
               onClick={() => handleSelectMode('solid_graphic')}
               aria-label={`${t('BATCH_CARD_MODE_SOLID', locale)} — ${t('MATTING_MODE_SOLID_GRAPHIC', locale)}`}
               title={t('MATTING_MODE_SOLID_GRAPHIC', locale)}
@@ -496,13 +537,13 @@ export function CompareViewport({
           <button
             ref={tuningTriggerRef}
             type="button"
-            disabled={isLoading}
+            disabled={isLoading || isBatchRunning}
             onClick={() => setIsTuningOpen((prev) => !prev)}
             aria-label={t('COMPARE_RECUT_BTN', locale)}
             aria-expanded={isTuningOpen}
             aria-controls={tuningPopoverId}
             title={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
-            className="relative inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border px-2 text-xs font-medium transition disabled:opacity-50"
+            className="relative inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
             style={{
               borderColor:
                 isTuningOpen || isSolidEffective ? 'var(--accent-primary)' : 'var(--border-subtle)',
@@ -527,7 +568,7 @@ export function CompareViewport({
               id={tuningPopoverId}
               tabIndex={-1}
               aria-label={t('COMPARE_RECUT_POPOVER_TITLE', locale)}
-              className="studio-glass-panel animate-studio-scale-in fixed top-[60px] left-1/2 z-40 w-[300px] max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-xl p-3.5 outline-none sm:absolute sm:top-[calc(100%+8px)] sm:right-0 sm:left-auto sm:translate-x-0"
+              className="studio-glass-panel animate-studio-scale-in absolute top-[calc(100%+8px)] left-0 z-40 w-[min(300px,calc(100vw-24px))] rounded-xl p-3.5 outline-none sm:right-0 sm:left-auto"
             >
               <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
                 <div>
@@ -560,11 +601,11 @@ export function CompareViewport({
                         <button
                           key={val}
                           type="button"
-                          disabled={isReprocessing || isLoading}
+                          disabled={isReprocessing || isLoading || isBatchRunning}
                           onClick={() => handleSelectTolerance(val)}
                           aria-label={t(key, locale)}
                           aria-pressed={active}
-                          className="min-h-[36px] cursor-pointer rounded-lg border px-2 text-[11px] font-semibold transition disabled:opacity-50"
+                          className="min-h-[36px] cursor-pointer rounded-lg border px-2 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
                           style={{
                             borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
                             backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
@@ -581,7 +622,7 @@ export function CompareViewport({
                 <label className="flex min-h-[36px] cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] transition hover:border-[var(--border-strong)]">
                   <input
                     type="checkbox"
-                    disabled={isReprocessing || isLoading}
+                    disabled={isReprocessing || isLoading || isBatchRunning}
                     checked={draftRemoveHoles}
                     onChange={(e) => handleToggleRemoveHoles(e.target.checked)}
                     className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-primary)]"
@@ -602,7 +643,7 @@ export function CompareViewport({
           <button
             type="button"
             data-testid="compare-open-brush-btn"
-            disabled={isLoading || isReprocessing}
+            disabled={isLoading || isReprocessing || isBatchRunning}
             onClick={onOpenBrush}
             aria-label={t('COMPARE_OPEN_BRUSH_BTN', locale)}
             className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -640,6 +681,30 @@ export function CompareViewport({
         </div>
       </header>
 
+      {/* In-Modal Error Banner (never hidden behind z-50 fullscreen modal) */}
+      {errorCode && (
+        <div
+          data-testid="compare-error-banner"
+          role="alert"
+          className="animate-studio-fade-in z-30 flex items-center justify-between gap-3 border-b border-[var(--status-error)]/40 bg-[var(--status-error-soft)] px-4 py-2 text-xs font-medium text-[var(--status-error-text)]"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle size={14} className="shrink-0" />
+            <span>{t(errorCode, locale)}</span>
+          </span>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label={t('BATCH_EXPORT_DISMISS', locale)}
+              className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg text-[var(--status-error-text)] transition hover:bg-[var(--status-error)]/15"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Workspace Area: Edge-to-Edge Lightbox Stage + Floating Bottom Studio Dock */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
@@ -649,7 +714,7 @@ export function CompareViewport({
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerUp}
-          className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden select-none ${
+          className={`relative flex min-h-0 flex-1 touch-none items-center justify-center overflow-hidden select-none ${
             backdrop === 'checker' ? 'bg-inspect-checker' : ''
           }`}
           style={{
@@ -748,7 +813,7 @@ export function CompareViewport({
                 style={{ left: `${splitPercent}%` }}
               >
                 <div
-                  className="pointer-events-none absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 bg-white/95"
+                  className="pointer-events-none absolute inset-y-0 left-1/2 w-[2px] bg-white/95"
                   style={{
                     transform: `translateX(-50%) scaleX(${inverseZoom})`,
                     boxShadow: '0 0 0 1px rgba(0,0,0,0.45), 0 0 10px rgba(0,0,0,0.85)',
