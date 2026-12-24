@@ -6,7 +6,7 @@ import {
   type LockProvider,
   markJobDownloaded,
 } from './opfsSession';
-import type { OpticalBridge } from './opticalBridge';
+import { type OpticalBridge, OpticalWorkerError } from './opticalBridge';
 import type {
   CleanAlphaBBox,
   ExportFormat,
@@ -22,7 +22,20 @@ export const DEFAULT_MAX_BOUNDED_RAM_ITEMS = 10;
 const UNSAFE_FILENAME_CHARS_REGEX =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional filename control-char sanitization
   /[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"/\\|?*]/g;
-const WINDOWS_RESERVED_STEM_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
+const WINDOWS_RESERVED_STEM_REGEX = /^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])([\s.]|$)/i;
+
+function normalizeSafeUnicode(value: string): string {
+  // Replace lone UTF-16 surrogates cleanly before NFC normalization so macOS NFD vs Windows NFC
+  // filenames deduplicate consistently and never collide after UTF-8 replacement (`\uFFFD`).
+  const wellFormed =
+    typeof (value as string & { toWellFormed?: () => string }).toWellFormed === 'function'
+      ? (value as string & { toWellFormed: () => string }).toWellFormed()
+      : value.replace(
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+          '\uFFFD',
+        );
+  return wellFormed.replace(/\uFFFD/g, '_').normalize('NFC');
+}
 
 export interface ExportableBatchItem {
   itemId: string;
@@ -39,6 +52,8 @@ export interface BatchExportOutcome {
   fileCount: number;
   totalBytes: number;
   elapsedMs: number;
+  /** Number of browser file downloads triggered (1 = single user-gesture safe download). */
+  downloadCount?: number;
 }
 
 export const DEFAULT_TRANSPARENT_PNG_PRESET: ExportPreset = {
@@ -84,7 +99,8 @@ function trimEdgeDotsAndSpaces(value: string): string {
  * - Clamps UTF-8 byte length to `<= 180` bytes (leaving ample headroom for `-999.png` within 255-byte OS limits).
  */
 export function sanitizeBaseName(filename: string): string {
-  const leaf = filename.split(/[/\\]/).pop() ?? filename;
+  const normalized = normalizeSafeUnicode(filename);
+  const leaf = normalized.split(/[/\\]/).pop() ?? normalized;
   const cleaned = trimEdgeDotsAndSpaces(leaf.replace(UNSAFE_FILENAME_CHARS_REGEX, ''));
   if (!cleaned) return 'cutout';
 
@@ -113,7 +129,8 @@ export function sanitizeZipEntryName(
   archiveName: string,
   fallbackExt: ExportFormat = 'png',
 ): string {
-  const leaf = archiveName.split(/[/\\]/).pop() ?? archiveName;
+  const normalized = normalizeSafeUnicode(archiveName);
+  const leaf = normalized.split(/[/\\]/).pop() ?? normalized;
   const cleaned = trimEdgeDotsAndSpaces(leaf.replace(UNSAFE_FILENAME_CHARS_REGEX, ''));
   const lower = cleaned.toLowerCase();
   const ext: ExportFormat = lower.endsWith('.jpg')
@@ -244,6 +261,7 @@ async function exportSingleFile(
   opticalBridge: Pick<OpticalBridge, 'exportItem'>,
   download: (blobOrFile: Blob | File, filename: string) => void,
   onStatus?: (code: WorkerStatusCode) => void,
+  filenameOverride?: string,
 ): Promise<{ filename: string; bytes: number }> {
   const exported = await opticalBridge.exportItem({
     jobId,
@@ -254,7 +272,8 @@ async function exportSingleFile(
     onStatus,
   });
   const mime = exported.format === 'jpg' ? 'image/jpeg' : 'image/png';
-  const downloadFilename = replaceOutputExtension(item.filename, exported.format);
+  const downloadFilename =
+    filenameOverride ?? replaceOutputExtension(item.filename, exported.format);
   const blob = new Blob([exported.outputBuffer], { type: mime });
   download(blob, downloadFilename);
   return { filename: downloadFilename, bytes: exported.outputBuffer.byteLength };
@@ -295,9 +314,9 @@ async function exportOpfsItemsToDiskZip(
   return { fileCount: built.fileCount, totalBytes: built.zipBytes };
 }
 
-async function exportRamItemsInBoundedChunks(
+async function exportItemsInBoundedChunks(
   jobId: string,
-  ramItems: ExportableBatchItem[],
+  items: ExportableBatchItem[],
   uniqueNames: Map<string, string>,
   preset: ExportPreset,
   opticalBridge: Pick<OpticalBridge, 'exportItem'>,
@@ -305,14 +324,15 @@ async function exportRamItemsInBoundedChunks(
   maxChunkSize: number,
   download: (blobOrFile: Blob | File, filename: string) => void,
   onStatus?: (code: WorkerStatusCode) => void,
-): Promise<{ totalBytes: number; primaryFilename: string }> {
+): Promise<{ totalBytes: number; primaryFilename: string; downloadCount: number }> {
   const safeBaseStem = sanitizeBaseName(baseZipName);
-  const chunkCount = Math.ceil(ramItems.length / maxChunkSize);
+  const chunkCount = Math.ceil(items.length / maxChunkSize);
   let totalBytes = 0;
   let primaryFilename = `${safeBaseStem}.zip`;
+  let downloadCount = 0;
 
   for (let chunkIdx = 0; chunkIdx < chunkCount; chunkIdx++) {
-    const slice = ramItems.slice(chunkIdx * maxChunkSize, (chunkIdx + 1) * maxChunkSize);
+    const slice = items.slice(chunkIdx * maxChunkSize, (chunkIdx + 1) * maxChunkSize);
     const chunkZipName =
       chunkCount === 1 ? `${safeBaseStem}.zip` : `${safeBaseStem}-part-${chunkIdx + 1}.zip`;
     if (chunkIdx === 0) {
@@ -327,8 +347,10 @@ async function exportRamItemsInBoundedChunks(
         opticalBridge,
         download,
         onStatus,
+        uniqueNames.get(slice[0].itemId),
       );
       totalBytes += single.bytes;
+      downloadCount += 1;
       if (chunkIdx === 0) {
         primaryFilename = single.filename;
       }
@@ -342,7 +364,7 @@ async function exportRamItemsInBoundedChunks(
           itemId: item.itemId,
           bbox: item.bbox,
           preset,
-          basePngBuffer: item.basePngBuffer,
+          basePngBuffer: item.savedToOpfs ? undefined : item.basePngBuffer,
           onStatus,
         });
         yield {
@@ -357,10 +379,11 @@ async function exportRamItemsInBoundedChunks(
     const { parts, totalBytes: chunkBytes } = await buildBoundedStoreZipParts(boundedEntries());
     const zipBlob = new Blob(parts, { type: 'application/zip' });
     download(zipBlob, chunkZipName);
+    downloadCount += 1;
     totalBytes += chunkBytes;
   }
 
-  return { totalBytes, primaryFilename };
+  return { totalBytes, primaryFilename, downloadCount };
 }
 
 /**
@@ -424,6 +447,7 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
         fileCount: 1,
         totalBytes: single.bytes,
         elapsedMs: performance.now() - startedAt,
+        downloadCount: 1,
       };
     }
 
@@ -433,36 +457,69 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
       params.zipDownloadName ?? `cutouts-${totalExportable}-images.zip`,
     );
 
-    // Pure OPFS batch: disk-streamed STORE ZIP
+    // Pure OPFS batch: disk-streamed STORE ZIP with automatic bounded-chunk fallback on QUOTA_EXCEEDED
     if (ramItems.length === 0) {
-      const opfsRes = await exportOpfsItemsToDiskZip(
-        params.jobId,
-        opfsItems,
-        uniqueNames,
-        params.preset,
-        params.opticalBridge,
-        opfs,
-        zipDownloadName,
-        download,
-        params.onStatus,
-      );
+      try {
+        const opfsRes = await exportOpfsItemsToDiskZip(
+          params.jobId,
+          opfsItems,
+          uniqueNames,
+          params.preset,
+          params.opticalBridge,
+          opfs,
+          zipDownloadName,
+          download,
+          params.onStatus,
+        );
 
-      if (params.markDownloaded) {
-        await markJobDownloaded(params.jobId, opfs);
+        if (params.markDownloaded) {
+          await markJobDownloaded(params.jobId, opfs);
+        }
+
+        return {
+          mode: 'zip-opfs',
+          downloadFilename: zipDownloadName,
+          fileCount: opfsRes.fileCount,
+          totalBytes: opfsRes.totalBytes,
+          elapsedMs: performance.now() - startedAt,
+          downloadCount: 1,
+        };
+      } catch (zipErr) {
+        if (!(zipErr instanceof OpticalWorkerError && zipErr.code === 'QUOTA_EXCEEDED')) {
+          throw zipErr;
+        }
+        console.warn(
+          '[zipExporter][quota-fallback] OPFS disk full during BUILD_ZIP; falling back to bounded chunks',
+          zipErr,
+        );
+        const fallbackRes = await exportItemsInBoundedChunks(
+          params.jobId,
+          opfsItems,
+          uniqueNames,
+          params.preset,
+          params.opticalBridge,
+          zipDownloadName,
+          maxBoundedRamItems,
+          download,
+          params.onStatus,
+        );
+        if (params.markDownloaded) {
+          await markJobDownloaded(params.jobId, opfs);
+        }
+        return {
+          mode: 'zip-bounded-chunk',
+          downloadFilename: fallbackRes.primaryFilename,
+          fileCount: opfsItems.length,
+          totalBytes: fallbackRes.totalBytes,
+          elapsedMs: performance.now() - startedAt,
+          downloadCount: fallbackRes.downloadCount,
+        };
       }
-
-      return {
-        mode: 'zip-opfs',
-        downloadFilename: zipDownloadName,
-        fileCount: opfsRes.fileCount,
-        totalBytes: opfsRes.totalBytes,
-        elapsedMs: performance.now() - startedAt,
-      };
     }
 
     // Pure in-RAM Incognito batch: bounded chunks (<= maxBoundedRamItems per ZIP)
     if (opfsItems.length === 0) {
-      const ramRes = await exportRamItemsInBoundedChunks(
+      const ramRes = await exportItemsInBoundedChunks(
         params.jobId,
         ramItems,
         uniqueNames,
@@ -480,13 +537,17 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
         fileCount: ramItems.length,
         totalBytes: ramRes.totalBytes,
         elapsedMs: performance.now() - startedAt,
+        downloadCount: ramRes.downloadCount,
       };
     }
 
     // Mixed OPFS + RAM batch (e.g. mid-batch QuotaExceededError):
-    // NEVER pull OPFS items into main-thread RAM ZIP! Stream OPFS items via disk ZIP and export RAM items bounded.
+    // Keep OPFS items out of JS heap via disk-streamed `BUILD_ZIP` first; only fall back to
+    // bounded chunks if OPFS disk is full (`QUOTA_EXCEEDED`).
     let totalBytes = 0;
+    let downloadCount = 0;
     let primaryFilename = zipDownloadName;
+    let usedBoundedQuotaFallback = false;
     const baseStem = sanitizeBaseName(zipDownloadName);
 
     if (opfsItems.length === 1 && opfsItems[0]) {
@@ -497,24 +558,77 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
         params.opticalBridge,
         download,
         params.onStatus,
+        uniqueNames.get(opfsItems[0].itemId),
       );
       totalBytes += singleOpfs.bytes;
+      downloadCount += 1;
       primaryFilename = singleOpfs.filename;
     } else {
       const opfsZipName = `${baseStem}-disk-${opfsItems.length}-images.zip`;
-      const opfsRes = await exportOpfsItemsToDiskZip(
-        params.jobId,
-        opfsItems,
-        uniqueNames,
-        params.preset,
-        params.opticalBridge,
-        opfs,
-        opfsZipName,
-        download,
-        params.onStatus,
-      );
-      totalBytes += opfsRes.totalBytes;
-      primaryFilename = opfsZipName;
+      try {
+        const opfsRes = await exportOpfsItemsToDiskZip(
+          params.jobId,
+          opfsItems,
+          uniqueNames,
+          params.preset,
+          params.opticalBridge,
+          opfs,
+          opfsZipName,
+          download,
+          params.onStatus,
+        );
+        totalBytes += opfsRes.totalBytes;
+        downloadCount += 1;
+        primaryFilename = opfsZipName;
+      } catch (zipErr) {
+        if (!(zipErr instanceof OpticalWorkerError && zipErr.code === 'QUOTA_EXCEEDED')) {
+          throw zipErr;
+        }
+        usedBoundedQuotaFallback = true;
+        console.warn(
+          '[zipExporter][quota-fallback] OPFS disk full during mixed BUILD_ZIP; falling back to bounded chunks',
+          zipErr,
+        );
+        // When total items fit in one bounded chunk, emit a single combined ZIP download
+        if (totalExportable <= maxBoundedRamItems) {
+          const combinedRes = await exportItemsInBoundedChunks(
+            params.jobId,
+            exportableItems,
+            uniqueNames,
+            params.preset,
+            params.opticalBridge,
+            zipDownloadName,
+            maxBoundedRamItems,
+            download,
+            params.onStatus,
+          );
+          if (params.markDownloaded) {
+            await markJobDownloaded(params.jobId, opfs);
+          }
+          return {
+            mode: 'zip-bounded-chunk',
+            downloadFilename: combinedRes.primaryFilename,
+            fileCount: totalExportable,
+            totalBytes: combinedRes.totalBytes,
+            elapsedMs: performance.now() - startedAt,
+            downloadCount: combinedRes.downloadCount,
+          };
+        }
+        const opfsFallback = await exportItemsInBoundedChunks(
+          params.jobId,
+          opfsItems,
+          uniqueNames,
+          params.preset,
+          params.opticalBridge,
+          opfsZipName,
+          maxBoundedRamItems,
+          download,
+          params.onStatus,
+        );
+        totalBytes += opfsFallback.totalBytes;
+        downloadCount += opfsFallback.downloadCount;
+        primaryFilename = opfsFallback.primaryFilename;
+      }
     }
 
     if (ramItems.length === 1 && ramItems[0]) {
@@ -525,10 +639,12 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
         params.opticalBridge,
         download,
         params.onStatus,
+        uniqueNames.get(ramItems[0].itemId),
       );
       totalBytes += singleRam.bytes;
+      downloadCount += 1;
     } else {
-      const ramRes = await exportRamItemsInBoundedChunks(
+      const ramRes = await exportItemsInBoundedChunks(
         params.jobId,
         ramItems,
         uniqueNames,
@@ -540,6 +656,7 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
         params.onStatus,
       );
       totalBytes += ramRes.totalBytes;
+      downloadCount += ramRes.downloadCount;
     }
 
     if (params.markDownloaded) {
@@ -547,11 +664,12 @@ export async function exportBatchItems(params: ExportBatchParams): Promise<Batch
     }
 
     return {
-      mode: 'zip-opfs',
+      mode: usedBoundedQuotaFallback ? 'zip-bounded-chunk' : 'zip-opfs',
       downloadFilename: primaryFilename,
       fileCount: totalExportable,
       totalBytes,
       elapsedMs: performance.now() - startedAt,
+      downloadCount,
     };
   } finally {
     await jobLock?.release();

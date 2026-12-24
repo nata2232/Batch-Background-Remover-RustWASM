@@ -268,12 +268,30 @@ export type OpticalWorkerRequest =
   | {
       type: 'CLOSE_BRUSH_SESSION';
       requestId: string;
+      jobId?: string;
+      itemId?: string;
     }
   | {
       type: 'RENDER_ORIGINAL_PREVIEW';
       requestId: string;
       file: File;
       maxLongEdgePx: number;
+    }
+  | {
+      type: 'WRITE_OPFS_FILE';
+      requestId: string;
+      /** Path segments under OPFS root (root must be 'batch' or 'models'). */
+      path: string[];
+      data: ArrayBuffer;
+      /** Byte offset to write at (default 0). */
+      offset?: number;
+      /** Whether to truncate existing file to 0 before writing (default true when offset is 0). */
+      truncate?: boolean;
+    }
+  | {
+      type: 'DELETE_OPFS_FILE';
+      requestId: string;
+      path: string[];
     };
 
 export type OpticalWorkerResponse =
@@ -316,11 +334,24 @@ export type OpticalWorkerResponse =
   | {
       type: 'BRUSH_CLOSED';
       requestId: string;
+      /** Current WASM linear memory size in bytes so OpticalBridge can recycle idle brush heap. */
+      wasmHeapBytes?: number;
     }
   | {
       type: 'ORIGINAL_PREVIEW_RESULT';
       requestId: string;
       result: OpticalOriginalPreviewResult;
+    }
+  | {
+      type: 'OPFS_WRITE_RESULT';
+      requestId: string;
+      ok: boolean;
+      quotaExceeded: boolean;
+    }
+  | {
+      type: 'OPFS_DELETE_RESULT';
+      requestId: string;
+      ok: boolean;
     }
   | {
       type: 'WORKER_ERROR';
@@ -456,6 +487,8 @@ export interface BatchSnapshot {
   items: BatchItemMeta[];
   totalCount: number;
   completedCount: number;
+  /** Number of completed items currently downloadable (persisted in OPFS or unflushed in RAM). */
+  exportableCount: number;
   failedCount: number;
   queuedCount: number;
   /** Number of Incognito in-RAM items awaiting chunk download before RAM flush. */

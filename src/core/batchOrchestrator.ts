@@ -43,10 +43,11 @@ export interface BatchRunOptions {
 export interface BatchOrchestratorDeps {
   inferenceBridge: Pick<InferenceBridge, 'segmentImage' | 'setOnDeviceLost'> &
     Partial<Pick<InferenceBridge, 'getInitializedModelId'>>;
-  opticalBridge: Pick<OpticalBridge, 'processMatte' | 'exportItem' | 'buildZip'>;
+  opticalBridge: Pick<OpticalBridge, 'processMatte' | 'exportItem' | 'buildZip'> &
+    Partial<Pick<OpticalBridge, 'writeOpfsFile' | 'deleteOpfsFile'>>;
   opfsStorage?: BatchOpfsAdapter;
   lockProvider?: LockProvider | null;
-  ensureModelReady: () => Promise<boolean>;
+  ensureModelReady: (options?: { forceWasmFallback?: boolean }) => Promise<boolean>;
   createThumbUrl?: (pngBuffer: ArrayBuffer) => string;
   revokeThumbUrl?: (url: string) => void;
   setDocumentTitle?: (title: string) => void;
@@ -136,7 +137,12 @@ export class BatchOrchestrator {
   private batchGeneration = 0;
   private starting = false;
   private loopRunning = false;
+  private loopPromise: Promise<void> | null = null;
+  private readonly pendingOpfsCleanupJobIds = new Set<string>();
+  private reprocessChain: Promise<void> = Promise.resolve();
+  private lastReprocessErrorCode: BatchErrorCode | null = null;
   private modelNeedsReinit = false;
+  private forceWasmFallback = false;
   private pauseRequested = false;
   private disposed = false;
 
@@ -147,7 +153,12 @@ export class BatchOrchestrator {
 
   constructor(deps: BatchOrchestratorDeps) {
     this.deps = deps;
-    this.opfs = deps.opfsStorage ?? createBrowserBatchOpfsAdapter();
+    const opticalWriteOpfs = deps.opticalBridge.writeOpfsFile;
+    const workerWriteOpfs = opticalWriteOpfs
+      ? (params: { path: string[]; data: ArrayBuffer; offset?: number; truncate?: boolean }) =>
+          opticalWriteOpfs.call(deps.opticalBridge, params)
+      : undefined;
+    this.opfs = deps.opfsStorage ?? createBrowserBatchOpfsAdapter({ workerWriteOpfs });
     this.createThumbUrl = deps.createThumbUrl ?? defaultCreateThumbUrl;
     this.revokeThumbUrl = deps.revokeThumbUrl ?? defaultRevokeThumbUrl;
     this.now = deps.now ?? (() => Date.now());
@@ -183,6 +194,10 @@ export class BatchOrchestrator {
 
   getInMemoryBasePng(itemId: string): ArrayBuffer | undefined {
     return this.inMemoryBasePngs.get(itemId);
+  }
+
+  getLastReprocessErrorCode(): BatchErrorCode | null {
+    return this.lastReprocessErrorCode;
   }
 
   configureFromCapabilities(
@@ -226,12 +241,20 @@ export class BatchOrchestrator {
 
   getSnapshot(): BatchSnapshot {
     let completedCount = 0;
+    let exportableCount = 0;
     let failedCount = 0;
     let queuedCount = 0;
     for (const item of this.items) {
-      if (item.status === 'done') completedCount += 1;
-      else if (item.status === 'error') failedCount += 1;
-      else if (item.status === 'queued') queuedCount += 1;
+      if (item.status === 'done') {
+        completedCount += 1;
+        if (item.savedToOpfs || (!item.chunkFlushed && this.inMemoryBasePngs.has(item.itemId))) {
+          exportableCount += 1;
+        }
+      } else if (item.status === 'error') {
+        failedCount += 1;
+      } else if (item.status === 'queued') {
+        queuedCount += 1;
+      }
     }
 
     const avgItemMs = this.computeAvgItemMs();
@@ -247,6 +270,7 @@ export class BatchOrchestrator {
       items: this.items.map((item) => ({ ...item, warnings: [...item.warnings] })),
       totalCount: this.items.length,
       completedCount,
+      exportableCount,
       failedCount,
       queuedCount,
       pendingIncognitoChunkCount: this.pendingIncognitoItemIds.length,
@@ -462,7 +486,9 @@ export class BatchOrchestrator {
         return;
       }
 
-      const ready = await this.deps.ensureModelReady();
+      const ready = await this.deps.ensureModelReady(
+        this.forceWasmFallback ? { forceWasmFallback: true } : undefined,
+      );
       if (!ready || this.isGenerationStale(gen) || this.pauseRequested || this.deviceLost) {
         if (!this.isGenerationStale(gen) && this.status === 'running') {
           this.status = 'paused';
@@ -477,10 +503,34 @@ export class BatchOrchestrator {
       enteredLoop = true;
     } finally {
       this.starting = false;
+      const currentStatus = this.status as BatchRunStatus;
+      if (
+        !enteredLoop &&
+        !this.disposed &&
+        !this.loopRunning &&
+        this.batchGeneration !== gen &&
+        !this.pauseRequested &&
+        !this.deviceLost &&
+        currentStatus !== 'paused' &&
+        currentStatus !== 'paused_incognito_chunk' &&
+        currentStatus !== 'paused_device_lost' &&
+        this.items.some((item) => item.status === 'queued')
+      ) {
+        // A new batch was enqueued while this superseded startOrResume() was awaiting lock/model
+        void this.startOrResume();
+      }
     }
 
     if (enteredLoop) {
-      await this.runQueueLoop(gen);
+      const run = this.runQueueLoop(gen);
+      this.loopPromise = run;
+      try {
+        await run;
+      } finally {
+        if (this.loopPromise === run) {
+          this.loopPromise = null;
+        }
+      }
     }
   }
 
@@ -509,15 +559,24 @@ export class BatchOrchestrator {
   }
 
   async recoverFromDeviceLost(reinitializeModel: () => Promise<boolean>): Promise<boolean> {
-    this.deviceLost = false;
-    this.pauseRequested = false;
+    // Keep deviceLost = true while reinitializing and while any previous queue loop finishes
+    // unwinding so an interrupted item is never marked 'error' and no two loops run concurrently.
     const ok = await reinitializeModel();
+    if (this.disposed) return false;
     if (!ok) {
       this.status = 'paused_device_lost';
       this.deviceLost = true;
       this.emit();
       return false;
     }
+    const activeLoop = this.loopPromise;
+    if (activeLoop) {
+      await activeLoop.catch(() => {});
+    }
+    if (this.disposed) return false;
+    this.deviceLost = false;
+    this.pauseRequested = false;
+    this.forceWasmFallback = false;
     await this.startOrResume();
     return true;
   }
@@ -574,6 +633,15 @@ export class BatchOrchestrator {
       }
     } finally {
       this.loopRunning = false;
+      if (this.pendingOpfsCleanupJobIds.size > 0) {
+        const staleIds = Array.from(this.pendingOpfsCleanupJobIds);
+        this.pendingOpfsCleanupJobIds.clear();
+        for (const staleId of staleIds) {
+          if (staleId !== this.jobId) {
+            void this.opfs.deleteJobDir(staleId);
+          }
+        }
+      }
       if (this.batchGeneration === gen) {
         this.activeItemId = null;
         this.activeWorkerStatus = 'IDLE';
@@ -619,7 +687,9 @@ export class BatchOrchestrator {
     try {
       // Re-initialize model automatically if the inference worker was recycled after a crash/timeout
       if (this.modelNeedsReinit || this.deps.inferenceBridge.getInitializedModelId?.() === null) {
-        const ready = await this.deps.ensureModelReady();
+        const ready = await this.deps.ensureModelReady(
+          this.forceWasmFallback ? { forceWasmFallback: true } : undefined,
+        );
         if (this.isGenerationStale(gen)) return;
         if (!ready) {
           item.status = 'queued';
@@ -632,19 +702,48 @@ export class BatchOrchestrator {
       }
 
       // Stage 1: AI Segmentation in inference.worker.ts
-      const seg = await this.deps.inferenceBridge.segmentImage({
-        itemId: item.itemId,
-        file,
-        maxLongEdgePx: this.runOptions.maxLongEdgePx,
-        preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
-        enablePass2: this.runOptions.enablePass2,
-        onStatus: (code) => {
+      const runSegmentation = () =>
+        this.deps.inferenceBridge.segmentImage({
+          itemId: item.itemId,
+          file,
+          maxLongEdgePx: this.runOptions.maxLongEdgePx,
+          preserveExistingAlpha: this.runOptions.preserveExistingAlpha,
+          enablePass2: this.runOptions.enablePass2,
+          onStatus: (code) => {
+            if (this.isGenerationStale(gen)) return;
+            item.workerStatus = code;
+            this.activeWorkerStatus = code;
+            this.emit();
+          },
+        });
+
+      let seg: Awaited<ReturnType<typeof runSegmentation>>;
+      try {
+        seg = await runSegmentation();
+      } catch (segErr) {
+        // Mid-batch WebGPU NaN fuse recovery: switch to a fresh WASM SIMD worker and retry once
+        if (
+          !this.isGenerationStale(gen) &&
+          !this.deviceLost &&
+          segErr instanceof InferenceWorkerError &&
+          segErr.code === 'MODEL_NAN_DETECTED' &&
+          this.activeProvider !== 'wasm'
+        ) {
+          console.warn(
+            `[batchOrchestrator][${item.itemId}] Mid-batch WebGPU NaN detected; switching to WASM SIMD and retrying`,
+          );
+          this.forceWasmFallback = true;
+          const fallbackReady = await this.deps.ensureModelReady({ forceWasmFallback: true });
           if (this.isGenerationStale(gen)) return;
-          item.workerStatus = code;
-          this.activeWorkerStatus = code;
-          this.emit();
-        },
-      });
+          if (!fallbackReady) {
+            throw segErr;
+          }
+          this.modelNeedsReinit = false;
+          seg = await runSegmentation();
+        } else {
+          throw segErr;
+        }
+      }
 
       if (this.isGenerationStale(gen)) {
         return;
@@ -655,6 +754,15 @@ export class BatchOrchestrator {
         return;
       }
 
+      if (
+        seg.fallbackTriggered &&
+        seg.activeProvider === 'wasm' &&
+        this.activeProvider !== 'wasm'
+      ) {
+        // Worker fell back in-process (single-threaded under ORT 1.25.1); recycle into multi-thread WASM on next item
+        this.forceWasmFallback = true;
+        this.modelNeedsReinit = true;
+      }
       this.activeProvider = seg.activeProvider;
 
       // Preserve a single-slot O(1) copy of the coarse AI mask before transferring seg.maskBuffer
@@ -923,7 +1031,10 @@ export class BatchOrchestrator {
     }
 
     const ramExported = completed.filter((item) => !item.savedToOpfs);
-    if (ramExported.length > 0) {
+    const shouldFlushRam =
+      ramExported.length > 0 &&
+      (outcome.mode !== 'zip-bounded-chunk' || (outcome.downloadCount ?? 1) === 1);
+    if (shouldFlushRam) {
       const exportedRamIds = new Set<string>();
       for (const item of ramExported) {
         exportedRamIds.add(item.itemId);
@@ -1028,8 +1139,26 @@ export class BatchOrchestrator {
    * Re-runs segmentation + optical matting on a single completed item using updated matting settings
    * (e.g. switching between `photo_ai` and `solid_graphic`, or tuning Solid-BG tolerance/inner holes)
    * directly from the retained original `File` ref without re-uploading.
+   * Serialized via `reprocessChain` so overlapping preset toggles never overwrite newer results.
    */
   async reprocessItem(itemId: string, matting: MattingSettings): Promise<BatchItemMeta | null> {
+    let result: BatchItemMeta | null = null;
+    const run = async () => {
+      result = await this.reprocessItemInternal(itemId, matting);
+    };
+    const chained = this.reprocessChain.then(run, run);
+    this.reprocessChain = chained.then(
+      () => undefined,
+      () => undefined,
+    );
+    await chained;
+    return result;
+  }
+
+  private async reprocessItemInternal(
+    itemId: string,
+    matting: MattingSettings,
+  ): Promise<BatchItemMeta | null> {
     const gen = this.batchGeneration;
     const item = this.items.find((i) => i.itemId === itemId);
     const file = this.sourceFiles.get(itemId);
@@ -1037,12 +1166,17 @@ export class BatchOrchestrator {
       return null;
     }
 
+    this.lastReprocessErrorCode = null;
+    const hadPriorDone = item.status === 'done' && Boolean(item.bbox && item.width && item.height);
+    const prevErrorCode = item.errorCode;
+
     item.status = 'processing';
     item.errorCode = null;
     const hasCachedMask = this.cachedAiMask?.itemId === itemId;
     item.workerStatus = hasCachedMask ? 'OPTICAL_MATTING' : 'PASS1_INFERENCE';
     this.emit();
 
+    let committedWrite = false;
     try {
       let maskBuffer: ArrayBuffer;
       let maskWidth: number;
@@ -1072,11 +1206,15 @@ export class BatchOrchestrator {
         pass2IoU = cached.pass2IoU;
         aiElapsedMs = 0;
       } else {
-        const ready = await this.deps.ensureModelReady();
+        const ready = await this.deps.ensureModelReady(
+          this.forceWasmFallback ? { forceWasmFallback: true } : undefined,
+        );
         if (this.isGenerationStale(gen)) return null;
         if (!ready) {
-          item.status = 'done';
-          item.workerStatus = 'DONE';
+          item.status = hadPriorDone ? 'done' : 'error';
+          item.workerStatus = hadPriorDone ? 'DONE' : 'IDLE';
+          item.errorCode = hadPriorDone ? prevErrorCode : 'MODEL_DOWNLOAD_FAILED';
+          this.lastReprocessErrorCode = 'MODEL_DOWNLOAD_FAILED';
           this.emit();
           return null;
         }
@@ -1146,6 +1284,7 @@ export class BatchOrchestrator {
 
       if (this.isGenerationStale(gen)) return null;
 
+      committedWrite = true;
       if (matte.quotaExceeded) {
         this.isBoundedMemoryMode = true;
         this.quotaExceededMidBatch = true;
@@ -1221,9 +1360,17 @@ export class BatchOrchestrator {
         this.modelNeedsReinit = true;
       }
       console.error(`[batchOrchestrator][reprocess:${itemId}]`, err);
-      item.status = 'error';
-      item.workerStatus = 'IDLE';
-      item.errorCode = code;
+      this.lastReprocessErrorCode = code;
+      if (hadPriorDone && !committedWrite) {
+        // Keep the existing valid OPFS/RAM cutout intact rather than corrupting the card to error
+        item.status = 'done';
+        item.workerStatus = 'DONE';
+        item.errorCode = prevErrorCode;
+      } else {
+        item.status = 'error';
+        item.workerStatus = 'IDLE';
+        item.errorCode = code;
+      }
       this.emit();
       return null;
     }
@@ -1414,6 +1561,10 @@ export class BatchOrchestrator {
 
     await oldLock?.release();
     if (shouldDeleteOpfs) {
+      if (this.loopRunning || this.starting) {
+        // Schedule a post-unwind sweep in case an in-flight optical worker recreates oldJobId files
+        this.pendingOpfsCleanupJobIds.add(oldJobId);
+      }
       await this.opfs.deleteJobDir(oldJobId);
     }
   }

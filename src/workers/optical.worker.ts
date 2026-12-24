@@ -48,9 +48,17 @@ type OpfsFileHandleWithSync = FileSystemFileHandle & {
   createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
 };
 
+interface ActiveBrushHandle {
+  session: BrushSession;
+  jobId: string;
+  itemId: string;
+}
+
+const OPFS_PATH_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+
 let wasmInitPromise: Promise<InitOutput> | null = null;
 let wasmMemory: WebAssembly.Memory | null = null;
-let activeBrushSession: BrushSession | null = null;
+let activeBrushSession: ActiveBrushHandle | null = null;
 let messageQueue: Promise<void> = Promise.resolve();
 
 function getWasmHeapBytes(): number {
@@ -72,7 +80,7 @@ function isFatalWasmTrap(err: unknown): boolean {
 function disposeBrushSession(): void {
   if (activeBrushSession) {
     try {
-      activeBrushSession.free();
+      activeBrushSession.session.free();
     } catch (err) {
       console.warn('[optical.worker][brush-free]', err);
     }
@@ -200,40 +208,105 @@ function isQuotaExceededError(err: unknown): boolean {
   return false;
 }
 
-async function writeOpfsFileSync(
-  jobId: string,
-  filename: string,
+function writeAllSync(sync: SyncAccessHandleLike, bytes: Uint8Array, startOffset: number): void {
+  const backingBuffer =
+    bytes.buffer instanceof ArrayBuffer ? bytes.buffer : new Uint8Array(bytes).buffer;
+  const baseOffset = bytes.buffer instanceof ArrayBuffer ? bytes.byteOffset : 0;
+  let written = 0;
+  while (written < bytes.byteLength) {
+    const chunk = new Uint8Array(backingBuffer, baseOffset + written, bytes.byteLength - written);
+    const n = sync.write(chunk, { at: startOffset + written });
+    if (n <= 0) {
+      throw new Error(`SyncAccessHandle.write stalled at ${written}/${bytes.byteLength} bytes`);
+    }
+    written += n;
+  }
+}
+
+function readAllSync(sync: SyncAccessHandleLike, totalBytes: number): Uint8Array {
+  const buf = new Uint8Array(new ArrayBuffer(totalBytes));
+  let offset = 0;
+  while (offset < totalBytes) {
+    const n = sync.read(buf.subarray(offset), { at: offset });
+    if (n <= 0) {
+      throw new Error(`SyncAccessHandle.read stalled at ${offset}/${totalBytes} bytes`);
+    }
+    offset += n;
+  }
+  return buf;
+}
+
+function validateOpfsPath(path: string[]): { dirs: string[]; filename: string } {
+  if (path.length < 2 || path.length > 4) {
+    throw new Error('Invalid OPFS path depth');
+  }
+  const rootSegment = path[0];
+  if (rootSegment !== 'batch' && rootSegment !== 'models') {
+    throw new Error(`Disallowed OPFS root directory: ${String(rootSegment)}`);
+  }
+  for (const seg of path) {
+    if (!seg || seg === '.' || seg === '..' || !OPFS_PATH_SEGMENT_RE.test(seg)) {
+      throw new Error(`Invalid OPFS path segment: ${String(seg)}`);
+    }
+  }
+  return {
+    dirs: path.slice(0, -1),
+    filename: path[path.length - 1] as string,
+  };
+}
+
+async function resolveOpfsDir(dirs: string[], create: boolean): Promise<FileSystemDirectoryHandle> {
+  let cur = await navigator.storage.getDirectory();
+  for (const seg of dirs) {
+    cur = await cur.getDirectoryHandle(seg, { create });
+  }
+  return cur;
+}
+
+async function writeOpfsAtPath(
+  path: string[],
   bytes: Uint8Array,
+  offset = 0,
+  truncate = offset === 0,
 ): Promise<{ ok: boolean; quotaExceeded: boolean }> {
+  let dir: FileSystemDirectoryHandle | null = null;
+  let filename = '';
   try {
-    const dir = await getJobDir(jobId, true);
+    const parsed = validateOpfsPath(path);
+    filename = parsed.filename;
+    dir = await resolveOpfsDir(parsed.dirs, true);
     const handle = (await dir.getFileHandle(filename, { create: true })) as OpfsFileHandleWithSync;
     if (typeof handle.createSyncAccessHandle === 'function') {
       const sync = await handle.createSyncAccessHandle();
       let committed = false;
       try {
-        sync.truncate(0);
-        sync.write(bytes, { at: 0 });
+        if (truncate) {
+          sync.truncate(0);
+        }
+        writeAllSync(sync, bytes, offset);
         sync.flush();
         committed = true;
       } finally {
-        if (!committed) {
-          try {
-            sync.truncate(0);
-            sync.flush();
-          } catch {
-            // Best-effort truncate after quota/IO failure
-          }
-        }
         sync.close();
+        if (!committed && truncate && dir) {
+          await dir.removeEntry(filename).catch(() => {});
+        }
       }
       return { ok: true, quotaExceeded: false };
     }
     if (typeof handle.createWritable === 'function') {
-      const writable = await handle.createWritable();
+      const writable = await handle.createWritable({ keepExistingData: !truncate });
       let committed = false;
       try {
-        await writable.write(toTransferableBuffer(bytes));
+        if (offset > 0) {
+          await writable.write({
+            type: 'write',
+            position: offset,
+            data: toTransferableBuffer(bytes),
+          });
+        } else {
+          await writable.write(toTransferableBuffer(bytes));
+        }
         await writable.close();
         committed = true;
       } finally {
@@ -248,9 +321,29 @@ async function writeOpfsFileSync(
     return { ok: false, quotaExceeded: false };
   } catch (err) {
     const quotaExceeded = isQuotaExceededError(err);
-    console.warn(`[optical.worker][opfs-write:${filename}]`, err);
+    console.warn(`[optical.worker][opfs-write:${filename || path.join('/')}]`, err);
     return { ok: false, quotaExceeded };
   }
+}
+
+async function removeOpfsAtPath(path: string[]): Promise<boolean> {
+  try {
+    const parsed = validateOpfsPath(path);
+    const dir = await resolveOpfsDir(parsed.dirs, false);
+    await dir.removeEntry(parsed.filename);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeOpfsFileSync(
+  jobId: string,
+  filename: string,
+  bytes: Uint8Array,
+): Promise<{ ok: boolean; quotaExceeded: boolean }> {
+  assertValidOpfsId(jobId, 'jobId');
+  return writeOpfsAtPath(['batch', jobId, filename], bytes, 0, true);
 }
 
 async function readOpfsFileSync(jobId: string, filename: string): Promise<Uint8Array> {
@@ -260,9 +353,7 @@ async function readOpfsFileSync(jobId: string, filename: string): Promise<Uint8A
     const sync = await handle.createSyncAccessHandle();
     try {
       const size = sync.getSize();
-      const buf = new Uint8Array(new ArrayBuffer(size));
-      sync.read(buf, { at: 0 });
-      return buf;
+      return readAllSync(sync, size);
     } finally {
       sync.close();
     }
@@ -294,9 +385,18 @@ async function decodeFullResRgba(
   // Pre-decode security checks (SVG, chunked CMYK, 64 MP decompression bomb ceiling, strict HEIC gating)
   const inspected = await inspectImageBeforeDecode(file);
 
-  // Fast lossless pure-Rust PNG decode when dimensions match target and PNG has NO eXIf orientation chunk:
+  // Fast lossless pure-Rust PNG decode when dimensions match target, not animated (APNG), and no eXIf chunk:
   // bypasses premultiplied OffscreenCanvas 2D readback & Brave/Firefox canvas fingerprinting noise!
-  if (isPngSignature(inspected.header) && !pngHasExifChunk(inspected.header)) {
+  const dimsMatchTarget =
+    inspected.orientedDimensions !== null &&
+    inspected.orientedDimensions.width === targetWidth &&
+    inspected.orientedDimensions.height === targetHeight;
+  if (
+    isPngSignature(inspected.header) &&
+    !inspected.isAnimated &&
+    dimsMatchTarget &&
+    !pngHasExifChunk(inspected.header)
+  ) {
     try {
       const pngBytes = new Uint8Array(await file.arrayBuffer());
       if (!pngHasExifChunk(pngBytes)) {
@@ -485,6 +585,10 @@ async function persistAndEmitMatteOutput(params: {
       const resMask = await writeOpfsFileSync(params.jobId, `${params.itemId}.mask.lz4`, maskLz4);
       quotaExceeded = quotaExceeded || resMask.quotaExceeded;
       savedToOpfs = resMask.ok;
+      if (!resMask.ok) {
+        // Avoid leaving an orphan .base.png without its matching .mask.lz4 on mid-write quota failure
+        await removeOpfsAtPath(['batch', params.jobId, `${params.itemId}.base.png`]);
+      }
     }
   }
 
@@ -786,43 +890,46 @@ async function handleBuildZip(
 
     if (typeof handle.createSyncAccessHandle === 'function') {
       const sync = await handle.createSyncAccessHandle();
-      const zipStream = makeZip(entryStream(), { compress: false });
-      const reader = zipStream.getReader();
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
       let completed = false;
       try {
+        const zipStream = makeZip(entryStream(), { compress: false });
+        reader = zipStream.getReader();
         sync.truncate(0);
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            sync.write(value, { at: totalBytes });
+            writeAllSync(sync, value, totalBytes);
             totalBytes += value.byteLength;
           }
         }
         sync.flush();
         completed = true;
       } catch (err) {
-        await reader.cancel().catch(() => {});
-        try {
-          sync.truncate(0);
-          sync.flush();
-        } catch {
-          // Best-effort cleanup of truncated export.zip
+        if (reader) {
+          await reader.cancel().catch(() => {});
         }
         throw err;
       } finally {
-        if (!completed) {
-          await reader.cancel().catch(() => {});
+        if (reader) {
+          if (!completed) {
+            await reader.cancel().catch(() => {});
+          }
+          reader.releaseLock();
         }
-        reader.releaseLock();
         sync.close();
+        if (!completed) {
+          await dir.removeEntry(zipFilename).catch(() => {});
+        }
       }
     } else if (typeof handle.createWritable === 'function') {
       const writable = await handle.createWritable();
-      const zipStream = makeZip(entryStream(), { compress: false });
-      const reader = zipStream.getReader();
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
       let committed = false;
       try {
+        const zipStream = makeZip(entryStream(), { compress: false });
+        reader = zipStream.getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -834,10 +941,14 @@ async function handleBuildZip(
         await writable.close();
         committed = true;
       } catch (err) {
-        await reader.cancel().catch(() => {});
+        if (reader) {
+          await reader.cancel().catch(() => {});
+        }
         throw err;
       } finally {
-        reader.releaseLock();
+        if (reader) {
+          reader.releaseLock();
+        }
         if (!committed) {
           await writable.abort().catch((abortErr) => {
             console.warn(`[optical.worker][build-zip-abort:${req.jobId}]`, abortErr);
@@ -1003,7 +1114,7 @@ async function handleOpenBrushSession(
     }
 
     const session = new BrushSession(origRgba, basePng, maskLz4);
-    activeBrushSession = session;
+    activeBrushSession = { session, jobId: req.jobId, itemId: req.itemId };
 
     const workRgbaBuffer = toTransferableBuffer(session.copy_work_rgba());
     const origRgbaBuffer = toTransferableBuffer(origRgba);
@@ -1041,13 +1152,13 @@ function handleApplyBrushStroke(
       throw new Error('No active BrushSession in optical.worker');
     }
     const pts = new Float32Array(req.points);
-    const patch = activeBrushSession.apply_stroke(
+    const patch = activeBrushSession.session.apply_stroke(
       pts,
       req.radius,
       brushModeToCode(req.mode),
       req.hardness,
     );
-    emitBrushPatchResult(req.requestId, patch, activeBrushSession.can_undo(), startedAt);
+    emitBrushPatchResult(req.requestId, patch, activeBrushSession.session.can_undo(), startedAt);
   } catch (err) {
     console.error('[optical.worker][brush-stroke]', err);
     postWorkerError(req.requestId, 'OPTICAL_FAILED', err);
@@ -1062,8 +1173,8 @@ function handleUndoBrushStroke(
     if (!activeBrushSession) {
       throw new Error('No active BrushSession in optical.worker');
     }
-    const patch = activeBrushSession.undo();
-    emitBrushPatchResult(req.requestId, patch, activeBrushSession.can_undo(), startedAt);
+    const patch = activeBrushSession.session.undo();
+    emitBrushPatchResult(req.requestId, patch, activeBrushSession.session.can_undo(), startedAt);
   } catch (err) {
     console.error('[optical.worker][brush-undo]', err);
     postWorkerError(req.requestId, 'OPTICAL_FAILED', err);
@@ -1077,13 +1188,17 @@ async function handleCommitBrushSession(
   try {
     assertValidOpfsId(req.jobId, 'jobId');
     assertValidOpfsId(req.itemId, 'itemId');
-    if (!activeBrushSession) {
-      throw new Error('No active BrushSession to commit');
+    if (
+      !activeBrushSession ||
+      activeBrushSession.jobId !== req.jobId ||
+      activeBrushSession.itemId !== req.itemId
+    ) {
+      throw new Error(`No matching BrushSession to commit for ${req.jobId}/${req.itemId}`);
     }
     postStatus(req.requestId, 'ENCODING_OUTPUT', req.itemId);
-    const width = activeBrushSession.width();
-    const height = activeBrushSession.height();
-    const wasmOut = activeBrushSession.commit(req.thumbMaxPx);
+    const width = activeBrushSession.session.width();
+    const height = activeBrushSession.session.height();
+    const wasmOut = activeBrushSession.session.commit(req.thumbMaxPx);
 
     await persistAndEmitMatteOutput({
       requestId: req.requestId,
@@ -1098,7 +1213,13 @@ async function handleCommitBrushSession(
       onAfterFree: disposeBrushSession,
     });
   } catch (err) {
-    disposeBrushSession();
+    if (
+      activeBrushSession &&
+      activeBrushSession.jobId === req.jobId &&
+      activeBrushSession.itemId === req.itemId
+    ) {
+      disposeBrushSession();
+    }
     console.error(`[optical.worker][brush-commit:${req.itemId}]`, err);
     postWorkerError(req.requestId, 'OPTICAL_FAILED', err, req.itemId);
   }
@@ -1143,10 +1264,41 @@ self.onmessage = (event: MessageEvent<OpticalWorkerRequest>) => {
       } else if (message.type === 'COMMIT_BRUSH_SESSION') {
         await handleCommitBrushSession(message);
       } else if (message.type === 'CLOSE_BRUSH_SESSION') {
-        disposeBrushSession();
-        post({ type: 'BRUSH_CLOSED', requestId: message.requestId });
+        const matchesSession =
+          !message.jobId ||
+          !message.itemId ||
+          (activeBrushSession?.jobId === message.jobId &&
+            activeBrushSession?.itemId === message.itemId);
+        if (matchesSession) {
+          disposeBrushSession();
+        }
+        post({
+          type: 'BRUSH_CLOSED',
+          requestId: message.requestId,
+          wasmHeapBytes: getWasmHeapBytes(),
+        });
       } else if (message.type === 'RENDER_ORIGINAL_PREVIEW') {
         await handleRenderOriginalPreview(message);
+      } else if (message.type === 'WRITE_OPFS_FILE') {
+        const res = await writeOpfsAtPath(
+          message.path,
+          new Uint8Array(message.data),
+          message.offset ?? 0,
+          message.truncate ?? (message.offset ?? 0) === 0,
+        );
+        post({
+          type: 'OPFS_WRITE_RESULT',
+          requestId: message.requestId,
+          ok: res.ok,
+          quotaExceeded: res.quotaExceeded,
+        });
+      } else if (message.type === 'DELETE_OPFS_FILE') {
+        const ok = await removeOpfsAtPath(message.path);
+        post({
+          type: 'OPFS_DELETE_RESULT',
+          requestId: message.requestId,
+          ok,
+        });
       }
     })
     .catch((err) => {

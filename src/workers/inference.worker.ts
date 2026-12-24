@@ -247,11 +247,13 @@ async function handleInitModel(
     });
   } catch (err) {
     console.error('[inference.worker][init]', err);
+    // Always mark INIT_MODEL failure as fatal so InferenceBridge terminates & recycles the worker
+    // (ORT 1.25.1 sets a sticky one-shot initWasm flag that otherwise permanently bricks retries).
     post({
       type: 'WORKER_ERROR',
       requestId: req.requestId,
       code: 'INFERENCE_FAILED',
-      fatalWasmTrap: isFatalWasmTrap(err) || undefined,
+      fatalWasmTrap: true,
     });
   }
 }
@@ -270,10 +272,17 @@ async function runSinglePass(
       throw new Error(`Missing output tensor ${active.outputName}`);
     }
     const data = await outTensor.getData();
-    if (!(data instanceof Float32Array)) {
-      return Float32Array.from(data as ArrayLike<number>);
+    const result =
+      data instanceof Float32Array
+        ? new Float32Array(data)
+        : Float32Array.from(data as ArrayLike<number>);
+    const expectedLen = size * size;
+    if (result.length !== expectedLen) {
+      throw new Error(
+        `Unexpected output tensor length for ${active.outputName}: ${result.length} != ${expectedLen}`,
+      );
     }
-    return new Float32Array(data);
+    return result;
   } finally {
     inputTensor.dispose();
     if (outputs) {
@@ -395,6 +404,7 @@ async function handleSegmentImage(
     let finalMask = pass1.mask;
     let pass2Applied = false;
     let pass2IoU: number | null = null;
+    let fallbackTriggered = pass1.fallbackTriggered;
 
     // Pass 2: Conditional Safe Crop-to-Subject (BiRefNet-lite only)
     if (req.enablePass2 && state.modelId === 'birefnet-lite') {
@@ -408,33 +418,26 @@ async function handleSegmentImage(
 
       if (cropPlan) {
         postStatus(req.requestId, 'PASS2_REFINING', req.itemId);
-        const cropRgba = await decodeCropForPass2(
-          req.file,
-          cropPlan,
-          state.inputSize,
-          decoded.heicRgbaBuffer
-            ? {
-                buffer: decoded.heicRgbaBuffer,
-                width: decoded.workingWidth,
-                height: decoded.workingHeight,
-              }
-            : undefined,
-        );
-        const prePass2 = rgbaToImageNetChw(cropRgba, state.inputSize, state.inputSize);
-        const pass2 = await runWithNanGuard(prePass2.tensor);
-        const iou = computeCropIoU(
-          pass1.mask,
-          state.inputSize,
-          state.inputSize,
-          pass2.mask,
-          state.inputSize,
-          state.inputSize,
-          cropPlan,
-        );
-        pass2IoU = iou;
-
-        if (iou >= PASS2_MIN_IOU) {
-          finalMask = blendPass2WithCosineFeather(
+        try {
+          const cropRgba = await decodeCropForPass2(
+            req.file,
+            cropPlan,
+            state.inputSize,
+            decoded.heicRgbaBuffer
+              ? {
+                  buffer: decoded.heicRgbaBuffer,
+                  width: decoded.workingWidth,
+                  height: decoded.workingHeight,
+                }
+              : undefined,
+          );
+          const prePass2 = rgbaToImageNetChw(cropRgba, state.inputSize, state.inputSize);
+          const pass2 = await runWithNanGuard(prePass2.tensor);
+          fallbackTriggered = fallbackTriggered || pass2.fallbackTriggered;
+          if (pass2.nanDetected && !warnings.includes('MODEL_NAN_DETECTED')) {
+            warnings.push('MODEL_NAN_DETECTED');
+          }
+          const iou = computeCropIoU(
             pass1.mask,
             state.inputSize,
             state.inputSize,
@@ -442,9 +445,34 @@ async function handleSegmentImage(
             state.inputSize,
             state.inputSize,
             cropPlan,
-            PASS2_FEATHER_PX,
           );
-          pass2Applied = true;
+          pass2IoU = iou;
+
+          if (iou >= PASS2_MIN_IOU) {
+            finalMask = blendPass2WithCosineFeather(
+              pass1.mask,
+              state.inputSize,
+              state.inputSize,
+              pass2.mask,
+              state.inputSize,
+              state.inputSize,
+              cropPlan,
+              PASS2_FEATHER_PX,
+            );
+            pass2Applied = true;
+          }
+        } catch (pass2Err) {
+          // Propagate WebGPU device loss / fatal WASM trap; otherwise keep valid Pass 1 mask cleanly
+          if (
+            (state?.activeProvider === 'webgpu' && isWebGpuDeviceLostError(pass2Err)) ||
+            isFatalWasmTrap(pass2Err)
+          ) {
+            throw pass2Err;
+          }
+          console.warn(
+            `[inference.worker][${req.itemId}][pass2-fallback] Keeping Pass 1 mask`,
+            pass2Err,
+          );
         }
       }
     }
@@ -496,7 +524,7 @@ async function handleSegmentImage(
           heicRgbaBuffer: decoded.heicRgbaBuffer,
           elapsedMs: performance.now() - startedAt,
           activeProvider: state.activeProvider,
-          fallbackTriggered: pass1.fallbackTriggered,
+          fallbackTriggered,
         },
       },
       transferables,

@@ -2,6 +2,7 @@ import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 
 import { type InferenceBridge, InferenceWorkerError } from '../core/inferenceBridge';
 import type { RuntimeAssetConfig } from '../core/modelConfig';
 import { clearCachedModels, loadModelWithResume, ModelManagerError } from '../core/modelManager';
+import type { OpticalBridge } from '../core/opticalBridge';
 import type {
   BatchErrorCode,
   ExecutionProvider,
@@ -13,11 +14,13 @@ import type {
 export interface UseModelLoaderParams {
   assetConfig: RuntimeAssetConfig;
   inferenceBridgeRef: MutableRefObject<InferenceBridge | null>;
+  opticalBridgeRef?: MutableRefObject<OpticalBridge | null>;
   capabilitiesRef: MutableRefObject<HardwareCapabilities | null>;
 }
 
 interface InFlightModelLoad {
   modelId: ModelId;
+  provider: ExecutionProvider;
   generation: number;
   controller: AbortController;
   promise: Promise<boolean>;
@@ -26,6 +29,7 @@ interface InFlightModelLoad {
 export function useModelLoader({
   assetConfig,
   inferenceBridgeRef,
+  opticalBridgeRef,
   capabilitiesRef,
 }: UseModelLoaderParams) {
   const [selectedModel, setSelectedModel] = useState<ModelId>('birefnet-lite');
@@ -84,29 +88,50 @@ export function useModelLoader({
   }, [inferenceBridgeRef, wireBridgeRecycleCallback]);
 
   const ensureModelLoaded = useCallback(
-    async (targetModel: ModelId, forceReload = false): Promise<boolean> => {
+    async (
+      targetModel: ModelId,
+      forceReload = false,
+      providerOverride?: ExecutionProvider,
+    ): Promise<boolean> => {
       const bridge = inferenceBridgeRef.current;
       const caps = capabilitiesRef.current;
       wireBridgeRecycleCallback(bridge);
+
+      if (!bridge || !caps) return false;
+      const desiredProvider = providerOverride ?? caps.preferredProvider;
 
       if (
         !forceReload &&
         loadedModelIdRef.current === targetModel &&
         activeProviderRef.current &&
-        bridge?.getInitializedModelId() === targetModel
+        (!providerOverride || activeProviderRef.current === providerOverride) &&
+        bridge.getInitializedModelId() === targetModel
       ) {
         return true;
       }
-      if (!bridge || !caps) return false;
 
       // Single-flight deduplication for identical concurrent load requests
       const existing = inFlightRef.current;
-      if (!forceReload && existing && existing.modelId === targetModel) {
+      if (
+        !forceReload &&
+        existing &&
+        existing.modelId === targetModel &&
+        existing.provider === desiredProvider
+      ) {
         return existing.promise;
       }
       if (existing) {
         existing.controller.abort();
         inFlightRef.current = null;
+      }
+
+      // Recycle worker when switching provider (e.g. WebGPU -> multi-thread WASM SIMD) so ORT 1.25.1
+      // does not stay pinned to single-threaded mode from a prior WebGPU _OrtInit call.
+      if (
+        providerOverride &&
+        (activeProviderRef.current !== providerOverride || bridge.getInitializedModelId() !== null)
+      ) {
+        bridge.terminate();
       }
 
       loadGenerationRef.current += 1;
@@ -115,6 +140,11 @@ export function useModelLoader({
 
       const asset =
         targetModel === 'birefnet-lite' ? assetConfig.birefnet : assetConfig.cpuFallback;
+      const opticalBridge = opticalBridgeRef?.current;
+      const workerWriteOpfs = opticalBridge?.writeOpfsFile
+        ? (params: { path: string[]; data: ArrayBuffer; offset?: number; truncate?: boolean }) =>
+            opticalBridge.writeOpfsFile(params)
+        : undefined;
 
       const loadPromise = (async (): Promise<boolean> => {
         setIsLoadingModel(true);
@@ -123,6 +153,7 @@ export function useModelLoader({
         try {
           const loaded = await loadModelWithResume(asset, {
             useOpfsCache: !caps.isLowQuotaIncognito,
+            workerWriteOpfs,
             signal: controller.signal,
             onProgress: (p) => {
               if (loadGenerationRef.current === generation) {
@@ -139,7 +170,7 @@ export function useModelLoader({
             modelId: targetModel,
             modelBytes: loaded.bytes,
             ortWasmBaseUrl: assetConfig.ortWasmBaseUrl,
-            preferredProvider: caps.preferredProvider,
+            preferredProvider: desiredProvider,
             crossOriginIsolated: caps.crossOriginIsolated,
             threads: caps.hardwareConcurrency,
           });
@@ -180,13 +211,14 @@ export function useModelLoader({
 
       inFlightRef.current = {
         modelId: targetModel,
+        provider: desiredProvider,
         generation,
         controller,
         promise: loadPromise,
       };
       return loadPromise;
     },
-    [assetConfig, capabilitiesRef, inferenceBridgeRef, wireBridgeRecycleCallback],
+    [assetConfig, capabilitiesRef, inferenceBridgeRef, opticalBridgeRef, wireBridgeRecycleCallback],
   );
 
   const handleSelectModel = useCallback(

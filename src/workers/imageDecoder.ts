@@ -5,8 +5,24 @@ export const HEADER_PEEK_BYTES = 65536;
 export const MAX_INPUT_PIXELS = 64_000_000; // 64 MP hard decompression-bomb ceiling
 export const MAX_HEIC_FILE_BYTES = 128 * 1024 * 1024; // 128 MiB cap before HEIC buffer read
 const SVG_SCAN_BYTES = 8192;
-const MAX_JPEG_SEGMENTS = 256;
+const MAX_JPEG_SEGMENTS = 1024;
 const MAX_GIF_SCAN_BYTES = 8 * 1024 * 1024;
+const MAX_ISOBMFF_BOXES = 256;
+const MAX_ISOBMFF_SCAN_BYTES = 262_144;
+const HEIC_DISPLAY_TIMEOUT_MS = 30_000;
+const HEIC_BRAND_SET = new Set([
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'hevm',
+  'hevs',
+  'mif1',
+  'msf1',
+]);
+const AVIF_BRAND_SET = new Set(['avif', 'avis']);
 
 export class ImageDecodeError extends Error {
   readonly code: BatchErrorCode;
@@ -77,12 +93,31 @@ function readU32BE(bytes: Uint8Array, offset: number): number {
   );
 }
 
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
 function readI32LE(bytes: Uint8Array, offset: number): number {
   return (
     (bytes[offset] ?? 0) |
     ((bytes[offset + 1] ?? 0) << 8) |
     ((bytes[offset + 2] ?? 0) << 16) |
     ((bytes[offset + 3] ?? 0) << 24)
+  );
+}
+
+function readFourCc(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset] ?? 0,
+    bytes[offset + 1] ?? 0,
+    bytes[offset + 2] ?? 0,
+    bytes[offset + 3] ?? 0,
   );
 }
 
@@ -156,26 +191,55 @@ export function isSvgInput(header: Uint8Array, mimeType: string, filename: strin
   return /^<(?:[a-z0-9_-]+:)?svg(?=[\s>/]|$)/i.test(text);
 }
 
+function parseFtypBrands(
+  header: Uint8Array,
+): { majorBrand: string; compatBrands: string[] } | null {
+  if (header.length < 16) return null;
+  if (readFourCc(header, 4) !== 'ftyp') return null;
+
+  let boxSize = readU32BE(header, 0);
+  let payloadStart = 8;
+  if (boxSize === 1) {
+    if (header.length < 24) return null;
+    const hi = readU32BE(header, 8);
+    const lo = readU32BE(header, 12);
+    boxSize = hi * 0x1_0000_0000 + lo;
+    payloadStart = 16;
+  } else if (boxSize === 0) {
+    boxSize = header.length;
+  }
+  if (boxSize < payloadStart + 8) return null;
+
+  const boxEnd = Math.min(header.length, boxSize);
+  const majorBrand = readFourCc(header, payloadStart).toLowerCase();
+  const compatBrands: string[] = [];
+  for (let off = payloadStart + 8; off + 4 <= boxEnd; off += 4) {
+    compatBrands.push(readFourCc(header, off).toLowerCase());
+  }
+  return { majorBrand, compatBrands };
+}
+
 export function isHeicMagicBytes(header: Uint8Array): boolean {
-  if (header.length < 12) return false;
-  // ISO BMFF box header: bytes 4..8 === "ftyp"
-  if (header[4] !== 0x66 || header[5] !== 0x74 || header[6] !== 0x79 || header[7] !== 0x70) {
+  const ftyp = parseFtypBrands(header);
+  if (!ftyp) return false;
+  // Standard AVIF containers often list `mif1` in compatible brands — NEVER treat AVIF/AVIS as HEIC!
+  if (AVIF_BRAND_SET.has(ftyp.majorBrand) || ftyp.compatBrands.some((b) => AVIF_BRAND_SET.has(b))) {
     return false;
   }
-  const boxSize = Math.min(header.length, readU32BE(header, 0));
-  const scanEnd = boxSize >= 12 ? boxSize : Math.min(header.length, 32);
-  const brandStr = new TextDecoder('ascii').decode(header.subarray(8, scanEnd)).toLowerCase();
-  return (
-    brandStr.includes('heic') ||
-    brandStr.includes('heix') ||
-    brandStr.includes('hevc') ||
-    brandStr.includes('hevx') ||
-    brandStr.includes('mif1') ||
-    brandStr.includes('msf1')
-  );
+  if (HEIC_BRAND_SET.has(ftyp.majorBrand)) {
+    return true;
+  }
+  return ftyp.compatBrands.some((b) => HEIC_BRAND_SET.has(b));
 }
 
 export function isHeicInput(header: Uint8Array, filename: string, mimeType = ''): boolean {
+  const ftyp = parseFtypBrands(header);
+  if (
+    ftyp &&
+    (AVIF_BRAND_SET.has(ftyp.majorBrand) || ftyp.compatBrands.some((b) => AVIF_BRAND_SET.has(b)))
+  ) {
+    return false;
+  }
   const normMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
   return (
     isHeicMagicBytes(header) ||
@@ -243,6 +307,35 @@ function isJpegStandaloneMarker(marker: number): boolean {
   );
 }
 
+function parseTiffExifOrientation(tiffBytes: Uint8Array): number {
+  if (tiffBytes.length < 8) return 1;
+  const littleEndian = tiffBytes[0] === 0x49 && tiffBytes[1] === 0x49;
+  const bigEndian = tiffBytes[0] === 0x4d && tiffBytes[1] === 0x4d;
+  if (!littleEndian && !bigEndian) return 1;
+
+  const u16 = (off: number) =>
+    littleEndian ? readU16LE(tiffBytes, off) : readU16BE(tiffBytes, off);
+  const u32 = (off: number) =>
+    littleEndian ? readU32LE(tiffBytes, off) : readU32BE(tiffBytes, off);
+
+  if (u16(2) !== 0x002a) return 1;
+  const ifd0 = u32(4);
+  if (ifd0 + 2 > tiffBytes.length) return 1;
+
+  const numEntries = u16(ifd0);
+  const maxEntries = Math.min(numEntries, 128);
+  for (let i = 0; i < maxEntries; i++) {
+    const entryOffset = ifd0 + 2 + i * 12;
+    if (entryOffset + 12 > tiffBytes.length) break;
+    const tag = u16(entryOffset);
+    if (tag === 0x0112) {
+      const orientation = u16(entryOffset + 8);
+      return orientation >= 1 && orientation <= 8 ? orientation : 1;
+    }
+  }
+  return 1;
+}
+
 function parseExifOrientationFromApp1(segment: Uint8Array): number {
   // Segment starts right after 2-byte length: "Exif\0\0" + TIFF header
   if (
@@ -256,38 +349,187 @@ function parseExifOrientationFromApp1(segment: Uint8Array): number {
   ) {
     return 1;
   }
-  const tiffStart = 6;
-  const littleEndian = segment[tiffStart] === 0x49 && segment[tiffStart + 1] === 0x49;
-  const bigEndian = segment[tiffStart] === 0x4d && segment[tiffStart + 1] === 0x4d;
-  if (!littleEndian && !bigEndian) return 1;
+  return parseTiffExifOrientation(segment.subarray(6));
+}
 
-  const u16 = (off: number) => (littleEndian ? readU16LE(segment, off) : readU16BE(segment, off));
-  const u32 = (off: number) =>
-    littleEndian
-      ? ((segment[off] ?? 0) |
-          ((segment[off + 1] ?? 0) << 8) |
-          ((segment[off + 2] ?? 0) << 16) |
-          ((segment[off + 3] ?? 0) << 24)) >>>
-        0
-      : readU32BE(segment, off);
+function parseExifOrientationPayload(payload: Uint8Array): number {
+  // Handles both raw TIFF ("II*" / "MM\0*") and optional "Exif\0\0" prefix (WebP EXIF / PNG eXIf)
+  if (
+    payload.length >= 14 &&
+    payload[0] === 0x45 &&
+    payload[1] === 0x78 &&
+    payload[2] === 0x69 &&
+    payload[3] === 0x66 &&
+    payload[4] === 0x00 &&
+    payload[5] === 0x00
+  ) {
+    return parseTiffExifOrientation(payload.subarray(6));
+  }
+  return parseTiffExifOrientation(payload);
+}
 
-  if (u16(tiffStart + 2) !== 0x002a) return 1;
-  const ifd0Rel = u32(tiffStart + 4);
-  const ifd0 = tiffStart + ifd0Rel;
-  if (ifd0 + 2 > segment.length) return 1;
-
-  const numEntries = u16(ifd0);
-  const maxEntries = Math.min(numEntries, 128);
-  for (let i = 0; i < maxEntries; i++) {
-    const entryOffset = ifd0 + 2 + i * 12;
-    if (entryOffset + 12 > segment.length) break;
-    const tag = u16(entryOffset);
-    if (tag === 0x0112) {
-      const orientation = u16(entryOffset + 8);
-      return orientation >= 1 && orientation <= 8 ? orientation : 1;
+function parsePngExifOrientation(bytes: Uint8Array): number {
+  if (!isPngSignature(bytes)) return 1;
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const len = readU32BE(bytes, offset);
+    const chunkType = readFourCc(bytes, offset + 4);
+    if (chunkType === 'eXIf') {
+      if (offset + 8 + len <= bytes.length) {
+        return parseExifOrientationPayload(bytes.subarray(offset + 8, offset + 8 + len));
+      }
+      return 1;
     }
+    if (chunkType === 'IEND') return 1;
+    if (len > bytes.length - offset - 12) break;
+    offset += 12 + len;
   }
   return 1;
+}
+
+function parseWebpExifOrientation(bytes: Uint8Array): number {
+  if (bytes.length < 24 || readFourCc(bytes, 0) !== 'RIFF' || readFourCc(bytes, 8) !== 'WEBP') {
+    return 1;
+  }
+  let offset = 12;
+  let chunks = 0;
+  while (offset + 8 <= bytes.length && chunks < 64) {
+    chunks += 1;
+    const fourCc = readFourCc(bytes, offset);
+    const size = readU32LE(bytes, offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + size;
+    if (fourCc === 'EXIF') {
+      if (dataEnd <= bytes.length) {
+        return parseExifOrientationPayload(bytes.subarray(dataStart, dataEnd));
+      }
+      return 1;
+    }
+    if (size > bytes.length - dataStart) break;
+    // RIFF chunks are padded to even byte boundaries
+    offset = dataEnd + (size & 1);
+  }
+  return 1;
+}
+
+/**
+ * Bounded ISO BMFF (`meta` -> `iprp` -> `ipco` -> `ispe` + `irot`) parser for AVIF & HEIC.
+ * Returns the largest `ispe` dimensions (oriented by `irot` if rotated 90°/270°) so 64 MP
+ * decompression bombs are rejected BEFORE calling `createImageBitmap`.
+ */
+export function parseIsoBmffDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!parseFtypBrands(bytes)) return null;
+
+  let bestWidth = 0;
+  let bestHeight = 0;
+  let bestArea = 0;
+  let hasTransposedIrot = false;
+  let boxesVisited = 0;
+
+  const walkBoxes = (start: number, end: number, depth: number): void => {
+    if (depth > 6) return;
+    let offset = start;
+    while (offset + 8 <= end && boxesVisited < MAX_ISOBMFF_BOXES) {
+      boxesVisited += 1;
+      let size = readU32BE(bytes, offset);
+      const type = readFourCc(bytes, offset + 4);
+      let headerLen = 8;
+      if (size === 1) {
+        if (offset + 16 > end) break;
+        const hi = readU32BE(bytes, offset + 8);
+        const lo = readU32BE(bytes, offset + 12);
+        size = hi * 0x1_0000_0000 + lo;
+        headerLen = 16;
+      } else if (size === 0) {
+        size = end - offset;
+      }
+      if (size < headerLen) break;
+      const boxEnd = Math.min(end, offset + size);
+      const payloadStart = offset + headerLen;
+
+      if (type === 'meta') {
+        // `meta` is a FullBox (4-byte version/flags precedes child boxes)
+        if (payloadStart + 4 <= boxEnd) {
+          walkBoxes(payloadStart + 4, boxEnd, depth + 1);
+        }
+      } else if (type === 'iprp' || type === 'ipco') {
+        walkBoxes(payloadStart, boxEnd, depth + 1);
+      } else if (type === 'ispe') {
+        // FullBox: 4 bytes version/flags + 4 bytes width + 4 bytes height
+        if (payloadStart + 12 <= boxEnd) {
+          const w = readU32BE(bytes, payloadStart + 4);
+          const h = readU32BE(bytes, payloadStart + 8);
+          const area = w * h;
+          if (w > 0 && h > 0 && area > bestArea) {
+            bestWidth = w;
+            bestHeight = h;
+            bestArea = area;
+          }
+        }
+      } else if (type === 'irot') {
+        if (payloadStart + 1 <= boxEnd) {
+          const angle = (bytes[payloadStart] ?? 0) & 0x03;
+          if (angle === 1 || angle === 3) {
+            hasTransposedIrot = true;
+          }
+        }
+      }
+
+      if (boxEnd <= offset) break;
+      offset = boxEnd;
+    }
+  };
+
+  walkBoxes(0, bytes.length, 0);
+  if (bestArea === 0) return null;
+  return hasTransposedIrot
+    ? { width: bestHeight, height: bestWidth }
+    : { width: bestWidth, height: bestHeight };
+}
+
+async function inspectIsoBmffDimensionsFromFile(
+  file: File,
+  initialHeader: Uint8Array,
+): Promise<ImageDimensions | null> {
+  const quick = parseIsoBmffDimensions(initialHeader);
+  if (quick) return quick;
+  if (file.size <= initialHeader.length) return null;
+
+  // Walk top-level box headers across the file (bounded) to locate `meta` even when placed after `mdat`
+  let pos = 0;
+  let boxes = 0;
+  while (pos + 8 <= file.size && boxes < MAX_ISOBMFF_BOXES) {
+    boxes += 1;
+    const boxHead = new Uint8Array(
+      await file.slice(pos, Math.min(file.size, pos + 16)).arrayBuffer(),
+    );
+    if (boxHead.length < 8) break;
+    let size = readU32BE(boxHead, 0);
+    const type = readFourCc(boxHead, 4);
+    let headerLen = 8;
+    if (size === 1) {
+      if (boxHead.length < 16) break;
+      size = readU32BE(boxHead, 8) * 0x1_0000_0000 + readU32BE(boxHead, 12);
+      headerLen = 16;
+    } else if (size === 0) {
+      size = file.size - pos;
+    }
+    if (size < headerLen) break;
+
+    if (type === 'meta') {
+      const readLen = Math.min(size, MAX_ISOBMFF_SCAN_BYTES);
+      const metaBuf = new Uint8Array(await file.slice(pos, pos + readLen).arrayBuffer());
+      // Prepend synthetic 16-byte ftyp prefix so parseIsoBmffDimensions validates and walks `meta`
+      const combined = new Uint8Array(16 + metaBuf.length);
+      combined.set([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31, 0, 0, 0, 0]);
+      combined.set(metaBuf, 16);
+      const dims = parseIsoBmffDimensions(combined);
+      if (dims) return dims;
+    }
+
+    pos += size;
+  }
+  return null;
 }
 
 function inspectJpegSofInBuffer(bytes: Uint8Array): JpegSofInfo | null {
@@ -311,7 +553,7 @@ function inspectJpegSofInBuffer(bytes: Uint8Array): JpegSofInfo | null {
     const marker = bytes[offset] ?? 0;
     offset += 1;
 
-    if (isJpegStandaloneMarker(marker)) {
+    if (marker === 0x00 || isJpegStandaloneMarker(marker)) {
       continue;
     }
     if (offset + 2 > bytes.length) break;
@@ -381,7 +623,7 @@ export async function inspectJpegSofFromFile(
 
   while (pos + 2 < file.size && segments < MAX_JPEG_SEGMENTS) {
     segments += 1;
-    const probe = await readRange(pos, 16);
+    const probe = await readRange(pos, 64);
     if (probe.length < 2) break;
 
     let local = 0;
@@ -396,7 +638,8 @@ export async function inspectJpegSofFromFile(
       local += 1;
     }
     if (local >= probe.length) {
-      pos += local;
+      // Preserve trailing 0xFF byte so a split `FF <marker>` across probe boundaries is never dropped
+      pos += Math.max(1, local - 1);
       continue;
     }
 
@@ -404,7 +647,7 @@ export async function inspectJpegSofFromFile(
     local += 1;
     pos += local;
 
-    if (isJpegStandaloneMarker(marker)) {
+    if (marker === 0x00 || isJpegStandaloneMarker(marker)) {
       continue;
     }
     if (marker === 0xda || marker === 0xd9) {
@@ -543,12 +786,27 @@ export function parseHeaderDimensions(header: Uint8Array): ImageDimensions | nul
     }
   }
 
-  // 5. BMP
-  if (header.length >= 26 && header[0] === 0x42 && header[1] === 0x4d) {
-    return {
-      width: Math.abs(readI32LE(header, 18)),
-      height: Math.abs(readI32LE(header, 22)),
-    };
+  // 5. BMP (both Windows BITMAPINFOHEADER >= 40 and OS/2 BITMAPCOREHEADER === 12)
+  if (header.length >= 22 && header[0] === 0x42 && header[1] === 0x4d) {
+    const biSize = readU32LE(header, 14);
+    if (biSize === 12) {
+      return {
+        width: readU16LE(header, 18),
+        height: readU16LE(header, 20),
+      };
+    }
+    if (biSize >= 40 && header.length >= 26) {
+      return {
+        width: Math.abs(readI32LE(header, 18)),
+        height: Math.abs(readI32LE(header, 22)),
+      };
+    }
+  }
+
+  // 6. ISO BMFF (AVIF / HEIC `ispe` + `irot`)
+  const isoDims = parseIsoBmffDimensions(header);
+  if (isoDims) {
+    return isoDims;
   }
 
   return null;
@@ -677,15 +935,71 @@ export function isAnimatedImageHeader(bytes: Uint8Array): boolean {
     }
   }
 
+  // 4. Animated AVIF (`avis` major or compatible brand in ISO BMFF `ftyp`)
+  const ftyp = parseFtypBrands(bytes);
+  if (ftyp && (ftyp.majorBrand === 'avis' || ftyp.compatBrands.includes('avis'))) {
+    return true;
+  }
+
   return false;
 }
 
 /**
- * Checks animation across the file without truncating large (>64 KB) frame-1 GIFs.
+ * Walks PNG chunk headers across the file (bounded to 128 chunks) so APNG `acTL` or `eXIf`
+ * placed after a large `iCCP`/`zTXt` (> 64 KB) is still accurately detected.
+ */
+async function inspectPngExtraFromFile(
+  file: File,
+  header: Uint8Array,
+): Promise<{ isAnimated: boolean; exifOrientation: number }> {
+  let isAnimated = isAnimatedImageHeader(header);
+  let exifOrientation = parsePngExifOrientation(header);
+  if (file.size <= header.length) {
+    return { isAnimated, exifOrientation };
+  }
+
+  let offset = 8;
+  let chunks = 0;
+  let sawIdat = false;
+  while (offset + 12 <= file.size && chunks < 128) {
+    chunks += 1;
+    const chunkHead =
+      offset + 8 <= header.length
+        ? header.subarray(offset, offset + 8)
+        : new Uint8Array(await file.slice(offset, offset + 8).arrayBuffer());
+    if (chunkHead.length < 8) break;
+    const len = readU32BE(chunkHead, 0);
+    const chunkType = readFourCc(chunkHead, 4);
+    if (chunkType === 'acTL' && !sawIdat) {
+      isAnimated = true;
+    } else if (chunkType === 'IDAT') {
+      sawIdat = true;
+    } else if (chunkType === 'eXIf' && exifOrientation === 1 && len <= HEADER_PEEK_BYTES) {
+      const exifPayload =
+        offset + 8 + len <= header.length
+          ? header.subarray(offset + 8, offset + 8 + len)
+          : new Uint8Array(await file.slice(offset + 8, offset + 8 + len).arrayBuffer());
+      exifOrientation = parseExifOrientationPayload(exifPayload);
+    } else if (chunkType === 'IEND') {
+      break;
+    }
+    const next = offset + 12 + len;
+    if (next <= offset || next > file.size) break;
+    offset = next;
+  }
+  return { isAnimated, exifOrientation };
+}
+
+/**
+ * Checks animation across the file without truncating large (>64 KB) frame-1 GIFs or APNGs.
  */
 export async function isAnimatedImageFile(file: File, header: Uint8Array): Promise<boolean> {
   if (isAnimatedImageHeader(header)) {
     return true;
+  }
+  if (isPngSignature(header) && file.size > header.length) {
+    const pngExtra = await inspectPngExtraFromFile(file, header);
+    return pngExtra.isAnimated;
   }
   if (!isGifSignature(header) || file.size <= header.length) {
     return false;
@@ -735,26 +1049,53 @@ export async function inspectImageBeforeDecode(file: File): Promise<InspectedIma
   }
 
   let orientedDimensions: ImageDimensions | null = null;
+  let isAnimated = false;
   if (header.length >= 2 && header[0] === 0xff && header[1] === 0xd8) {
     const sof = await inspectJpegSofFromFile(file, header);
-    if (sof) {
-      if (sof.isCmyk) {
-        throw new ImageDecodeError('DECODE_CMYK', `CMYK JPEG detected: ${file.name}`);
-      }
-      const transposed = sof.exifOrientation >= 5 && sof.exifOrientation <= 8;
-      orientedDimensions = transposed
-        ? { width: sof.height, height: sof.width }
-        : { width: sof.width, height: sof.height };
+    if (!sof) {
+      // Fail-closed: a valid JPEG must expose a Start-Of-Frame marker so 64 MP / CMYK bombs
+      // cannot slip past MAX_JPEG_SEGMENTS via dummy COM/APP padding segments.
+      throw new ImageDecodeError('DECODE_CORRUPT', `Corrupt or unreadable JPEG SOF: ${file.name}`);
     }
+    if (sof.isCmyk) {
+      throw new ImageDecodeError('DECODE_CMYK', `CMYK JPEG detected: ${file.name}`);
+    }
+    const transposed = sof.exifOrientation >= 5 && sof.exifOrientation <= 8;
+    orientedDimensions = transposed
+      ? { width: sof.height, height: sof.width }
+      : { width: sof.width, height: sof.height };
+  } else if (isPngSignature(header)) {
+    const rawDims = parseHeaderDimensions(header);
+    const pngExtra = await inspectPngExtraFromFile(file, header);
+    isAnimated = pngExtra.isAnimated;
+    if (rawDims) {
+      const transposed = pngExtra.exifOrientation >= 5 && pngExtra.exifOrientation <= 8;
+      orientedDimensions = transposed ? { width: rawDims.height, height: rawDims.width } : rawDims;
+    }
+  } else if (
+    header.length >= 24 &&
+    readFourCc(header, 0) === 'RIFF' &&
+    readFourCc(header, 8) === 'WEBP'
+  ) {
+    const rawDims = parseHeaderDimensions(header);
+    const orientation = parseWebpExifOrientation(header);
+    if (rawDims) {
+      const transposed = orientation >= 5 && orientation <= 8;
+      orientedDimensions = transposed ? { width: rawDims.height, height: rawDims.width } : rawDims;
+    }
+    isAnimated = isAnimatedImageHeader(header);
+  } else if (parseFtypBrands(header)) {
+    orientedDimensions = await inspectIsoBmffDimensionsFromFile(file, header);
+    isAnimated = isAnimatedImageHeader(header);
   } else {
     orientedDimensions = parseHeaderDimensions(header);
+    isAnimated = await isAnimatedImageFile(file, header);
   }
 
   if (orientedDimensions) {
     assertSafeInputDimensions(orientedDimensions, file.name);
   }
 
-  const isAnimated = await isAnimatedImageFile(file, header);
   const isHeic = isHeicInput(header, file.name, file.type);
 
   return {
@@ -768,6 +1109,7 @@ export async function inspectImageBeforeDecode(file: File): Promise<InspectedIma
 interface LibheifImage {
   get_width: () => number;
   get_height: () => number;
+  is_primary?: () => boolean;
   display: (
     imageData: { data: Uint8ClampedArray; width: number; height: number },
     callback: (result: { data: Uint8ClampedArray; width: number; height: number } | null) => void,
@@ -775,8 +1117,14 @@ interface LibheifImage {
   free?: () => void;
 }
 
+interface LibheifDecoderInstance {
+  decoder?: unknown;
+  decode: (data: Uint8Array) => LibheifImage[];
+}
+
 interface LibheifInstance {
-  HeifDecoder: new () => { decode: (data: Uint8Array) => LibheifImage[] };
+  HeifDecoder: new () => LibheifDecoderInstance;
+  heif_context_free?: (ctx: unknown) => void;
 }
 
 let lazyLibheifPromise: Promise<LibheifInstance> | null = null;
@@ -823,14 +1171,22 @@ export async function decodeHeicViaLazyWasm(
     const libheif = await getLazyLibheif();
     const fileBytes = new Uint8Array(await file.arrayBuffer());
     const decoder = new libheif.HeifDecoder();
-    const images = decoder.decode(fileBytes);
+    let images: LibheifImage[] = [];
 
     let originalWidth = 0;
     let originalHeight = 0;
     let rawBuffer: Uint8ClampedArray;
 
     try {
-      const primary = images[0];
+      images = decoder.decode(fileBytes);
+      const primary =
+        images.find((img) => {
+          try {
+            return Boolean(img?.is_primary?.());
+          } catch {
+            return false;
+          }
+        }) ?? images[0];
       if (!primary) {
         throw new ImageDecodeError('DECODE_HEIC_FAILED', 'No image frame found inside HEIC file');
       }
@@ -842,24 +1198,49 @@ export async function decodeHeicViaLazyWasm(
 
       rawBuffer = new Uint8ClampedArray(originalWidth * originalHeight * 4);
       await new Promise<void>((resolve, reject) => {
-        primary.display(
-          { data: rawBuffer, width: originalWidth, height: originalHeight },
-          (displayData) => {
-            if (!displayData) {
-              reject(new Error('libheif display returned null'));
-              return;
-            }
-            resolve();
-          },
-        );
+        let settled = false;
+        const timerId = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error(`libheif display timed out after ${HEIC_DISPLAY_TIMEOUT_MS}ms`));
+        }, HEIC_DISPLAY_TIMEOUT_MS);
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          if (err) reject(err);
+          else resolve();
+        };
+        try {
+          primary.display(
+            { data: rawBuffer, width: originalWidth, height: originalHeight },
+            (displayData) => {
+              if (!displayData) {
+                finish(new Error('libheif display returned null'));
+                return;
+              }
+              finish();
+            },
+          );
+        } catch (displayErr) {
+          finish(displayErr instanceof Error ? displayErr : new Error(String(displayErr)));
+        }
       });
     } finally {
-      // Free EVERY decoded image handle (including secondary frames/thumbnails) to prevent WASM C++ leaks
+      // Free EVERY decoded image handle AND the underlying C++ heif_context to preserve O(1) RAM
       for (const img of images) {
         try {
           img?.free?.();
         } catch (freeErr) {
           console.warn('[imageDecoder][heic-free]', freeErr);
+        }
+      }
+      if (decoder.decoder && typeof libheif.heif_context_free === 'function') {
+        try {
+          libheif.heif_context_free(decoder.decoder);
+          decoder.decoder = null;
+        } catch (ctxErr) {
+          console.warn('[imageDecoder][heic-ctx-free]', ctxErr);
         }
       }
     }
@@ -993,10 +1374,16 @@ export async function decodeForInference(
     try {
       // Secondary guard for formats (e.g. AVIF/HEIC native) without parsed header dimensions
       assertSafeInputDimensions({ width: bitmap.width, height: bitmap.height }, file.name);
-      const originalWidth = inspected.orientedDimensions?.width ?? bitmap.width;
-      const originalHeight = inspected.orientedDimensions?.height ?? bitmap.height;
-      const clamped =
-        preClamped ?? clampImageDimensions(originalWidth, originalHeight, maxLongEdgePx);
+      // When not pre-downscaled, trust browser-oriented bitmap dimensions authoritatively
+      const originalWidth = preClamped?.downscaled
+        ? (inspected.orientedDimensions?.width ?? bitmap.width)
+        : bitmap.width;
+      const originalHeight = preClamped?.downscaled
+        ? (inspected.orientedDimensions?.height ?? bitmap.height)
+        : bitmap.height;
+      const clamped = preClamped?.downscaled
+        ? preClamped
+        : clampImageDimensions(originalWidth, originalHeight, maxLongEdgePx);
       if (clamped.downscaled) {
         warnings.push('DOWNSCALED_LARGE_IMAGE');
       }
@@ -1055,6 +1442,24 @@ export async function decodeForInference(
   }
 }
 
+function clampCropRect(
+  crop: Pass2CropPlan,
+  bitmapWidth: number,
+  bitmapHeight: number,
+): { sx: number; sy: number; sw: number; sh: number } {
+  const sx = Math.max(0, Math.min(bitmapWidth - 1, Math.round(crop.nx0 * bitmapWidth)));
+  const sy = Math.max(0, Math.min(bitmapHeight - 1, Math.round(crop.ny0 * bitmapHeight)));
+  const sw = Math.max(
+    1,
+    Math.min(bitmapWidth - sx, Math.round((crop.nx1 - crop.nx0) * bitmapWidth)),
+  );
+  const sh = Math.max(
+    1,
+    Math.min(bitmapHeight - sy, Math.round((crop.ny1 - crop.ny0) * bitmapHeight)),
+  );
+  return { sx, sy, sw, sh };
+}
+
 /**
  * Worker-only crop decoder for Safe Pass 2 (Crop-to-Subject).
  * Supports both standard files (re-decoded & closed immediately before GPU) and
@@ -1072,12 +1477,11 @@ export async function decodeCropForPass2(
       premultiplyAlpha: 'none',
     });
     try {
-      return warpBitmapToSquare(bitmap, targetSize, {
-        sx: Math.round(crop.nx0 * bitmap.width),
-        sy: Math.round(crop.ny0 * bitmap.height),
-        sw: Math.max(1, Math.round((crop.nx1 - crop.nx0) * bitmap.width)),
-        sh: Math.max(1, Math.round((crop.ny1 - crop.ny0) * bitmap.height)),
-      });
+      return warpBitmapToSquare(
+        bitmap,
+        targetSize,
+        clampCropRect(crop, bitmap.width, bitmap.height),
+      );
     } finally {
       bitmap.close();
     }
@@ -1089,12 +1493,7 @@ export async function decodeCropForPass2(
     colorSpaceConversion: 'default',
   });
   try {
-    return warpBitmapToSquare(bitmap, targetSize, {
-      sx: Math.round(crop.nx0 * bitmap.width),
-      sy: Math.round(crop.ny0 * bitmap.height),
-      sw: Math.max(1, Math.round((crop.nx1 - crop.nx0) * bitmap.width)),
-      sh: Math.max(1, Math.round((crop.ny1 - crop.ny0) * bitmap.height)),
-    });
+    return warpBitmapToSquare(bitmap, targetSize, clampCropRect(crop, bitmap.width, bitmap.height));
   } finally {
     bitmap.close();
   }

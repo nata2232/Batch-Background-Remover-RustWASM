@@ -96,7 +96,11 @@ function detectMobileUserAgent(): boolean {
     return nav.userAgentData.mobile;
   }
   const ua = nav.userAgent ?? '';
-  return /Android|iPhone|iPad|iPod|IEMobile|Opera Mini/i.test(ua);
+  if (/Android|iPhone|iPad|iPod|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  // iPadOS 13+ Safari reports desktop Macintosh UA ("MacIntel") with multi-touch support
+  return nav.platform === 'MacIntel' && (nav.maxTouchPoints ?? 0) > 1;
 }
 
 async function checkOpfsAccess(): Promise<boolean> {

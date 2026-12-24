@@ -52,6 +52,7 @@ interface PendingOpticalRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   onStatus?: (code: WorkerStatusCode) => void;
+  timeoutMs: number;
   timerId: ReturnType<typeof setTimeout> | null;
 }
 
@@ -90,14 +91,38 @@ export class OpticalBridge {
     }
   }
 
+  private armTimer(requestId: string, entry: PendingOpticalRequest<unknown>): void {
+    this.clearTimer(entry);
+    if (entry.timeoutMs <= 0) return;
+    entry.timerId = setTimeout(() => {
+      if (!this.pending.has(requestId)) return;
+      console.error(`[opticalBridge][timeout] Request ${requestId} exceeded ${entry.timeoutMs}ms`);
+      this.failAndRecycleWorker('OPTICAL_FAILED');
+    }, entry.timeoutMs);
+  }
+
+  private armNextHeadTimer(): void {
+    const next = this.pending.entries().next();
+    if (!next.done) {
+      const [nextId, nextEntry] = next.value;
+      if (nextEntry.timerId === null) {
+        this.armTimer(nextId, nextEntry);
+      }
+    }
+  }
+
   private dropWorkerInstance(): void {
-    if (this.worker) {
+    const oldWorker = this.worker;
+    this.worker = null;
+    if (oldWorker) {
+      oldWorker.onmessage = null;
+      oldWorker.onerror = null;
+      oldWorker.onmessageerror = null;
       try {
-        this.worker.terminate();
+        oldWorker.terminate();
       } catch (err) {
         console.warn('[opticalBridge][terminate]', err);
       }
-      this.worker = null;
     }
     this.completedMatteCount = 0;
     this.brushSessionOpen = false;
@@ -129,11 +154,15 @@ export class OpticalBridge {
       const worker = this.workerFactory();
       this.worker = worker;
       worker.onmessage = (event: MessageEvent<OpticalWorkerResponse>) => {
+        // Ignore stale events from a previously terminated worker instance
+        if (this.worker !== worker) return;
         const msg = event.data;
         const entry = this.pending.get(msg.requestId);
         if (!entry) return;
 
         if (msg.type === 'STATUS') {
+          // Refresh active head request timeout on worker progress heartbeats
+          this.armTimer(msg.requestId, entry);
           entry.onStatus?.(msg.code);
           return;
         }
@@ -142,6 +171,7 @@ export class OpticalBridge {
         this.clearTimer(entry);
         if (msg.type === 'HEALTH_RESULT') {
           entry.resolve(msg.report);
+          this.armNextHeadTimer();
         } else if (msg.type === 'MATTE_RESULT') {
           this.completedMatteCount += 1;
           const heapBytes = msg.result.wasmHeapBytes ?? 0;
@@ -153,36 +183,57 @@ export class OpticalBridge {
           if (hitCountLimit || hitHeapLimit) {
             this.recycleWorkerIfIdle();
           }
+          this.armNextHeadTimer();
         } else if (msg.type === 'EXPORT_RESULT') {
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
         } else if (msg.type === 'ZIP_RESULT') {
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
         } else if (msg.type === 'BRUSH_OPENED') {
           this.brushSessionOpen = true;
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
         } else if (msg.type === 'BRUSH_PATCH') {
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
         } else if (msg.type === 'BRUSH_CLOSED') {
           this.brushSessionOpen = false;
+          const heapBytes = msg.wasmHeapBytes ?? 0;
           entry.resolve(undefined);
+          if (this.recycleHeapThresholdBytes > 0 && heapBytes >= this.recycleHeapThresholdBytes) {
+            this.recycleWorkerIfIdle();
+          }
+          this.armNextHeadTimer();
         } else if (msg.type === 'ORIGINAL_PREVIEW_RESULT') {
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
+        } else if (msg.type === 'OPFS_WRITE_RESULT') {
+          entry.resolve({ ok: msg.ok, quotaExceeded: msg.quotaExceeded });
+          this.armNextHeadTimer();
+        } else if (msg.type === 'OPFS_DELETE_RESULT') {
+          entry.resolve(msg.ok);
+          this.armNextHeadTimer();
         } else if (msg.type === 'WORKER_ERROR') {
           const shouldRecycle = Boolean(msg.fatalWasmTrap);
           entry.reject(new OpticalWorkerError(msg.code));
           if (shouldRecycle) {
             console.warn('[opticalBridge][wasm-trap] Recycling optical worker after WASM trap');
             this.failAndRecycleWorker(msg.code);
+          } else {
+            this.armNextHeadTimer();
           }
         }
       };
 
       worker.onerror = (errEvent) => {
+        if (this.worker !== worker) return;
         console.error('[opticalBridge][worker-crash]', errEvent);
         this.failAndRecycleWorker('OPTICAL_FAILED');
       };
 
       worker.onmessageerror = (errEvent) => {
+        if (this.worker !== worker) return;
         console.error('[opticalBridge][message-error]', errEvent);
         this.failAndRecycleWorker('OPTICAL_FAILED');
       };
@@ -207,16 +258,14 @@ export class OpticalBridge {
         resolve: resolve as (value: unknown) => void,
         reject,
         onStatus,
+        timeoutMs,
         timerId: null,
       };
-      if (timeoutMs > 0) {
-        entry.timerId = setTimeout(() => {
-          if (!this.pending.has(requestId)) return;
-          console.error(`[opticalBridge][timeout] Request ${requestId} exceeded ${timeoutMs}ms`);
-          this.failAndRecycleWorker('OPTICAL_FAILED');
-        }, timeoutMs);
-      }
       this.pending.set(requestId, entry);
+      // Only arm timeout once this request reaches the head of the serialized worker queue
+      if (this.pending.size === 1) {
+        this.armTimer(requestId, entry);
+      }
       try {
         send(worker);
       } catch (postErr) {
@@ -421,12 +470,53 @@ export class OpticalBridge {
     });
   }
 
-  closeBrushSession(): Promise<void> {
+  closeBrushSession(session?: { jobId: string; itemId: string }): Promise<void> {
     this.brushSessionOpen = false;
     if (!this.worker) return Promise.resolve();
     const requestId = this.nextRequestId('brush_close');
     return this.registerRequest(requestId, this.healthTimeoutMs, undefined, (worker) => {
-      worker.postMessage({ type: 'CLOSE_BRUSH_SESSION', requestId } satisfies OpticalWorkerRequest);
+      worker.postMessage({
+        type: 'CLOSE_BRUSH_SESSION',
+        requestId,
+        jobId: session?.jobId,
+        itemId: session?.itemId,
+      } satisfies OpticalWorkerRequest);
+    });
+  }
+
+  /**
+   * Worker-backed OPFS write via `FileSystemSyncAccessHandle` (Safari Main-Thread fallback where
+   * `FileSystemFileHandle.createWritable()` is unavailable).
+   */
+  writeOpfsFile(params: {
+    path: string[];
+    data: ArrayBuffer;
+    offset?: number;
+    truncate?: boolean;
+  }): Promise<{ ok: boolean; quotaExceeded: boolean }> {
+    const requestId = this.nextRequestId('opfs_write');
+    return this.registerRequest(requestId, this.requestTimeoutMs, undefined, (worker) => {
+      const req: OpticalWorkerRequest = {
+        type: 'WRITE_OPFS_FILE',
+        requestId,
+        path: params.path,
+        data: params.data,
+        offset: params.offset,
+        truncate: params.truncate,
+      };
+      worker.postMessage(req, [params.data]);
+    });
+  }
+
+  deleteOpfsFile(path: string[]): Promise<boolean> {
+    const requestId = this.nextRequestId('opfs_del');
+    return this.registerRequest(requestId, this.healthTimeoutMs, undefined, (worker) => {
+      const req: OpticalWorkerRequest = {
+        type: 'DELETE_OPFS_FILE',
+        requestId,
+        path,
+      };
+      worker.postMessage(req);
     });
   }
 

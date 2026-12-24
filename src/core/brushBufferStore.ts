@@ -1,7 +1,9 @@
 /**
  * Off-React-state holder for full-resolution BrushRefineModal RGBA buffers.
- * Keeps large pixel ArrayBuffers strictly outside React state (AGENTS.md Guardrail #3)
- * and releases them immediately once painted onto the modal's initial canvases.
+ * Keeps large pixel ArrayBuffers strictly outside React state (AGENTS.md Guardrail #3).
+ * Uses non-destructive `peekInitialBuffers()` for React 19 StrictMode-safe initial mount,
+ * and releases buffers via `releaseIfToken()` once the initial paint frame completes (or on
+ * modal unmount / close / ErrorBoundary reset).
  */
 export interface InitialBrushBuffers {
   width: number;
@@ -28,7 +30,8 @@ class BrushBufferStore {
 
   /**
    * Non-destructive read for React 19 StrictMode-safe canvas initialization:
-   * buffers stay available across double-invoked mount effects and are freed on `clear()`.
+   * buffers stay available across double-invoked mount effects and are released
+   * by `releaseIfToken(token)` after the first paint frame or on `clear()`.
    */
   peekInitialBuffers(token: number): InitialBrushBuffers | null {
     if (this.activeToken !== token || !this.buffers) {
@@ -44,6 +47,14 @@ class BrushBufferStore {
     const taken = this.buffers;
     this.buffers = null;
     return taken;
+  }
+
+  /** Releases buffers only if `token` is still the active brush session token. */
+  releaseIfToken(token: number): void {
+    if (this.activeToken === token) {
+      this.activeToken = null;
+      this.buffers = null;
+    }
   }
 
   clear(): void {

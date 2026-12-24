@@ -39,6 +39,7 @@ interface PendingRequest<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
   onStatus?: (code: WorkerStatusCode) => void;
+  timeoutMs: number;
   timerId: ReturnType<typeof setTimeout> | null;
 }
 
@@ -83,15 +84,41 @@ export class InferenceBridge {
     }
   }
 
+  private armTimer(requestId: string, entry: PendingRequest<unknown>): void {
+    this.clearTimer(entry);
+    if (entry.timeoutMs <= 0) return;
+    entry.timerId = setTimeout(() => {
+      if (!this.pending.has(requestId)) return;
+      console.error(
+        `[inferenceBridge][timeout] Request ${requestId} exceeded ${entry.timeoutMs}ms`,
+      );
+      this.failAndRecycleWorker('INFERENCE_FAILED');
+    }, entry.timeoutMs);
+  }
+
+  private armNextHeadTimer(): void {
+    const next = this.pending.entries().next();
+    if (!next.done) {
+      const [nextId, nextEntry] = next.value;
+      if (nextEntry.timerId === null) {
+        this.armTimer(nextId, nextEntry);
+      }
+    }
+  }
+
   private failAndRecycleWorker(code: BatchErrorCode): void {
     const hadWorkerOrModel = this.worker !== null || this.initializedModelId !== null;
-    if (this.worker) {
+    const oldWorker = this.worker;
+    this.worker = null;
+    if (oldWorker) {
+      oldWorker.onmessage = null;
+      oldWorker.onerror = null;
+      oldWorker.onmessageerror = null;
       try {
-        this.worker.terminate();
+        oldWorker.terminate();
       } catch (err) {
         console.warn('[inferenceBridge][terminate]', err);
       }
-      this.worker = null;
     }
     this.initializedModelId = null;
 
@@ -115,6 +142,8 @@ export class InferenceBridge {
       const worker = this.workerFactory();
       this.worker = worker;
       worker.onmessage = (event: MessageEvent<InferenceWorkerResponse>) => {
+        // Ignore stale events from a previously terminated worker instance
+        if (this.worker !== worker) return;
         const msg = event.data;
         if (msg.type === 'DEVICE_LOST') {
           this.onDeviceLostCallback?.();
@@ -124,6 +153,8 @@ export class InferenceBridge {
         if (!entry) return;
 
         if (msg.type === 'STATUS') {
+          // Refresh head timeout on active worker status heartbeats
+          this.armTimer(msg.requestId, entry);
           entry.onStatus?.(msg.code);
           return;
         }
@@ -133,8 +164,10 @@ export class InferenceBridge {
         if (msg.type === 'MODEL_READY') {
           this.initializedModelId = msg.modelId;
           entry.resolve({ modelId: msg.modelId, activeProvider: msg.activeProvider });
+          this.armNextHeadTimer();
         } else if (msg.type === 'SEGMENT_RESULT') {
           entry.resolve(msg.result);
+          this.armNextHeadTimer();
         } else if (msg.type === 'WORKER_ERROR') {
           const shouldRecycle = Boolean(msg.fatalWasmTrap);
           entry.reject(new InferenceWorkerError(msg.code));
@@ -143,16 +176,20 @@ export class InferenceBridge {
               '[inferenceBridge][wasm-trap] Recycling inference worker after fatal WASM trap',
             );
             this.failAndRecycleWorker(msg.code);
+          } else {
+            this.armNextHeadTimer();
           }
         }
       };
 
       worker.onerror = (errEvent) => {
+        if (this.worker !== worker) return;
         console.error('[inferenceBridge][worker-crash]', errEvent);
         this.failAndRecycleWorker('INFERENCE_FAILED');
       };
 
       worker.onmessageerror = (errEvent) => {
+        if (this.worker !== worker) return;
         console.error('[inferenceBridge][message-error]', errEvent);
         this.failAndRecycleWorker('INFERENCE_FAILED');
       };
@@ -177,16 +214,14 @@ export class InferenceBridge {
         resolve: resolve as (value: unknown) => void,
         reject,
         onStatus,
+        timeoutMs,
         timerId: null,
       };
-      if (timeoutMs > 0) {
-        entry.timerId = setTimeout(() => {
-          if (!this.pending.has(requestId)) return;
-          console.error(`[inferenceBridge][timeout] Request ${requestId} exceeded ${timeoutMs}ms`);
-          this.failAndRecycleWorker('INFERENCE_FAILED');
-        }, timeoutMs);
-      }
       this.pending.set(requestId, entry);
+      // Only arm timeout once this request reaches the head of the serialized worker queue
+      if (this.pending.size === 1) {
+        this.armTimer(requestId, entry);
+      }
       try {
         send(worker);
       } catch (postErr) {

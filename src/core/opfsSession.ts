@@ -317,7 +317,21 @@ export async function queryLockedJobIds(provider?: LockProvider | null): Promise
   return heldIds;
 }
 
-export function createBrowserBatchOpfsAdapter(): BatchOpfsAdapter {
+export type WorkerOpfsWriter = (params: {
+  path: string[];
+  data: ArrayBuffer;
+  offset?: number;
+  truncate?: boolean;
+}) => Promise<{ ok: boolean; quotaExceeded: boolean }>;
+
+export interface BrowserBatchOpfsAdapterOptions {
+  /** Worker-backed OPFS writer (`SyncAccessHandle`) for browsers without Main-Thread `createWritable()` (Safari). */
+  workerWriteOpfs?: WorkerOpfsWriter;
+}
+
+export function createBrowserBatchOpfsAdapter(
+  options: BrowserBatchOpfsAdapterOptions = {},
+): BatchOpfsAdapter {
   async function getBatchRoot(create: boolean): Promise<FileSystemDirectoryHandle | null> {
     try {
       if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
@@ -404,25 +418,38 @@ export function createBrowserBatchOpfsAdapter(): BatchOpfsAdapter {
       if (!isValidOpfsId(jobId)) return false;
       const dir = await getJobDir(jobId, true);
       if (!dir) return false;
+      const serialized = JSON.stringify(checkpoint);
       try {
         const handle = await dir.getFileHandle(CHECKPOINT_FILENAME, { create: true });
-        if (typeof handle.createWritable !== 'function') {
-          return false;
-        }
-        const writable = await handle.createWritable();
-        let committed = false;
-        try {
-          await writable.write(JSON.stringify(checkpoint));
-          await writable.close();
-          committed = true;
-        } finally {
-          if (!committed) {
-            await writable.abort().catch((abortErr) => {
-              console.warn(`[opfsSession][write-checkpoint-abort:${jobId}]`, abortErr);
-            });
+        if (typeof handle.createWritable === 'function') {
+          const writable = await handle.createWritable();
+          let committed = false;
+          try {
+            await writable.write(serialized);
+            await writable.close();
+            committed = true;
+          } finally {
+            if (!committed) {
+              await writable.abort().catch((abortErr) => {
+                console.warn(`[opfsSession][write-checkpoint-abort:${jobId}]`, abortErr);
+              });
+            }
           }
+          return true;
         }
-        return true;
+        if (options.workerWriteOpfs) {
+          const bytes = new TextEncoder().encode(serialized);
+          const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+          copy.set(bytes);
+          const res = await options.workerWriteOpfs({
+            path: [BATCH_ROOT_DIR, jobId, CHECKPOINT_FILENAME],
+            data: copy.buffer,
+            offset: 0,
+            truncate: true,
+          });
+          return res.ok;
+        }
+        return false;
       } catch (err) {
         console.warn(`[opfsSession][write-checkpoint:${jobId}]`, err);
         return false;
@@ -434,8 +461,9 @@ export function createBrowserBatchOpfsAdapter(): BatchOpfsAdapter {
       const dir = await getJobDir(jobId, false);
       if (!dir) return false;
       try {
-        await dir.getFileHandle(`${itemId}.base.png`);
-        return true;
+        const handle = await dir.getFileHandle(`${itemId}.base.png`);
+        const file = await handle.getFile();
+        return file.size > 0;
       } catch (err) {
         if (!isNotFoundError(err)) {
           console.warn(`[opfsSession][has-base-png:${jobId}/${itemId}]`, err);
