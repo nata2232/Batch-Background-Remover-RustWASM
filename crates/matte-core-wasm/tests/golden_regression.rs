@@ -575,3 +575,589 @@ fn transparent_input_png_never_resurrects_hidden_rgb_or_erases_black_logo() {
         );
     }
 }
+
+/// Verified Rhemann et al. (CVPR 2009) continuous alpha matting metrics +
+/// straight-alpha RGB halo & worst-case backdrop composite error metrics.
+mod matting_metrics {
+    pub const RHEMANN_GRAD_SIGMA: f64 = 1.4;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct MattingMetrics {
+        /// Rhemann CVPR 2009 SAD: sum(|alpha_p - alpha_gt|) / 1000.0
+        pub sad_1000: f64,
+        /// Resolution-invariant mean absolute alpha difference in [0, 1]
+        pub mad: f64,
+        /// Rhemann CVPR 2009 MSE * 1000
+        pub mse_1000: f64,
+        /// Rhemann CVPR 2009 Grad (sigma=1.4, L1-normalized separable derivative): sum((||grad_p|| - ||grad_gt||)^2) / 1000.0
+        pub grad_1000: f64,
+        /// Resolution-invariant mean squared gradient error
+        pub grad_mse: f64,
+        /// Mean straight-alpha RGB L1 error (0..255) over semi-transparent GT band (10..=245, alpha_p >= 5)
+        pub halo_rgb_l1_mean: f64,
+        /// 95th-percentile straight-alpha RGB L1 error (0..255) over the semi-transparent GT band
+        pub halo_rgb_l1_p95: f64,
+        /// Worst-case mean composite L1 error (0..255) across black (#000), gray (#808080), and white (#FFF) backdrops
+        pub composite_l1_max: f64,
+    }
+
+    pub fn build_gaussian_deriv_kernels(sigma: f64, l1_norm: bool) -> (Vec<f64>, Vec<f64>) {
+        let radius = (4.0 * sigma).ceil().max(1.0) as isize;
+        let len = (2 * radius + 1) as usize;
+        let mut g = vec![0.0f64; len];
+        let mut h = vec![0.0f64; len];
+        let inv_2s2 = 0.5 / (sigma * sigma);
+        let inv_s2 = 1.0 / (sigma * sigma);
+
+        let mut g_sum = 0.0f64;
+        for (idx, k_val) in (-radius..=radius).enumerate() {
+            let kf = k_val as f64;
+            let gv = (-kf * kf * inv_2s2).exp();
+            g[idx] = gv;
+            g_sum += gv;
+        }
+        for gv in &mut g {
+            *gv /= g_sum;
+        }
+
+        // Correlation sign (+k / sigma^2 * g[k]) yields +df/dx on linear ramp f(x) = x.
+        let mut norm = 0.0f64;
+        for (idx, k_val) in (-radius..=radius).enumerate() {
+            let kf = k_val as f64;
+            let hv = kf * inv_s2 * g[idx];
+            h[idx] = hv;
+            norm += if l1_norm { hv.abs() } else { kf * hv };
+        }
+        if norm > 0.0 {
+            for hv in &mut h {
+                *hv /= norm;
+            }
+        }
+        (g, h)
+    }
+
+    fn convolve_x_replicate(src: &[f64], w: usize, h: usize, kernel: &[f64]) -> Vec<f64> {
+        let r = (kernel.len() / 2) as isize;
+        let mut dst = vec![0.0f64; w * h];
+        let w_max = (w as isize) - 1;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let xi = x as isize;
+                let mut acc = 0.0f64;
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let sx = (xi + ki as isize - r).clamp(0, w_max) as usize;
+                    acc += src[row + sx] * kv;
+                }
+                dst[row + x] = acc;
+            }
+        }
+        dst
+    }
+
+    fn convolve_y_replicate(src: &[f64], w: usize, h: usize, kernel: &[f64]) -> Vec<f64> {
+        let r = (kernel.len() / 2) as isize;
+        let mut dst = vec![0.0f64; w * h];
+        let h_max = (h as isize) - 1;
+        for y in 0..h {
+            let yi = y as isize;
+            let row = y * w;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sy = (yi + ki as isize - r).clamp(0, h_max) as usize;
+                let srow = sy * w;
+                for x in 0..w {
+                    dst[row + x] += src[srow + x] * kv;
+                }
+            }
+        }
+        dst
+    }
+
+    pub fn gaussian_gradient_magnitude(
+        alpha: &[f64],
+        w: usize,
+        h: usize,
+        sigma: f64,
+        l1_norm: bool,
+    ) -> Vec<f64> {
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let (g, d) = build_gaussian_deriv_kernels(sigma, l1_norm);
+        let gx_tmp = convolve_x_replicate(alpha, w, h, &d);
+        let gx = convolve_y_replicate(&gx_tmp, w, h, &g);
+        let gy_tmp = convolve_y_replicate(alpha, w, h, &d);
+        let gy = convolve_x_replicate(&gy_tmp, w, h, &g);
+        gx.iter()
+            .zip(gy.iter())
+            .map(|(&dx, &dy)| dx.hypot(dy))
+            .collect()
+    }
+
+    pub fn evaluate_straight_rgba(
+        pred_rgba: &[u8],
+        gt_rgba: &[u8],
+        w: usize,
+        h: usize,
+    ) -> MattingMetrics {
+        let n = w * h;
+        assert_eq!(pred_rgba.len(), n * 4);
+        assert_eq!(gt_rgba.len(), n * 4);
+        assert!(n > 0);
+
+        let mut a_pred = Vec::with_capacity(n);
+        let mut a_gt = Vec::with_capacity(n);
+        let mut sad_raw = 0.0f64;
+        let mut mse_raw = 0.0f64;
+        let mut band_rgb_errs: Vec<f64> = Vec::new();
+        let mut comp_errs = [0.0f64; 3];
+        let backdrops = [0.0f64, 128.0f64, 255.0f64];
+
+        for i in 0..n {
+            let p = &pred_rgba[i * 4..i * 4 + 4];
+            let g = &gt_rgba[i * 4..i * 4 + 4];
+            let ap = f64::from(p[3]) / 255.0;
+            let ag = f64::from(g[3]) / 255.0;
+            a_pred.push(ap);
+            a_gt.push(ag);
+
+            let da = (ap - ag).abs();
+            sad_raw += da;
+            mse_raw += da * da;
+
+            if (10..=245).contains(&g[3]) && p[3] >= 5 {
+                let rgb_l1 = (f64::from(p[0]) - f64::from(g[0])).abs()
+                    + (f64::from(p[1]) - f64::from(g[1])).abs()
+                    + (f64::from(p[2]) - f64::from(g[2])).abs();
+                band_rgb_errs.push(rgb_l1 / 3.0);
+            }
+
+            for (bi, &bg) in backdrops.iter().enumerate() {
+                let mut c_err = 0.0f64;
+                for ch in 0..3 {
+                    let cp = ap * f64::from(p[ch]) + (1.0 - ap) * bg;
+                    let cg = ag * f64::from(g[ch]) + (1.0 - ag) * bg;
+                    c_err += (cp - cg).abs();
+                }
+                comp_errs[bi] += c_err / 3.0;
+            }
+        }
+
+        let grad_p = gaussian_gradient_magnitude(&a_pred, w, h, RHEMANN_GRAD_SIGMA, true);
+        let grad_g = gaussian_gradient_magnitude(&a_gt, w, h, RHEMANN_GRAD_SIGMA, true);
+        let grad_raw: f64 = grad_p
+            .iter()
+            .zip(grad_g.iter())
+            .map(|(&gp, &gg)| {
+                let d = gp - gg;
+                d * d
+            })
+            .sum();
+
+        let (halo_rgb_l1_mean, halo_rgb_l1_p95) = if band_rgb_errs.is_empty() {
+            (0.0, 0.0)
+        } else {
+            band_rgb_errs.sort_by(|a, b| a.total_cmp(b));
+            let mean = band_rgb_errs.iter().sum::<f64>() / band_rgb_errs.len() as f64;
+            let p95_idx = ((band_rgb_errs.len() - 1) * 95) / 100;
+            (mean, band_rgb_errs[p95_idx])
+        };
+
+        let nf = n as f64;
+        let composite_l1_max = comp_errs
+            .iter()
+            .copied()
+            .fold(0.0f64, f64::max)
+            / nf;
+
+        MattingMetrics {
+            sad_1000: sad_raw / 1000.0,
+            mad: sad_raw / nf,
+            mse_1000: (mse_raw / nf) * 1000.0,
+            grad_1000: grad_raw / 1000.0,
+            grad_mse: grad_raw / nf,
+            halo_rgb_l1_mean,
+            halo_rgb_l1_p95,
+            composite_l1_max,
+        }
+    }
+}
+
+/// Deterministic BT.601 RGB -> YCbCr 4:2:0 (2x2 chroma subsample + bilinear chroma upsample)
+/// to reproduce real-world JPEG 4:2:0 chroma bleed on sharp POD strokes.
+fn simulate_jpeg_420_chroma_bleed(rgba: &mut [u8], w: usize, h: usize) {
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut y_plane = vec![0.0f32; w * h];
+    let mut cb_sub = vec![0.0f32; cw * ch];
+    let mut cr_sub = vec![0.0f32; cw * ch];
+    let mut counts = vec![0u32; cw * ch];
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let r = f32::from(rgba[i]);
+            let g = f32::from(rgba[i + 1]);
+            let b = f32::from(rgba[i + 2]);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
+            let cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
+            y_plane[y * w + x] = luma;
+            let ci = (y / 2) * cw + (x / 2);
+            cb_sub[ci] += cb;
+            cr_sub[ci] += cr;
+            counts[ci] += 1;
+        }
+    }
+    for ci in 0..cw * ch {
+        let c = counts[ci].max(1) as f32;
+        cb_sub[ci] /= c;
+        cr_sub[ci] /= c;
+    }
+
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (ch - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(ch - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (cw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(cw - 1);
+            let tx = fx - x0 as f32;
+
+            let sample = |plane: &[f32]| -> f32 {
+                let v00 = plane[y0 * cw + x0];
+                let v01 = plane[y0 * cw + x1];
+                let v10 = plane[y1 * cw + x0];
+                let v11 = plane[y1 * cw + x1];
+                (v00 * (1.0 - tx) + v01 * tx) * (1.0 - ty)
+                    + (v10 * (1.0 - tx) + v11 * tx) * ty
+            };
+
+            let luma = y_plane[y * w + x];
+            let cb = sample(&cb_sub) - 128.0;
+            let cr = sample(&cr_sub) - 128.0;
+            let r = (luma + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            let g = (luma - 0.344136 * cb - 0.714136 * cr)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (luma + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            let i = (y * w + x) * 4;
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+        }
+    }
+}
+
+#[test]
+fn matting_metrics_invariants_match_math_verify() {
+    use matting_metrics::{
+        evaluate_straight_rgba, gaussian_gradient_magnitude, RHEMANN_GRAD_SIGMA,
+    };
+
+    // 1. Exact linear ramp f(x, y) = 0.003*x + 0.004*y -> ||grad|| == 0.005 inside border margin
+    let w = 64usize;
+    let h = 64usize;
+    let mut ramp = vec![0.0f64; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            ramp[y * w + x] = 0.003 * x as f64 + 0.004 * y as f64;
+        }
+    }
+    let mag_ramp = gaussian_gradient_magnitude(&ramp, w, h, RHEMANN_GRAD_SIGMA, false);
+    for y in 8..(h - 8) {
+        for x in 8..(w - 8) {
+            let err = (mag_ramp[y * w + x] - 0.005).abs();
+            assert!(
+                err < 1e-12,
+                "unit-ramp gradient norm bias at ({x},{y}): err={err}"
+            );
+        }
+    }
+
+    // 2. Constant alpha field has zero gradient everywhere including all 4 image borders
+    let constant = vec![0.73f64; w * h];
+    let mag_const = gaussian_gradient_magnitude(&constant, w, h, RHEMANN_GRAD_SIGMA, true);
+    assert!(
+        mag_const.iter().all(|&v| v < 1e-12),
+        "constant field must have zero border gradient"
+    );
+
+    // 3. Identity & Halo sensitivity + Flip/Transpose invariance
+    let mut gt = vec![0u8; w * h * 4];
+    let mut pred = vec![0u8; w * h * 4];
+    let mut halo_only = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - 31.3;
+            let dy = y as f64 - 30.7;
+            let a_f = (0.5 - (dx.hypot(dy) - 16.0) / 4.0).clamp(0.0, 1.0);
+            let a_u8 = (a_f * 255.0).round() as u8;
+            let noise = (((x * 17 + y * 31) % 19) as i32 - 9) * 2;
+            let p_u8 = (i32::from(a_u8) + noise).clamp(0, 255) as u8;
+            let i = (y * w + x) * 4;
+            gt[i..i + 4].copy_from_slice(&[30, 20, 15, a_u8]);
+            pred[i..i + 4].copy_from_slice(&[30, 20, 15, p_u8]);
+            // Exact alpha, corrupted bright-white halo RGB on semi-transparent band
+            let h_rgb = if (10..=245).contains(&a_u8) {
+                [255, 255, 255]
+            } else {
+                [30, 20, 15]
+            };
+            halo_only[i..i + 4].copy_from_slice(&[h_rgb[0], h_rgb[1], h_rgb[2], a_u8]);
+        }
+    }
+
+    let id = evaluate_straight_rgba(&gt, &gt, w, h);
+    assert_eq!(id.sad_1000, 0.0);
+    assert_eq!(id.mse_1000, 0.0);
+    assert_eq!(id.grad_1000, 0.0);
+    assert_eq!(id.grad_mse, 0.0);
+    assert_eq!(id.halo_rgb_l1_mean, 0.0);
+    assert_eq!(id.halo_rgb_l1_p95, 0.0);
+    assert_eq!(id.composite_l1_max, 0.0);
+
+    let halo_m = evaluate_straight_rgba(&halo_only, &gt, w, h);
+    assert_eq!(halo_m.sad_1000, 0.0);
+    assert!(
+        halo_m.halo_rgb_l1_mean > 220.0
+            && halo_m.halo_rgb_l1_p95 > 220.0
+            && halo_m.composite_l1_max > 1.0,
+        "halo detector must expose RGB fringe even when alpha is identical: {halo_m:?}"
+    );
+
+    let base_m = evaluate_straight_rgba(&pred, &gt, w, h);
+    let mut pred_fliplr = vec![0u8; w * h * 4];
+    let mut gt_fliplr = vec![0u8; w * h * 4];
+    let mut pred_t = vec![0u8; w * h * 4];
+    let mut gt_t = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst_lr = (y * w + (w - 1 - x)) * 4;
+            let dst_t = (x * h + y) * 4;
+            pred_fliplr[dst_lr..dst_lr + 4].copy_from_slice(&pred[src..src + 4]);
+            gt_fliplr[dst_lr..dst_lr + 4].copy_from_slice(&gt[src..src + 4]);
+            pred_t[dst_t..dst_t + 4].copy_from_slice(&pred[src..src + 4]);
+            gt_t[dst_t..dst_t + 4].copy_from_slice(&gt[src..src + 4]);
+        }
+    }
+    let lr_m = evaluate_straight_rgba(&pred_fliplr, &gt_fliplr, w, h);
+    let t_m = evaluate_straight_rgba(&pred_t, &gt_t, h, w);
+    assert!((base_m.grad_1000 - lr_m.grad_1000).abs() < 1e-12);
+    assert!((base_m.grad_1000 - t_m.grad_1000).abs() < 1e-12);
+
+    // 4. Tiny 1x1 edge-case safety
+    let one = [10u8, 20, 30, 128];
+    let tiny = evaluate_straight_rgba(&one, &one, 1, 1);
+    assert!(tiny.grad_1000.is_finite() && tiny.grad_1000 == 0.0);
+}
+
+#[test]
+fn golden_quantitative_matting_baselines_tier1_synthetic() {
+    use matting_metrics::evaluate_straight_rgba;
+
+    let w = 256usize;
+    let h = 256usize;
+
+    // -------------------------------------------------------------------------
+    // Fixture A: Backlit 1-2px curved wispy hair strands over bright studio sky
+    // -------------------------------------------------------------------------
+    let bg_a = [242.0f32, 246.0, 252.0];
+    let fg_a = [95.0f32, 62.0, 42.0];
+    let mut comp_a = vec![0u8; w * h * 4];
+    let mut gt_a = vec![0u8; w * h * 4];
+    let mut alpha_full_a = vec![0.0f32; w * h];
+
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32;
+            let fy = y as f32;
+            // Solid head core on left-center
+            let d_core = ((fx - 104.0) / 48.0).hypot((fy - 128.0) / 62.0);
+            let mut a = ((1.02 - d_core) * 14.0).clamp(0.0, 1.0);
+
+            // 8 curved 1.2-2.0px wispy strands fanning into bright backdrop on right
+            for s in 0..8 {
+                let sf = s as f32;
+                let y0 = 76.0 + sf * 14.5;
+                let phase = sf * 0.65;
+                let curve_y = y0 + (fx - 135.0) * (0.12 - sf * 0.032) + ((fx - 135.0) * 0.09 + phase).sin() * 5.0;
+                if (132.0..=214.0).contains(&fx) {
+                    let taper = (1.0 - (fx - 132.0) / 86.0).clamp(0.0, 1.0);
+                    let dist = (fy - curve_y).abs();
+                    let strand_a = (1.0 - dist / 1.45).clamp(0.0, 1.0) * (0.28 + 0.58 * taper);
+                    a = a.max(strand_a);
+                }
+            }
+            alpha_full_a[y * w + x] = a;
+            let i = (y * w + x) * 4;
+            let r = (fg_a[0] * a + bg_a[0] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            let g = (fg_a[1] * a + bg_a[1] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            let b = (fg_a[2] * a + bg_a[2] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            comp_a[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+            gt_a[i..i + 4].copy_from_slice(&[
+                fg_a[0] as u8,
+                fg_a[1] as u8,
+                fg_a[2] as u8,
+                (a * 255.0).round() as u8,
+            ]);
+        }
+    }
+    // Simulate realistic 4x downsampled coarse AI mask (64x64)
+    let mw = 64usize;
+    let mh = 64usize;
+    let mut coarse_a = vec![0.0f32; mw * mh];
+    for my in 0..mh {
+        for mx in 0..mw {
+            let mut sum = 0.0f32;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    sum += alpha_full_a[(my * 4 + dy) * w + (mx * 4 + dx)];
+                }
+            }
+            coarse_a[my * mw + mx] = sum / 16.0;
+        }
+    }
+    let mut out_a = run_optical_matte_pipeline_with_mode(
+        &comp_a,
+        w as u32,
+        h as u32,
+        &coarse_a,
+        mw as u32,
+        mh as u32,
+        64,
+        MattingMode::PhotoAi,
+        SolidBgConfig::default(),
+    )
+    .expect("Fixture A hair pipeline must succeed");
+    let (dec_a, _, _) =
+        decode_straight_rgba_png(&out_a.take_base_png()).expect("decode Fixture A PNG");
+    let m_a = evaluate_straight_rgba(&dec_a, &gt_a, w, h);
+    eprintln!("[tier1-baseline][FixtureA_BacklitHair] {m_a:?}");
+    assert!(
+        m_a.mad <= 0.016
+            && m_a.mse_1000 <= 2.2
+            && m_a.grad_mse <= 0.0007
+            && m_a.halo_rgb_l1_mean <= 6.0
+            && m_a.halo_rgb_l1_p95 <= 18.0
+            && m_a.composite_l1_max <= 2.8,
+        "Fixture A (Backlit 1-2px Hair) regressed beyond baseline ceiling: {m_a:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Fixture B: JPEG 4:2:0 Chroma-Subsampled Small-Text POD on #FFFFFF
+    // -------------------------------------------------------------------------
+    let mut comp_b = fill_solid(w, h, [255, 255, 255]);
+    let mut gt_b = vec![0u8; w * h * 4];
+    let mut mask_b = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            // Left: crimson-filled badge with 3px black outline and white O-counter
+            let in_badge = (28..128).contains(&x) && (56..200).contains(&y);
+            let in_hole = (58..98).contains(&x) && (92..164).contains(&y);
+            let on_outline = in_badge
+                && !in_hole
+                && (!(32..124).contains(&x)
+                    || !(60..196).contains(&y)
+                    || ((54..102).contains(&x) && (88..168).contains(&y)));
+            // Right: thin 3px crisp bright-crimson glyph ("T") directly against #FFFFFF
+            // (exposes genuine JPEG 4:2:0 pink chroma bleed across the 2x2 subsampled border!)
+            let on_t = ((151..227).contains(&x) && (65..70).contains(&y))
+                || ((185..190).contains(&x) && (65..195).contains(&y));
+            if on_outline {
+                comp_b[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                gt_b[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                mask_b[y * w + x] = 1.0;
+            } else if in_badge && !in_hole {
+                comp_b[i..i + 4].copy_from_slice(&[212, 28, 36, 255]);
+                gt_b[i..i + 4].copy_from_slice(&[212, 28, 36, 255]);
+                mask_b[y * w + x] = 1.0;
+            } else if on_t {
+                comp_b[i..i + 4].copy_from_slice(&[215, 22, 32, 255]);
+                gt_b[i..i + 4].copy_from_slice(&[215, 22, 32, 255]);
+                mask_b[y * w + x] = 1.0;
+            }
+        }
+    }
+    simulate_jpeg_420_chroma_bleed(&mut comp_b, w, h);
+    let (dec_b, res_b, _) = run_auto_and_decode(&comp_b, &mask_b, w, h, default_auto_cfg());
+    assert_eq!(res_b, 1, "Fixture B (JPEG 4:2:0 POD) must route to SolidGraphic");
+    assert_eq!(dec_b[(128 * w + 78) * 4 + 3], 0, "Fixture B O-counter must be cut");
+    assert_eq!(dec_b[(128 * w + 188) * 4 + 3], 255, "Fixture B thin T stem must stay intact");
+    let m_b = evaluate_straight_rgba(&dec_b, &gt_b, w, h);
+    eprintln!("[tier1-baseline][FixtureB_Jpeg420Pod] {m_b:?}");
+    assert!(
+        m_b.mad <= 0.0012
+            && m_b.mse_1000 <= 0.12
+            && m_b.grad_mse <= 0.00002
+            && m_b.composite_l1_max <= 0.8,
+        "Fixture B (JPEG 4:2:0 POD) regressed beyond baseline ceiling: {m_b:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Fixture C: White Garment on #FAFAFA Studio Cyclorama + Soft Contact Shadow
+    // -------------------------------------------------------------------------
+    let mut comp_c = fill_solid(w, h, [250, 250, 250]);
+    let mut gt_c = vec![0u8; w * h * 4];
+    let mut mask_c = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32;
+            let fy = y as f32;
+            let i = (y * w + x) * 4;
+            let dx = (fx - 128.0) / 54.0;
+            let dy = (fy - 116.0) / 58.0;
+            let d = dx.hypot(dy);
+            if d <= 1.0 {
+                // Softly shaded white garment [236..252] with subtle fabric texture
+                let shade = (242.0 - 12.0 * dx + 6.0 * ((x * 5 + y * 7) % 5) as f32 / 4.0)
+                    .clamp(224.0, 253.0) as u8;
+                let a = ((1.02 - d) * 24.0).clamp(0.0, 1.0);
+                let px_rgb = [
+                    (f32::from(shade) * a + 250.0 * (1.0 - a)).round() as u8,
+                    (f32::from(shade.saturating_sub(2)) * a + 250.0 * (1.0 - a)).round() as u8,
+                    (f32::from(shade.saturating_sub(4)) * a + 250.0 * (1.0 - a)).round() as u8,
+                ];
+                comp_c[i..i + 4].copy_from_slice(&[px_rgb[0], px_rgb[1], px_rgb[2], 255]);
+                gt_c[i..i + 4].copy_from_slice(&[
+                    shade,
+                    shade.saturating_sub(2),
+                    shade.saturating_sub(4),
+                    (a * 255.0).round() as u8,
+                ]);
+                mask_c[y * w + x] = a;
+            } else {
+                // Soft contact shadow directly under white garment
+                let sdx = (fx - 128.0) / 70.0;
+                let sdy = (fy - 186.0) / 18.0;
+                let sd = sdx.hypot(sdy);
+                if sd < 1.0 {
+                    let sh = (250.0 - (1.0 - sd).powf(1.5) * 65.0).round() as u8;
+                    comp_c[i..i + 4].copy_from_slice(&[sh, sh, sh, 255]);
+                }
+            }
+        }
+    }
+    let (dec_c, res_c, reason_c) = run_auto_and_decode(&comp_c, &mask_c, w, h, default_auto_cfg());
+    assert_eq!(res_c, 0, "Fixture C (white garment + studio shadow) must route to PhotoAi");
+    assert!(
+        reason_c == AutoModeReason::AutoPhotoStudioShadow.to_code()
+            || reason_c == AutoModeReason::AutoPhotoPhotographic.to_code(),
+        "Fixture C expected studio shadow or photo fallback reason, got {reason_c}"
+    );
+    assert_eq!(dec_c[(116 * w + 128) * 4 + 3], 255, "Fixture C white garment core must stay opaque");
+    assert!(dec_c[(186 * w + 128) * 4 + 3] <= 15, "Fixture C contact shadow must be cut in default mode");
+    let m_c = evaluate_straight_rgba(&dec_c, &gt_c, w, h);
+    eprintln!("[tier1-baseline][FixtureC_WhiteStudioShadow] {m_c:?}");
+    assert!(
+        m_c.mad <= 0.010
+            && m_c.mse_1000 <= 2.4
+            && m_c.grad_mse <= 0.0009
+            && m_c.composite_l1_max <= 2.5,
+        "Fixture C (White Garment + Studio Shadow) regressed beyond baseline ceiling: {m_c:?}"
+    );
+}

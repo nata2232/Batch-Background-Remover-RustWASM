@@ -8,11 +8,12 @@ public/ort/
 crates/matte-core-wasm/target/
 crates/matte-core-wasm/pkg/
 
-# Local env & model cache
+# Local env, model cache & private offline benchmarks
 .env
 .env.local
 .env.*.local
 models-local/
+benchmarks/
 
 # OS & editor
 __pycache__/
