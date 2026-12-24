@@ -145,6 +145,30 @@ pub fn run_pipeline_in_place(
         return Err("Invalid coarse mask buffer size for optical matting".to_string());
     }
 
+    // Preserve pre-existing input transparency (e.g. transparent PNGs with hidden RGB under alpha=0):
+    // composite translucent/transparent pixels onto neutral #808080 (matching inference pre-composite)
+    // before border/matting analysis, then intersect final alpha with `orig_input_alpha` so hidden
+    // RGB under `alpha == 0` can never poison border detection or resurrect as opaque foreground.
+    let orig_input_alpha: Option<Vec<u8>> = {
+        let px_in: &[[u8; 4]] = bytemuck::cast_slice(&rgba_buf);
+        if px_in.iter().any(|p| p[3] < 255) {
+            let saved: Vec<u8> = px_in.iter().map(|p| p[3]).collect();
+            for px in bytemuck::cast_slice_mut::<u8, [u8; 4]>(&mut rgba_buf) {
+                let a = u16::from(px[3]);
+                if a < 255 {
+                    let inv = 255u16 - a;
+                    px[0] = ((u16::from(px[0]) * a + 128u16 * inv + 127) / 255) as u8;
+                    px[1] = ((u16::from(px[1]) * a + 128u16 * inv + 127) / 255) as u8;
+                    px[2] = ((u16::from(px[2]) * a + 128u16 * inv + 127) / 255) as u8;
+                    px[3] = 255;
+                }
+            }
+            Some(saved)
+        } else {
+            None
+        }
+    };
+
     let border_profile = analyze_border_background(&rgba_buf, w, h);
     let solid_bg_detected = border_profile.is_uniform_bg;
     let coarse_u8 = upsample_mask_bilinear_u8(coarse_mask, mw, mh, w, h);
@@ -187,7 +211,7 @@ pub fn run_pipeline_in_place(
         }
     };
 
-    let (refined_alpha, bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
+    let (mut refined_alpha, mut bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
         let alpha_out = run_solid_graphic_matte_in_place(
             &mut rgba_buf,
             &coarse_u8,
@@ -229,6 +253,33 @@ pub fn run_pipeline_in_place(
         );
         (alpha_out, clean_bbox, removed)
     };
+
+    if let Some(orig_alpha) = orig_input_alpha {
+        let px_mut: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut rgba_buf);
+        let mut changed = false;
+        for ((a_out, px), &orig_a) in refined_alpha
+            .iter_mut()
+            .zip(px_mut.iter_mut())
+            .zip(orig_alpha.iter())
+        {
+            if orig_a == 255 {
+                continue;
+            }
+            let combined = (*a_out).min(orig_a);
+            if combined != *a_out {
+                *a_out = combined;
+                changed = true;
+            }
+            if combined == 0 {
+                *px = [0, 0, 0, 0];
+            } else {
+                px[3] = combined;
+            }
+        }
+        if changed {
+            bbox = compute_clean_bbox(&refined_alpha, w, h, CLEAN_BBOX_ALPHA_THRESHOLD);
+        }
+    }
 
     let mask_lz4 = compress_mask_lz4(&refined_alpha);
     drop(refined_alpha);

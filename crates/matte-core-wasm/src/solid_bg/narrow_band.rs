@@ -6,7 +6,7 @@ use super::ai_shield::{AiToneShield, SHIELD_RAMP_AI_MIN, SHIELD_RAMP_AI_SPAN};
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32, UnmixContext};
 use super::{
     band_step_of, is_band_or_wall, SolidPresetParams, STATE_BAND_MAX, STATE_BG, STATE_FG,
-    STATE_WALL_BASE,
+    STATE_HOLE_VISITED, STATE_WALL_BASE,
 };
 
 const UNMIX_RECOVER_ALPHA_MIN: f32 = 0.05;
@@ -202,20 +202,11 @@ fn seed_band_pixel(
 #[inline(always)]
 fn is_solid_wall_pixel(px: [u8; 4], unmix: &UnmixContext, bg_i32: [i32; 3]) -> bool {
     let d2 = rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32);
-    if d2 >= 130 * 130 {
-        if unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
-            || rgb_chroma_u8(px[0], px[1], px[2]) >= 60
-        {
-            return true;
-        }
-    } else if px[0] <= 18
-        && px[1] <= 18
-        && px[2] <= 22
-        && unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
-    {
-        return true;
+    if d2 >= 130 * 130 || (px[0] <= 18 && px[1] <= 18 && px[2] <= 22) {
+        unmix.alpha_unmix_u8(px[0], px[1], px[2]) >= SOLID_WALL_ALPHA_THRESH
+    } else {
+        false
     }
-    false
 }
 
 #[inline(always)]
@@ -251,7 +242,6 @@ fn seed_phase4c_medial_ridge(
     enforce_chroma_guard: bool,
     pastel_chroma_u8: u8,
     pastel_dist_sq: i32,
-    thin_stroke_dist_sq: i32,
     cur_front: &mut Vec<u32>,
 ) {
     let dark_neutral_chroma = pastel_chroma_u8.min(18);
@@ -262,7 +252,7 @@ fn seed_phase4c_medial_ridge(
             return;
         }
         let cur_step = band_step_of(st);
-        if cur_step == 0 {
+        if cur_step < 2 {
             return;
         }
         let p = pixels[idx];
@@ -270,43 +260,25 @@ fn seed_phase4c_medial_ridge(
         let chroma = rgb_chroma_u8(p[0], p[1], p[2]);
         let a_unmix = unmix.alpha_unmix_u8(p[0], p[1], p[2]);
 
-        let qualifies = if cur_step >= 2 {
-            let distinct_chroma = (enforce_chroma_guard && chroma > pastel_chroma_u8 && d2 >= 400)
-                || (is_neutral_bg && chroma > dark_neutral_chroma && d2 >= pastel_dist_sq);
-            let strong_neutral_contrast = d2 >= pastel_dist_sq && a_unmix >= 0.17;
-            strong_neutral_contrast || distinct_chroma
-        } else {
-            // Ultra-thin 1-3px isolated stems, twigs & foliage tips (cur_step == 1):
-            // stricter distance & unmix floor rejects light JPEG crust/dust while rescuing
-            // dark/olive botanical stems & fine strokes before bright neighbor cores bleed over them.
-            let distinct_chroma = (enforce_chroma_guard && chroma > pastel_chroma_u8 && d2 >= 900)
-                || (is_neutral_bg && chroma > dark_neutral_chroma && d2 >= thin_stroke_dist_sq);
-            let strong_thin_contrast = d2 >= thin_stroke_dist_sq && a_unmix >= 0.18;
-            strong_thin_contrast || distinct_chroma
-        };
-        if !qualifies {
+        let distinct_chroma = (enforce_chroma_guard && chroma > pastel_chroma_u8 && d2 >= 400)
+            || (is_neutral_bg && chroma > dark_neutral_chroma && d2 >= pastel_dist_sq);
+        let strong_neutral_contrast = d2 >= pastel_dist_sq && a_unmix >= 0.17;
+        if !(strong_neutral_contrast || distinct_chroma) {
             return;
         }
 
         let y = idx / width;
         let x = idx - y * width;
         let mut max_nb_d2 = d2;
-        let mut non_bg_neighbors = 0u8;
         let mut nb_allows_ridge = |ni: usize| -> bool {
             let nst = state[ni];
-            if nst == STATE_FG || nst >= STATE_WALL_BASE {
+            if nst == STATE_FG || nst >= STATE_WALL_BASE || nst > cur_step {
                 return false;
             }
-            if nst != STATE_BG {
-                if nst > cur_step {
-                    return false;
-                }
-                non_bg_neighbors += 1;
-                let np = pixels[ni];
-                let nd2 = rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32);
-                if nd2 > max_nb_d2 {
-                    max_nb_d2 = nd2;
-                }
+            let np = pixels[ni];
+            let nd2 = rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32);
+            if nd2 > max_nb_d2 {
+                max_nb_d2 = nd2;
             }
             true
         };
@@ -315,8 +287,7 @@ fn seed_phase4c_medial_ridge(
             && (x == 0 || nb_allows_ridge(idx - 1))
             && (x + 1 >= width || nb_allows_ridge(idx + 1));
 
-        // For cur_step == 1, require >= 1 non-BG neighbor (connected stroke, never isolated 1px dust)
-        if is_local_ridge && (cur_step >= 2 || non_bg_neighbors >= 1) && d2 * 10 >= max_nb_d2 * 7 {
+        if is_local_ridge && d2 * 10 >= max_nb_d2 * 7 {
             let rgb = [p[0], p[1], p[2]];
             band_cores.insert_if_absent(idx_u32, rgb);
             cur_front.push(idx_u32);
@@ -411,12 +382,17 @@ pub(super) fn run_narrow_band_unmix_in_place(
 
     let dense_threshold = n / 8;
     let mut dense_band = false;
-    let mut cur_front: Vec<u32> = Vec::with_capacity((width + height).saturating_mul(4));
-    let mut next_front: Vec<u32> = Vec::with_capacity((width + height).saturating_mul(4));
+    let front_cap = (width.saturating_add(height))
+        .saturating_mul(4)
+        .min(n)
+        .min(65_536);
+    let mut cur_front: Vec<u32> = Vec::with_capacity(front_cap);
+    let mut next_front: Vec<u32> = Vec::with_capacity(front_cap);
     let mut band_nodes: Vec<u32> = Vec::with_capacity(
-        (width + height)
+        (width.saturating_add(height))
             .saturating_mul(16)
-            .min(dense_threshold.saturating_add(1)),
+            .min(dense_threshold.saturating_add(1))
+            .min(65_536),
     );
 
     // Phase 3: Seed Wall-Stopped Narrow-Band Multi-Source BFS from BG span perimeters & interior holes
@@ -572,12 +548,6 @@ pub(super) fn run_narrow_band_unmix_in_place(
         let push_next = nd < band_px;
         for &idx_u32 in &cur_front {
             let idx = idx_u32 as usize;
-            let cur_px = pixels[idx];
-            if cur_step >= 2 && is_solid_wall_pixel(cur_px, &unmix, bg_i32) {
-                state[idx] = STATE_WALL_BASE + cur_step;
-                continue;
-            }
-
             let y = idx / width;
             let x = idx - y * width;
 
@@ -680,7 +650,6 @@ pub(super) fn run_narrow_band_unmix_in_place(
     let bg_chroma_f = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
     let is_neutral_bg = bg_chroma_f <= 10.0;
     let pastel_dist_sq = ((tight_bg_tol * 1.6).max(26.0)).powi(2) as i32;
-    let thin_stroke_dist_sq = ((tight_bg_tol * 2.2).max(44.0)).powi(2) as i32;
     seed_phase4c_medial_ridge(
         band_nodes_opt,
         width,
@@ -694,7 +663,6 @@ pub(super) fn run_narrow_band_unmix_in_place(
         enforce_chroma_guard,
         pastel_chroma_u8,
         pastel_dist_sq,
-        thin_stroke_dist_sq,
         &mut cur_front,
     );
 
@@ -752,6 +720,7 @@ pub(super) fn run_narrow_band_unmix_in_place(
     let inner_start = (2.5 * scale).max(choke_f + 2.0);
     let inner_span = (f32::from(band_px) - inner_start).max(1.0);
     let inner_solid_dist_sq = ((tight_bg_tol * 3.0).max(52.0)).powi(2) as i32;
+    let gibbs_max_step = (1.5 + 0.75 * scale).min(4.0);
 
     for_each_band_node(band_nodes_opt, state, |idx_u32| {
         let i = idx_u32 as usize;
@@ -787,22 +756,37 @@ pub(super) fn run_narrow_band_unmix_in_place(
                     // Pixel lies at least as far from BG along the foreground ray `B -> F_core`
                     // as the verified solid core itself (e.g. a bright leaf body `[144,135,126]`
                     // whose nearest propagated core was a darker shaded vein `[63,53,44]`, or
-                    // deep ink next to a lighter core). Check ray collinearity (NOT clamped `1.0*V`)
-                    // so solid interiors never fall back to unconstrained Color-to-Alpha.
-                    let ray_rr = dr - t_unclamped * vr;
-                    let ray_rg = dg - t_unclamped * vg;
-                    let ray_rb = db - t_unclamped * vb;
-                    let ray_res_sq = ray_rr * ray_rr + ray_rg * ray_rg + ray_rb * ray_rb;
-                    let p_len_sq = dr * dr + dg * dg + db * db;
-                    let ray_limit_sq = if d_f >= 2.0 {
-                        (p_len_sq * 0.06).clamp(400.0, TWO_COLOR_RESIDUAL_MAX_SQ)
+                    // thin pastel/ink strokes where `S == F_core`). At step 1 (`d_f == 1.0`),
+                    // block faint `< 0.25` halos (e.g. 11.8% `[225]` next to `[234]` on `#FFF`)
+                    // and require strong contrast (`>= 0.55`) for true overshoot (`t > 1.08`).
+                    let allow_overshoot = if d_f >= 2.0 {
+                        true
+                    } else if v_len_sq >= 55.0 * 55.0 {
+                        let a_u = unmix.alpha_unmix_u8(sr, sg, sb);
+                        if t_unclamped > 1.08 {
+                            a_u >= 0.55
+                        } else {
+                            a_u >= 0.25
+                        }
                     } else {
-                        (p_len_sq * 0.04).clamp(256.0, 900.0)
+                        false
                     };
-                    if (v_len_sq >= 35.0 * 35.0 || d_f >= 2.0) && ray_res_sq <= ray_limit_sq {
-                        used_two_color = true;
-                        raw_alpha = 1.0;
-                        pure_core_rgb = [sr, sg, sb];
+                    if allow_overshoot {
+                        let ray_rr = dr - t_unclamped * vr;
+                        let ray_rg = dg - t_unclamped * vg;
+                        let ray_rb = db - t_unclamped * vb;
+                        let ray_res_sq = ray_rr * ray_rr + ray_rg * ray_rg + ray_rb * ray_rb;
+                        let p_len_sq = dr * dr + dg * dg + db * db;
+                        let ray_limit_sq = if d_f >= 2.0 {
+                            (p_len_sq * 0.06).clamp(400.0, TWO_COLOR_RESIDUAL_MAX_SQ)
+                        } else {
+                            (p_len_sq * 0.04).clamp(64.0, 900.0)
+                        };
+                        if ray_res_sq <= ray_limit_sq {
+                            used_two_color = true;
+                            raw_alpha = 1.0;
+                            pure_core_rgb = [sr, sg, sb];
+                        }
                     }
                 } else {
                     let t = t_unclamped.max(0.0);
@@ -825,7 +809,7 @@ pub(super) fn run_narrow_band_unmix_in_place(
                         used_two_color = true;
                         raw_alpha = t;
                         pure_core_rgb = core_rgb;
-                    } else if d_f <= 2.0 && dot_pv < 0.0 {
+                    } else if d_f <= gibbs_max_step && dot_pv < 0.0 {
                         let p_len_sq = dr * dr + dg * dg + db * db;
                         let gibbs_cap_sq = if v_len_sq >= 210.0 * 210.0 {
                             (v_len_sq * 0.09).min(5200.0)
@@ -925,42 +909,88 @@ pub(super) fn run_narrow_band_unmix_in_place(
     });
     drop(band_cores);
 
-    // Phase 6: Non-cascading Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (band pixels ONLY)
-    // Collect into `dust_to_zero` before mutating `out_alpha` so raster-order writes can never
-    // trigger an unbounded chain-reaction wipeout across multi-pixel shaded foliage/stems.
+    // Phase 6: Non-cascading Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (band pixels ONLY).
+    // Marks dust in-place via `state[i] = STATE_HOLE_VISITED` (0 extra bytes allocated even at 36 MP)
+    // before zeroing `out_alpha` in pass 2 so raster-order writes never chain-react across foliage.
     let shield_active = shield.is_active();
     let max_dust_step = preset.choke_steps.saturating_add(2);
-    let mut dust_to_zero: Vec<u32> = Vec::new();
-    for_each_band_node(band_nodes_opt, state, |idx_u32| {
-        let i = idx_u32 as usize;
-        let a = out_alpha[i];
-        if a == 0 || a >= 110 || band_step_of(state[i]) > max_dust_step {
-            return;
+    let mut any_dust = false;
+    if let Some(nodes) = band_nodes_opt {
+        for &idx_u32 in nodes {
+            let i = idx_u32 as usize;
+            let a = out_alpha[i];
+            if a == 0 || a >= 110 || band_step_of(state[i]) > max_dust_step {
+                continue;
+            }
+            let y = i / width;
+            let x = i - y * width;
+            if shield_active && coarse_alpha[i] >= 120 && shield.in_dilated_zone(x, y) {
+                continue;
+            }
+            let touches_zero = (y > 0 && out_alpha[i - width] == 0)
+                || (y + 1 < height && out_alpha[i + width] == 0)
+                || (x > 0 && out_alpha[i - 1] == 0)
+                || (x + 1 < width && out_alpha[i + 1] == 0);
+            if !touches_zero {
+                continue;
+            }
+            let has_solid_neighbor = (y > 0 && out_alpha[i - width] >= 165)
+                || (y + 1 < height && out_alpha[i + width] >= 165)
+                || (x > 0 && out_alpha[i - 1] >= 165)
+                || (x + 1 < width && out_alpha[i + 1] >= 165);
+            if !has_solid_neighbor {
+                state[i] = STATE_HOLE_VISITED;
+                any_dust = true;
+            }
         }
-        let y = i / width;
-        let x = i - y * width;
-        if shield_active && coarse_alpha[i] >= 120 && shield.in_dilated_zone(x, y) {
-            return;
+        if any_dust {
+            for &idx_u32 in nodes {
+                let i = idx_u32 as usize;
+                if state[i] == STATE_HOLE_VISITED {
+                    out_alpha[i] = 0;
+                    out_px[i] = [0, 0, 0, 0];
+                }
+            }
         }
-        let touches_zero = (y > 0 && out_alpha[i - width] == 0)
-            || (y + 1 < height && out_alpha[i + width] == 0)
-            || (x > 0 && out_alpha[i - 1] == 0)
-            || (x + 1 < width && out_alpha[i + 1] == 0);
-        if !touches_zero {
-            return;
+    } else {
+        for i in 0..n {
+            let st = state[i];
+            if !is_band_or_wall(st) {
+                continue;
+            }
+            let a = out_alpha[i];
+            if a == 0 || a >= 110 || band_step_of(st) > max_dust_step {
+                continue;
+            }
+            let y = i / width;
+            let x = i - y * width;
+            if shield_active && coarse_alpha[i] >= 120 && shield.in_dilated_zone(x, y) {
+                continue;
+            }
+            let touches_zero = (y > 0 && out_alpha[i - width] == 0)
+                || (y + 1 < height && out_alpha[i + width] == 0)
+                || (x > 0 && out_alpha[i - 1] == 0)
+                || (x + 1 < width && out_alpha[i + 1] == 0);
+            if !touches_zero {
+                continue;
+            }
+            let has_solid_neighbor = (y > 0 && out_alpha[i - width] >= 165)
+                || (y + 1 < height && out_alpha[i + width] >= 165)
+                || (x > 0 && out_alpha[i - 1] >= 165)
+                || (x + 1 < width && out_alpha[i + 1] >= 165);
+            if !has_solid_neighbor {
+                state[i] = STATE_HOLE_VISITED;
+                any_dust = true;
+            }
         }
-        let has_solid_neighbor = (y > 0 && out_alpha[i - width] >= 165)
-            || (y + 1 < height && out_alpha[i + width] >= 165)
-            || (x > 0 && out_alpha[i - 1] >= 165)
-            || (x + 1 < width && out_alpha[i + 1] >= 165);
-        if !has_solid_neighbor {
-            dust_to_zero.push(idx_u32);
+        if any_dust {
+            for (i, &st) in state.iter().enumerate() {
+                if st == STATE_HOLE_VISITED {
+                    out_alpha[i] = 0;
+                    out_px[i] = [0, 0, 0, 0];
+                }
+            }
         }
-    });
-    for idx_u32 in dust_to_zero {
-        let i = idx_u32 as usize;
-        out_alpha[i] = 0;
-        out_px[i] = [0, 0, 0, 0];
     }
 
     out_alpha

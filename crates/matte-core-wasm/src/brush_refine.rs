@@ -117,9 +117,9 @@ fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
     if dx_b * ux + dy_b * uy <= 0.0 {
         return dx_b * dx_b + dy_b * dy_b;
     }
-    // Perpendicular distance to the line segment (avoids catastrophic cancellation in `ax + t * vx`
-    // when segment endpoints are far outside the image, e.g. [-1e30, 8] -> [1e30, 8]).
-    let perp = dx_a * uy - dy_a * ux;
+    // Split `(px * uy - py * ux)` from `(ax * vy - ay * vx) / len` to eliminate catastrophic
+    // cancellation even on extreme diagonal coordinates like `[-1e38, -1e38] -> [1e38, 1e38]`.
+    let perp = (px * uy - py * ux) - (ax * vy - ay * vx) / len;
     perp * perp
 }
 
@@ -390,10 +390,10 @@ impl BrushSessionCore {
 
         self.push_undo_roi(rx0, ry0, rw, rh);
 
-        // Rasterize polyline capsule falloff weights using per-segment AABB culling
+        // Rasterize polyline capsule falloff weights as compact `u8` (4x lower RAM on 6K strokes)
         let r_f64 = f64::from(r);
         let r_sq = r_f64 * r_f64;
-        let mut strength = vec![0.0f32; rw * rh];
+        let mut strength = vec![0u8; rw * rh];
         let rx0_f = rx0 as f64;
         let ry0_f = ry0 as f64;
         let rx1_f = rx1 as f64;
@@ -422,9 +422,10 @@ impl BrushSessionCore {
                     let dsq = dx0 * dx0 + dy0 * dy0;
                     if dsq < r_sq {
                         let w = smoothstep_falloff(dsq.sqrt() as f32, inner, r);
+                        let w_u8 = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         let slot = &mut s_row[x - rx0];
-                        if w > *slot {
-                            *slot = w;
+                        if w_u8 > *slot {
+                            *slot = w_u8;
                         }
                     }
                 }
@@ -457,15 +458,16 @@ impl BrushSessionCore {
                     let s_row = &mut strength[dy * rw..(dy + 1) * rw];
                     for x in sx0..sx1 {
                         let slot = &mut s_row[x - rx0];
-                        if *slot >= 1.0 {
+                        if *slot == 255 {
                             continue;
                         }
                         let px = x as f64 + 0.5;
                         let dsq = dist_sq_to_segment(px, py, ax, ay, bx, by);
                         if dsq < r_sq {
                             let w = smoothstep_falloff(dsq.sqrt() as f32, inner, r);
-                            if w > *slot {
-                                *slot = w;
+                            let w_u8 = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            if w_u8 > *slot {
+                                *slot = w_u8;
                             }
                         }
                     }
@@ -473,6 +475,7 @@ impl BrushSessionCore {
             }
         }
 
+        const INV255: f32 = 1.0 / 255.0;
         match mode {
             BrushMode::Keep => {
                 let orig_px: &[[u8; 4]] = bytemuck::cast_slice(&self.orig_rgba);
@@ -480,17 +483,34 @@ impl BrushSessionCore {
                 for dy in 0..rh {
                     let g_row = (ry0 + dy) * self.width + rx0;
                     let s_row = &strength[dy * rw..(dy + 1) * rw];
-                    for (dx, &w) in s_row.iter().enumerate() {
-                        if !w.is_finite() || w <= 0.0 {
+                    for (dx, &w_u8) in s_row.iter().enumerate() {
+                        if w_u8 == 0 {
                             continue;
                         }
+                        let w = f32::from(w_u8) * INV255;
                         let gi = g_row + dx;
-                        let old_a = f32::from(self.alpha[gi]);
+                        let old_a_u8 = self.alpha[gi];
+                        let old_a = f32::from(old_a_u8);
                         let new_a = (old_a + (255.0 - old_a) * w + 0.5).clamp(0.0, 255.0) as u8;
                         self.alpha[gi] = new_a;
-                        // Restore exact original RGB pixels when keeping foreground
                         let [or, og, ob, _] = orig_px[gi];
-                        work_px[gi] = [or, og, ob, new_a];
+                        if old_a_u8 == 0 || w_u8 == 255 {
+                            work_px[gi] = [or, og, ob, new_a];
+                        } else {
+                            // Smoothly blend toward original RGB on feathered edges so soft Keep
+                            // strokes never stamp raw green-screen spill onto decontaminated hair.
+                            let [wr, wg, wb, _] = work_px[gi];
+                            let inv_w = 1.0 - w;
+                            work_px[gi] = [
+                                (f32::from(wr) * inv_w + f32::from(or) * w + 0.5).clamp(0.0, 255.0)
+                                    as u8,
+                                (f32::from(wg) * inv_w + f32::from(og) * w + 0.5).clamp(0.0, 255.0)
+                                    as u8,
+                                (f32::from(wb) * inv_w + f32::from(ob) * w + 0.5).clamp(0.0, 255.0)
+                                    as u8,
+                                new_a,
+                            ];
+                        }
                     }
                 }
             }
@@ -499,10 +519,11 @@ impl BrushSessionCore {
                 for dy in 0..rh {
                     let g_row = (ry0 + dy) * self.width + rx0;
                     let s_row = &strength[dy * rw..(dy + 1) * rw];
-                    for (dx, &w) in s_row.iter().enumerate() {
-                        if !w.is_finite() || w <= 0.0 {
+                    for (dx, &w_u8) in s_row.iter().enumerate() {
+                        if w_u8 == 0 {
                             continue;
                         }
+                        let w = f32::from(w_u8) * INV255;
                         let gi = g_row + dx;
                         let old_a = f32::from(self.alpha[gi]);
                         let new_a = (old_a * (1.0 - w) + 0.5).clamp(0.0, 255.0) as u8;
@@ -516,79 +537,49 @@ impl BrushSessionCore {
                 }
             }
             BrushMode::SmartEdge => {
-                // Extract compact ROI buffers from original image & current matte
-                let mut roi_orig = vec![0u8; rw * rh * 4];
-                let mut roi_alpha = vec![0u8; rw * rh];
-                let mut roi_trimap = vec![TRIMAP_UNKNOWN; rw * rh];
+                const SMART_EDGE_TILE_MAX_PX: usize = 2_000_000;
+                const SMART_EDGE_TILE_SIDE: usize = 1024;
+                const SMART_EDGE_TILE_HALO: usize = 32;
 
-                for dy in 0..rh {
-                    let g_idx = (ry0 + dy) * self.width + rx0;
-                    let r_idx = dy * rw;
-                    roi_orig[r_idx * 4..(r_idx + rw) * 4]
-                        .copy_from_slice(&self.orig_rgba[g_idx * 4..(g_idx + rw) * 4]);
-                    roi_alpha[r_idx..r_idx + rw].copy_from_slice(&self.alpha[g_idx..g_idx + rw]);
-
-                    for dx in 0..rw {
-                        let li = r_idx + dx;
-                        if strength[li] > 0.05 {
-                            roi_trimap[li] = TRIMAP_UNKNOWN;
-                        } else {
-                            let a = roi_alpha[li];
-                            roi_trimap[li] = if a >= 245 {
-                                TRIMAP_FG
-                            } else if a <= 10 {
-                                TRIMAP_BG
-                            } else {
-                                TRIMAP_UNKNOWN
-                            };
+                if rw.saturating_mul(rh) <= SMART_EDGE_TILE_MAX_PX {
+                    self.apply_smart_edge_tile(rx0, ry0, rw, rh, rx0, ry0, rw, &strength, r, 0);
+                } else {
+                    // Tile oversized SmartEdge ROIs (e.g. diagonal 6K stroke) in 1024x1024 chunks
+                    // with 32px context halo, skipping off-stroke tiles so peak temp RAM stays ~12 MiB.
+                    let mut ty = ry0;
+                    while ty < ry1 {
+                        let ty_end = (ty + SMART_EDGE_TILE_SIDE).min(ry1);
+                        let mut tx = rx0;
+                        while tx < rx1 {
+                            let tx_end = (tx + SMART_EDGE_TILE_SIDE).min(rx1);
+                            let mut tile_active = false;
+                            for y in ty..ty_end {
+                                let row_off = (y - ry0) * rw;
+                                if strength[row_off + (tx - rx0)..row_off + (tx_end - rx0)]
+                                    .iter()
+                                    .any(|&v| v > 0)
+                                {
+                                    tile_active = true;
+                                    break;
+                                }
+                            }
+                            if tile_active {
+                                self.apply_smart_edge_tile(
+                                    tx,
+                                    ty,
+                                    tx_end - tx,
+                                    ty_end - ty,
+                                    rx0,
+                                    ry0,
+                                    rw,
+                                    &strength,
+                                    r,
+                                    SMART_EDGE_TILE_HALO,
+                                );
+                            }
+                            tx = tx_end;
                         }
-                    }
-                }
-
-                let trimap_r = (r * 0.7).round().clamp(8.0, 28.0) as u32;
-                let mut gf_cfg = GuidedFilterConfig::for_dimensions(rw, rh, trimap_r);
-                gf_cfg.eps = 2e-4;
-                if rw * rh > 350_000 {
-                    gf_cfg.subsample = gf_cfg.subsample.max(2);
-                }
-                let guided_alpha =
-                    trimap_guided_filter(&roi_orig, &roi_alpha, &roi_trimap, rw, rh, gf_cfg);
-
-                // Smoothly blend refined alpha strictly within brushed region
-                let mut blended_alpha = roi_alpha;
-                for i in 0..(rw * rh) {
-                    let w = strength[i];
-                    if w.is_finite() && w > 0.0 {
-                        let old_a = f32::from(blended_alpha[i]);
-                        let new_a = f32::from(guided_alpha[i]);
-                        blended_alpha[i] =
-                            (old_a * (1.0 - w) + new_a * w + 0.5).clamp(0.0, 255.0) as u8;
-                    }
-                }
-
-                // Local foreground color decontamination on the Dirty ROI
-                let mut roi_decontam = roi_orig;
-                decontaminate_foreground_in_place(
-                    &mut roi_decontam,
-                    &blended_alpha,
-                    rw,
-                    rh,
-                    DecontaminationConfig::default(),
-                );
-
-                let roi_px: &[[u8; 4]] = bytemuck::cast_slice(&roi_decontam);
-                let work_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut self.work_rgba);
-                for dy in 0..rh {
-                    let g_row = (ry0 + dy) * self.width + rx0;
-                    let r_row = dy * rw;
-                    for dx in 0..rw {
-                        let li = r_row + dx;
-                        if !strength[li].is_finite() || strength[li] <= 0.0 {
-                            continue;
-                        }
-                        let gi = g_row + dx;
-                        self.alpha[gi] = blended_alpha[li];
-                        work_px[gi] = roi_px[li];
+                        ty = ty_end;
                     }
                 }
             }
@@ -602,6 +593,166 @@ impl BrushSessionCore {
             height: rh as u32,
             rgba: patch_rgba,
         })
+    }
+
+    /// Executes Trimap Guided Filter + seed-guarded Decontamination on one SmartEdge tile,
+    /// writing back only pixels inside `(tx0..tx0+tw, ty0..ty0+th)` with smooth `w`-blended RGB.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_smart_edge_tile(
+        &mut self,
+        tx0: usize,
+        ty0: usize,
+        tw: usize,
+        th: usize,
+        rx0: usize,
+        ry0: usize,
+        rw: usize,
+        strength: &[u8],
+        radius: f32,
+        halo: usize,
+    ) {
+        const INV255: f32 = 1.0 / 255.0;
+        let px0 = tx0.saturating_sub(halo);
+        let py0 = ty0.saturating_sub(halo);
+        let px1 = (tx0 + tw + halo).min(self.width);
+        let py1 = (ty0 + th + halo).min(self.height);
+        let pw = px1 - px0;
+        let ph = py1 - py0;
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let rx1 = rx0 + rw;
+        let ry1 = ry0 + (strength.len() / rw);
+
+        let mut roi_orig = vec![0u8; pw * ph * 4];
+        let mut roi_alpha = vec![0u8; pw * ph];
+        let mut roi_trimap = vec![TRIMAP_UNKNOWN; pw * ph];
+
+        for dy in 0..ph {
+            let gy = py0 + dy;
+            let g_idx = gy * self.width + px0;
+            let r_idx = dy * pw;
+            roi_orig[r_idx * 4..(r_idx + pw) * 4]
+                .copy_from_slice(&self.orig_rgba[g_idx * 4..(g_idx + pw) * 4]);
+            roi_alpha[r_idx..r_idx + pw].copy_from_slice(&self.alpha[g_idx..g_idx + pw]);
+
+            let in_y = gy >= ry0 && gy < ry1;
+            for dx in 0..pw {
+                let gx = px0 + dx;
+                let li = r_idx + dx;
+                let w_u8 = if in_y && gx >= rx0 && gx < rx1 {
+                    strength[(gy - ry0) * rw + (gx - rx0)]
+                } else {
+                    0
+                };
+                if w_u8 > 13 {
+                    roi_trimap[li] = TRIMAP_UNKNOWN;
+                } else {
+                    let a = roi_alpha[li];
+                    roi_trimap[li] = if a >= 245 {
+                        TRIMAP_FG
+                    } else if a <= 10 {
+                        TRIMAP_BG
+                    } else {
+                        TRIMAP_UNKNOWN
+                    };
+                }
+            }
+        }
+
+        let trimap_r = (radius * 0.7).round().clamp(8.0, 28.0) as u32;
+        let mut gf_cfg = GuidedFilterConfig::for_dimensions(pw, ph, trimap_r);
+        gf_cfg.eps = 2e-4;
+        if pw * ph > 350_000 {
+            gf_cfg.subsample = gf_cfg.subsample.max(2);
+        }
+        let guided_alpha =
+            trimap_guided_filter(&roi_orig, &roi_alpha, &roi_trimap, pw, ph, gf_cfg);
+
+        // Smoothly blend refined alpha strictly within brushed pixels & verify FG/BG seed coverage
+        let mut blended_alpha = roi_alpha;
+        let mut has_fg_seed = false;
+        let mut has_bg_seed = false;
+        for dy in 0..ph {
+            let gy = py0 + dy;
+            let in_y = gy >= ry0 && gy < ry1;
+            let r_idx = dy * pw;
+            for dx in 0..pw {
+                let gx = px0 + dx;
+                let li = r_idx + dx;
+                let w_u8 = if in_y && gx >= rx0 && gx < rx1 {
+                    strength[(gy - ry0) * rw + (gx - rx0)]
+                } else {
+                    0
+                };
+                if w_u8 > 0 {
+                    let w = f32::from(w_u8) * INV255;
+                    let old_a = f32::from(blended_alpha[li]);
+                    let new_a = f32::from(guided_alpha[li]);
+                    blended_alpha[li] =
+                        (old_a * (1.0 - w) + new_a * w + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                let a = blended_alpha[li];
+                if a >= 230 {
+                    has_fg_seed = true;
+                } else if a <= 13 {
+                    has_bg_seed = true;
+                }
+            }
+        }
+
+        // Only run local decontamination when the ROI has BOTH solid FG and BG seeds;
+        // prevents stamping `[128,128,128]` neutral gray fallback onto uniform translucent veils/hair.
+        let run_decontam = has_fg_seed && has_bg_seed;
+        let mut roi_decontam = roi_orig;
+        if run_decontam {
+            decontaminate_foreground_in_place(
+                &mut roi_decontam,
+                &blended_alpha,
+                pw,
+                ph,
+                DecontaminationConfig::default(),
+            );
+        }
+
+        let roi_px: &[[u8; 4]] = bytemuck::cast_slice(&roi_decontam);
+        let work_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut self.work_rgba);
+        for gy in ty0..(ty0 + th) {
+            let g_row = gy * self.width;
+            let r_row = (gy - py0) * pw;
+            let s_row = (gy - ry0) * rw;
+            for gx in tx0..(tx0 + tw) {
+                let w_u8 = strength[s_row + (gx - rx0)];
+                if w_u8 == 0 {
+                    continue;
+                }
+                let li = r_row + (gx - px0);
+                let gi = g_row + gx;
+                let old_a_u8 = self.alpha[gi];
+                let new_a = blended_alpha[li];
+                self.alpha[gi] = new_a;
+                if new_a == 0 {
+                    work_px[gi] = [0, 0, 0, 0];
+                } else if !run_decontam && old_a_u8 > 0 {
+                    // Preserve existing decontaminated RGB on seedless translucent ROIs
+                    work_px[gi][3] = new_a;
+                } else if old_a_u8 == 0 || w_u8 == 255 {
+                    let [rr, rg, rb, _] = roi_px[li];
+                    work_px[gi] = [rr, rg, rb, new_a];
+                } else {
+                    let w = f32::from(w_u8) * INV255;
+                    let inv_w = 1.0 - w;
+                    let [wr, wg, wb, _] = work_px[gi];
+                    let [rr, rg, rb, _] = roi_px[li];
+                    work_px[gi] = [
+                        (f32::from(wr) * inv_w + f32::from(rr) * w + 0.5).clamp(0.0, 255.0) as u8,
+                        (f32::from(wg) * inv_w + f32::from(rg) * w + 0.5).clamp(0.0, 255.0) as u8,
+                        (f32::from(wb) * inv_w + f32::from(rb) * w + 0.5).clamp(0.0, 255.0) as u8,
+                        new_a,
+                    ];
+                }
+            }
+        }
     }
 
     /// Reverts the most recent brush stroke in O(ROI) time (< 2ms).
@@ -816,6 +967,70 @@ mod tests {
         assert!(session.undo_bytes() > 0 && session.undo_bytes() <= MAX_UNDO_BYTES);
         assert!(session.undo().is_some());
         assert_eq!(session.alpha()[48 * w + 30], 255);
+
+        // 5) Extreme diagonal [-1e38, -1e38] -> [1e38, 1e38] must ONLY affect pixels near x == y,
+        //    never painting distant corner (60, 4) due to f64 cancellation!
+        let mut diag_session = BrushSessionCore::new(
+            vec![200u8; w * h * 4],
+            vec![0u8; w * h * 4],
+            vec![0u8; w * h],
+            w,
+            h,
+        )
+        .expect("diag session");
+        let _ = diag_session.apply_stroke(&[-1e38, -1e38, 1e38, 1e38], 4.0, BrushMode::Keep, 0.8);
+        assert_eq!(
+            diag_session.alpha()[32 * w + 32],
+            255,
+            "pixel on diagonal y==x must be painted"
+        );
+        assert_eq!(
+            diag_session.alpha()[4 * w + 60],
+            0,
+            "far off-diagonal pixel must stay untouched on +-1e38 diagonal stroke"
+        );
+    }
+
+    #[test]
+    fn keep_blends_feathered_rgb_smoothly_and_smart_edge_guards_seedless_translucent_veil() {
+        let w = 64usize;
+        let h = 64usize;
+        // 1) Decontaminated white hair [245,245,245,120] whose original had green-screen spill [30,220,30,255]
+        let mut orig = vec![0u8; w * h * 4];
+        let mut work = vec![0u8; w * h * 4];
+        let alpha = vec![120u8; w * h];
+        for i in 0..(w * h) {
+            orig[i * 4..i * 4 + 4].copy_from_slice(&[30, 220, 30, 255]);
+            work[i * 4..i * 4 + 4].copy_from_slice(&[245, 245, 245, 120]);
+        }
+        let mut session = BrushSessionCore::new(orig, work, alpha, w, h).expect("session");
+        // Soft Keep brush centered at (32, 32), radius 12, hardness 0.2 -> feather rim at x=42 has small w
+        let _ = session.apply_stroke(&[32.0, 32.0], 12.0, BrushMode::Keep, 0.2);
+        let feather_i = (32 * w + 42) * 4;
+        assert!(
+            session.work_rgba()[feather_i] >= 180,
+            "soft Keep feather edge must blend RGB smoothly instead of stamping raw green spill: {:?}",
+            &session.work_rgba()[feather_i..feather_i + 4]
+        );
+
+        // 2) SmartEdge on uniform translucent pink veil [235,140,180,128] (no FG>=230 or BG<=13 seeds)
+        //    must NOT stamp [128,128,128] neutral fallback gray onto the veil!
+        let mut veil_orig = vec![0u8; w * h * 4];
+        let mut veil_work = vec![0u8; w * h * 4];
+        let veil_alpha = vec![128u8; w * h];
+        for i in 0..(w * h) {
+            veil_orig[i * 4..i * 4 + 4].copy_from_slice(&[235, 140, 180, 255]);
+            veil_work[i * 4..i * 4 + 4].copy_from_slice(&[235, 140, 180, 128]);
+        }
+        let mut veil_session =
+            BrushSessionCore::new(veil_orig, veil_work, veil_alpha, w, h).expect("veil session");
+        let _ = veil_session.apply_stroke(&[32.0, 32.0], 10.0, BrushMode::SmartEdge, 0.7);
+        let vi = (32 * w + 32) * 4;
+        assert!(
+            veil_session.work_rgba()[vi] >= 220,
+            "SmartEdge on seedless translucent veil must preserve veil RGB, not stamp gray [128]: {:?}",
+            &veil_session.work_rgba()[vi..vi + 4]
+        );
     }
 
     #[test]

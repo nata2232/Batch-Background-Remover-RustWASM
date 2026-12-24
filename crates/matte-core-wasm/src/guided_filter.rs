@@ -386,6 +386,7 @@ pub fn trimap_guided_filter(
     let mut ag = vec![0.0f32; sn];
     let mut ab = vec![0.0f32; sn];
     let mut b_coef = vec![0.0f32; sn];
+    let det_min = (f64::from(eps).powi(3) * 0.25).max(1e-18);
 
     for i in 0..sn {
         let rr = f64::from(var_rr[i]);
@@ -395,7 +396,8 @@ pub fn trimap_guided_filter(
         let gb = f64::from(var_gb[i]);
         let bb = f64::from(var_bb[i]);
 
-        // Cofactors of symmetric 3x3 covariance matrix solved in f64; require strictly positive det
+        // Cofactors of symmetric 3x3 covariance matrix solved in f64; scale floor with eps^3
+        // so low-contrast neutral edges (e.g. [245] vs [230] at eps=2e-4) never collapse to a=0.
         let c00 = gg * bb - gb * gb;
         let c01 = gb * rb - rg * bb;
         let c02 = rg * gb - gg * rb;
@@ -404,7 +406,7 @@ pub fn trimap_guided_filter(
         let c22 = rr * gg - rg * rg;
 
         let det = rr * c00 + rg * c01 + rb * c02;
-        let inv_det = if det > 1e-10 { 1.0 / det } else { 0.0 };
+        let inv_det = if det > det_min { 1.0 / det } else { 0.0 };
 
         let crp = f64::from(cov_rp[i]);
         let cgp = f64::from(cov_gp[i]);
@@ -646,6 +648,49 @@ mod tests {
             dst[8 * bw + 400].abs() < 1e-6,
             "f64 box_mean must not drift on zero tail: {}",
             dst[8 * bw + 400]
+        );
+    }
+
+    #[test]
+    fn preserves_low_contrast_neutral_step_edge_without_det_floor_collapse() {
+        // Low-contrast step [245,245,245] vs [230,230,230] with eps=2e-4 has det ~ 1e-11 < 1e-10;
+        // scaling det_min with eps^3 must preserve a crisp guided edge instead of box-blurring.
+        let w = 48usize;
+        let h = 48usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut coarse = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if x < 24 {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[245, 245, 245, 255]);
+                    coarse[idx] = 255;
+                } else {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[230, 230, 230, 255]);
+                    coarse[idx] = 0;
+                }
+            }
+        }
+        let trimap = vec![crate::trimap_band::TRIMAP_UNKNOWN; w * h];
+        let refined = trimap_guided_filter(
+            &rgba,
+            &coarse,
+            &trimap,
+            w,
+            h,
+            GuidedFilterConfig {
+                radius: 6,
+                eps: 2e-4,
+                subsample: 1,
+            },
+        );
+        // Right across the step edge (x=23 vs x=24), guided filter must maintain strong contrast
+        // instead of collapsing to a=0 box blur (~135 vs ~120).
+        let left_edge = refined[24 * w + 23];
+        let right_edge = refined[24 * w + 24];
+        assert!(
+            left_edge >= 210 && right_edge <= 45,
+            "low-contrast neutral step must stay crisp (got left={left_edge}, right={right_edge})"
         );
     }
 }

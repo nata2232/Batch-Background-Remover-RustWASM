@@ -927,6 +927,232 @@ fn preserves_thin_botanical_stems_ray_overshoot_and_dark_bg_ink_crevices() {
 }
 
 #[test]
+fn hardens_ray_overshoot_wall_ramp_ai_shield_barrier_and_scale_invariant_crevices() {
+    // 1) Faint 11.8% gray fringe [225,225,225] around [234,234,234] on #FFF under Strong
+    //    must NOT be locked to alpha=255 by step-1 ray overshoot.
+    {
+        let w = 128usize;
+        let h = 128usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        let coarse_ai = vec![0u8; w * h];
+        for y in 32..96 {
+            for x in 32..96 {
+                let rim = x == 32 || x == 95 || y == 32 || y == 95;
+                let c = if rim { 225u8 } else { 234u8 };
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let profile = analyze_border_background(&rgba, w, h);
+        let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.35,
+                remove_all_interior_holes: false,
+            },
+        );
+        assert_eq!(
+            out_alpha[64 * w + 32],
+            0,
+            "11.8% gray fringe [225] on #FFF under Strong must be erased, got {}",
+            out_alpha[64 * w + 32]
+        );
+    }
+
+    // 2) Saturated red 5px anti-aliased ramp on #FFF must unmix smoothly (never stall at nd=2)
+    {
+        let w = 128usize;
+        let h = 128usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        let mut coarse_ai = vec![0u8; w * h];
+        let ramp = [204u8, 153, 102, 51, 0];
+        for y in 24..104 {
+            for x in 24..104 {
+                let dist = (x - 24).min(103 - x).min(y - 24).min(103 - y);
+                let gb = if dist < ramp.len() { ramp[dist] } else { 0 };
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[255, gb, gb, 255]);
+                coarse_ai[y * w + x] = 255;
+            }
+        }
+        let profile = analyze_border_background(&rgba, w, h);
+        let (out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.35,
+                remove_all_interior_holes: false,
+            },
+        );
+        // nd=3 (`[255,102,102]`, 60% red) must be unmixed to pure red `[255,0,0]` with alpha < 200
+        let nd3 = 64 * w + 26;
+        assert!(
+            out_alpha[nd3] < 200,
+            "60% saturated red ramp at nd=3 must NOT lock to opaque 255, got {}",
+            out_alpha[nd3]
+        );
+        assert!(
+            out_rgba[nd3 * 4 + 1] <= 8 && out_rgba[nd3 * 4 + 2] <= 8,
+            "nd=3 ramp pixel must defringe to pure red, got {:?}",
+            &out_rgba[nd3 * 4..nd3 * 4 + 4]
+        );
+    }
+
+    // 3) AiToneShield protects same-hue colored subject on colored BG & never jumps black outline
+    {
+        let w = 256usize;
+        let h = 256usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut coarse_ai = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[25, 85, 195, 255]);
+                if (64..192).contains(&x) && (64..192).contains(&y) {
+                    coarse_ai[y * w + x] = 255;
+                    if x < 128 {
+                        rgba[i..i + 4].copy_from_slice(&[27, 88, 198, 255]);
+                    } else {
+                        rgba[i..i + 4].copy_from_slice(&[60, 125, 230, 255]);
+                    }
+                }
+            }
+        }
+        let profile = analyze_border_background(&rgba, w, h);
+        let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.35,
+                remove_all_interior_holes: false,
+            },
+        );
+        assert_eq!(out_alpha[10 * w + 10], 0, "colored exterior BG must be removed");
+        assert_eq!(
+            out_alpha[128 * w + 96],
+            255,
+            "same-hue blue subject close to blue BG must be protected by AiToneShield"
+        );
+    }
+
+    // 4) AiToneShield barrier dilation NEVER jumps a 10px black outline at 2K into trapped white hole
+    {
+        let w = 1024usize;
+        let h = 1024usize;
+        let mut rgba = vec![255u8; w * h * 4];
+        let mut coarse_ai = vec![0u8; w * h];
+        for y in 200..800 {
+            for x in 200..800 {
+                coarse_ai[y * w + x] = 255;
+            }
+        }
+        for y in 250..750 {
+            for x in 225..450 {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[205, 205, 205, 255]);
+            }
+            for x in 452..700 {
+                let i = (y * w + x) * 4;
+                let in_hole = (467..500).contains(&x) && (400..600).contains(&y);
+                let on_border = !(460..692).contains(&x)
+                    || !(258..742).contains(&y)
+                    || ((462..505).contains(&x) && (395..605).contains(&y) && !in_hole);
+                if on_border {
+                    rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                } else if !in_hole {
+                    rgba[i..i + 4].copy_from_slice(&[92, 155, 78, 255]);
+                }
+            }
+        }
+        let profile = analyze_border_background(&rgba, w, h);
+        let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.7,
+                remove_all_interior_holes: true,
+            },
+        );
+        assert_eq!(out_alpha[500 * w + 350], 255, "gray body must stay protected");
+        assert_eq!(
+            out_alpha[500 * w + 480],
+            0,
+            "trapped white hole across black outline must be cut when holes=ON"
+        );
+    }
+
+    // 5) Scale-invariant dark-BG counter vs ink-groove guard across 1x (1024x256, scale=1) and 2x (2048x512, scale=2)
+    for &(w, h, s) in &[(1024usize, 256usize, 1usize), (2048usize, 512usize, 2usize)] {
+        let mut rgba = vec![0u8; w * h * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let coarse_ai = vec![0u8; w * h];
+        // Compact 4*s x 4*s letter counter (must CUT at both 1x and 2x)
+        let pad = 12 * s;
+        let sq = 4 * s;
+        for y in (40 * s)..(40 * s + sq + pad * 2) {
+            for x in (40 * s)..(40 * s + sq + pad * 2) {
+                let in_hole = (40 * s + pad..40 * s + pad + sq).contains(&x)
+                    && (40 * s + pad..40 * s + pad + sq).contains(&y);
+                if !in_hole {
+                    let i = (y * w + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[190, 180, 150, 255]);
+                }
+            }
+        }
+        // Elongated 2*s x 24*s ink groove (must KEEP at both 1x and 2x)
+        for y in (120 * s)..(150 * s) {
+            for x in (40 * s)..(100 * s) {
+                let in_groove =
+                    (134 * s..136 * s).contains(&y) && (50 * s..74 * s).contains(&x);
+                if !in_groove {
+                    let i = (y * w + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[140, 80, 60, 255]);
+                }
+            }
+        }
+        let profile = analyze_border_background(&rgba, w, h);
+        let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+            &rgba,
+            &coarse_ai,
+            w,
+            h,
+            profile,
+            SolidBgConfig {
+                tolerance: 1.35,
+                remove_all_interior_holes: false,
+            },
+        );
+        let cx = 40 * s + pad + sq / 2;
+        let cy = 40 * s + pad + sq / 2;
+        assert_eq!(
+            out_alpha[cy * w + cx],
+            0,
+            "compact 4x4*scale letter counter must cut at scale={s}"
+        );
+        assert_eq!(
+            out_alpha[(135 * s) * w + (62 * s)],
+            255,
+            "narrow 2x24*scale ink groove must stay sealed at scale={s}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

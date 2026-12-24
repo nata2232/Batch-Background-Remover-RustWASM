@@ -520,3 +520,58 @@ fn studio_photo_ai_single_pass_hair_rgb_fidelity_and_lz4_bomb_fallback() {
     assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
     assert!(jpg.ends_with(&[0xFF, 0xD9]));
 }
+
+#[test]
+fn transparent_input_png_never_resurrects_hidden_rgb_or_erases_black_logo() {
+    let w = 64usize;
+    let h = 64usize;
+    // Black logo [0,0,0,255] over transparent canvas with hidden neon-magenta RGB [255,0,255,0]
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut mask = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if (20..44).contains(&x) && (20..44).contains(&y) {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                mask[y * w + x] = 1.0;
+            } else {
+                // Hidden garbage RGB under alpha == 0, with AI falsely predicting 1.0 near border
+                rgba[i..i + 4].copy_from_slice(&[255, 0, 255, 0]);
+                if (16..48).contains(&x) && (16..48).contains(&y) {
+                    mask[y * w + x] = 1.0;
+                }
+            }
+        }
+    }
+
+    for mode in [MattingMode::SolidGraphic, MattingMode::PhotoAi, MattingMode::Auto] {
+        let mut out = run_optical_matte_pipeline_with_mode(
+            &rgba,
+            w as u32,
+            h as u32,
+            &mask,
+            w as u32,
+            h as u32,
+            64,
+            mode,
+            default_auto_cfg(),
+        )
+        .expect("transparent PNG pipeline must succeed");
+        let (dec, _, _) =
+            decode_straight_rgba_png(&out.take_base_png()).expect("output PNG must decode");
+        // Hidden RGB under alpha==0 (even where AI predicted 1.0 at (18,32)) MUST stay alpha==0
+        let hidden_i = (32 * w + 18) * 4;
+        assert_eq!(
+            &dec[hidden_i..hidden_i + 4],
+            &[0, 0, 0, 0],
+            "mode={mode:?} must never resurrect hidden RGB under input alpha==0"
+        );
+        // Black logo interior at (32,32) MUST stay opaque black
+        let logo_i = (32 * w + 32) * 4;
+        assert_eq!(
+            dec[logo_i + 3],
+            255,
+            "mode={mode:?} must preserve opaque black logo on transparent PNG"
+        );
+    }
+}

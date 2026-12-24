@@ -85,17 +85,24 @@ pub fn upsample_mask_bilinear_u8(
 }
 
 /// Computes an exact `O(N)` separable sliding-window sum of a binary `0/1` image over
-/// a `(2r + 1) x (2r + 1)` clamped square kernel.
+/// a `(2*rx + 1) x (2*ry + 1)` clamped rectangular kernel.
 /// Used to execute exact binary morphological erosion (`sum == area`) and dilation (`sum > 0`)
-/// independent of radius `r`.
-fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) -> Vec<u32> {
+/// independent of radii `(rx, ry)`.
+fn box_sum_binary_u32_aniso(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    rx: usize,
+    ry: usize,
+) -> Vec<u32> {
     let Some(n) = width.checked_mul(height) else {
         return Vec::new();
     };
     if n == 0 || src.len() != n {
         return Vec::new();
     }
-    let r = radius;
+    let rx = rx.min(1024);
+    let ry = ry.min(1024);
     let mut horiz = vec![0u32; n];
 
     // 1. Horizontal sliding window (clamped borders)
@@ -103,15 +110,15 @@ fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) ->
         let row = &src[y * width..(y + 1) * width];
         let h_row = &mut horiz[y * width..(y + 1) * width];
 
-        let mut acc: u32 = u32::from(row[0]) * (r as u32 + 1);
-        for dx in 1..=r {
+        let mut acc: u32 = u32::from(row[0]) * (rx as u32 + 1);
+        for dx in 1..=rx {
             acc += u32::from(row[dx.min(width - 1)]);
         }
         h_row[0] = acc;
 
         for (x, h_cell) in h_row.iter_mut().enumerate().skip(1) {
-            let add_x = (x + r).min(width - 1);
-            let sub_x = x.saturating_sub(r + 1);
+            let add_x = (x + rx).min(width - 1);
+            let sub_x = x.saturating_sub(rx + 1);
             acc = acc + u32::from(row[add_x]) - u32::from(row[sub_x]);
             *h_cell = acc;
         }
@@ -123,9 +130,9 @@ fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) ->
 
     // Initialize row 0 sum
     for x in 0..width {
-        col_acc[x] = horiz[x] * (r as u32 + 1);
+        col_acc[x] = horiz[x] * (ry as u32 + 1);
     }
-    for dy in 1..=r {
+    for dy in 1..=ry {
         let row_idx = dy.min(height - 1) * width;
         let h_row = &horiz[row_idx..row_idx + width];
         for x in 0..width {
@@ -135,8 +142,8 @@ fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) ->
     out[..width].copy_from_slice(&col_acc);
 
     for y in 1..height {
-        let add_y = (y + r).min(height - 1) * width;
-        let sub_y = y.saturating_sub(r + 1) * width;
+        let add_y = (y + ry).min(height - 1) * width;
+        let sub_y = y.saturating_sub(ry + 1) * width;
         let add_row = &horiz[add_y..add_y + width];
         let sub_row = &horiz[sub_y..sub_y + width];
         let dst_row = &mut out[y * width..(y + 1) * width];
@@ -151,11 +158,15 @@ fn box_sum_binary_u32(src: &[u8], width: usize, height: usize, radius: usize) ->
     out
 }
 
-/// Builds an `O(N)` 3-region trimap from a coarse upsampled `u8` alpha mask:
-/// - `TRIMAP_FG` (`255`): definite foreground core (`erode(alpha >= 250)`)
-/// - `TRIMAP_BG` (`0`): definite background (`dilate(alpha > 5) == 0`)
-/// - `TRIMAP_UNKNOWN` (`128`): transition band where Guided Filter refines edges
-pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radius: u32) -> Vec<u8> {
+/// Builds an `O(N)` 3-region trimap from a coarse upsampled `u8` alpha mask with separate
+/// horizontal (`rx`) and vertical (`ry`) morphological radii (clamped to `<= 1024` against overflow).
+pub fn build_trimap_band_aniso(
+    coarse_alpha: &[u8],
+    width: usize,
+    height: usize,
+    rx: u32,
+    ry: u32,
+) -> Vec<u8> {
     let Some(n) = width.checked_mul(height) else {
         return Vec::new();
     };
@@ -163,9 +174,9 @@ pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radiu
         return Vec::new();
     }
 
-    let r = radius as usize;
-    let kernel_side = (2 * r + 1) as u32;
-    let kernel_area = kernel_side * kernel_side;
+    let rx = (rx as usize).min(1024);
+    let ry = (ry as usize).min(1024);
+    let kernel_area = (2 * rx as u32 + 1) * (2 * ry as u32 + 1);
 
     let mut fg_flags = vec![0u8; n];
     let mut non_bg_flags = vec![0u8; n];
@@ -177,8 +188,8 @@ pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radiu
         non_bg_flags[i] = u8::from(a >= 5);
     }
 
-    let fg_erode_sum = box_sum_binary_u32(&fg_flags, width, height, r);
-    let bg_dilate_sum = box_sum_binary_u32(&non_bg_flags, width, height, r);
+    let fg_erode_sum = box_sum_binary_u32_aniso(&fg_flags, width, height, rx, ry);
+    let bg_dilate_sum = box_sum_binary_u32_aniso(&non_bg_flags, width, height, rx, ry);
 
     let mut trimap = vec![TRIMAP_UNKNOWN; n];
     for i in 0..n {
@@ -192,10 +203,19 @@ pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radiu
     trimap
 }
 
+/// Builds an `O(N)` 3-region trimap from a coarse upsampled `u8` alpha mask:
+/// - `TRIMAP_FG` (`255`): definite foreground core (`erode(alpha >= 250)`)
+/// - `TRIMAP_BG` (`0`): definite background (`dilate(alpha > 5) == 0`)
+/// - `TRIMAP_UNKNOWN` (`128`): transition band where Guided Filter refines edges
+pub fn build_trimap_band(coarse_alpha: &[u8], width: usize, height: usize, radius: u32) -> Vec<u8> {
+    build_trimap_band_aniso(coarse_alpha, width, height, radius, radius)
+}
+
 /// Fast trimap construction for arbitrary resolution:
-/// Runs exact `O(N)` morphological erosion/dilation at coarse scale (`<= 1024px` long edge)
-/// and upsamples trimap labels to `(dst_w, dst_h)` — 12x faster and ~90 MB lower peak RAM at 12MP
-/// while preserving the exact `0.5%` transition band width.
+/// - When `dst_n <= mask_n` (small icons, banners & panoramas), resamples directly to `(dst_w, dst_h)`
+///   and runs exact full-resolution morphology so the transition band is never crushed by coarse clamping.
+/// - When `dst_n > mask_n`, runs anisotropic `(rx, ry)` morphology at coarse scale and upsamples
+///   trimap labels to `(dst_w, dst_h)` — 12x faster and ~90 MB lower peak RAM at 12MP.
 pub fn build_trimap_from_coarse_mask(
     coarse_mask: &[f32],
     mask_w: usize,
@@ -213,17 +233,27 @@ pub fn build_trimap_from_coarse_mask(
         return Vec::new();
     }
 
+    let full_r = adaptive_trimap_radius(dst_w as u32, dst_h as u32);
+    if dst_n <= mask_n {
+        let dst_u8 = upsample_mask_bilinear_u8(coarse_mask, mask_w, mask_h, dst_w, dst_h);
+        return build_trimap_band(&dst_u8, dst_w, dst_h, full_r);
+    }
+
     let coarse_u8: Vec<u8> = coarse_mask
         .iter()
         .map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
         .collect();
 
-    // Proportional morphological radius on coarse mask matching adaptive_trimap_radius on full-res
-    let full_r = f64::from(adaptive_trimap_radius(dst_w as u32, dst_h as u32));
-    let scale = (mask_w.max(mask_h) as f64) / (dst_w.max(dst_h) as f64);
-    let coarse_r = (full_r * scale).round().clamp(2.0, 14.0) as u32;
+    // Independent per-axis proportional radii preserve exact band thickness on non-square/panorama frames
+    let full_rf = f64::from(full_r);
+    let coarse_rx = (full_rf * (mask_w as f64 / dst_w as f64))
+        .round()
+        .clamp(1.0, 28.0) as u32;
+    let coarse_ry = (full_rf * (mask_h as f64 / dst_h as f64))
+        .round()
+        .clamp(1.0, 28.0) as u32;
 
-    let coarse_trimap = build_trimap_band(&coarse_u8, mask_w, mask_h, coarse_r);
+    let coarse_trimap = build_trimap_band_aniso(&coarse_u8, mask_w, mask_h, coarse_rx, coarse_ry);
     if mask_w == dst_w && mask_h == dst_h {
         return coarse_trimap;
     }
@@ -373,5 +403,29 @@ mod tests {
                 "bounded LZ4 bomb {bomb:?} must fail before alloc"
             );
         }
+    }
+
+    #[test]
+    fn preserves_trimap_band_on_small_icons_and_extreme_panoramas() {
+        // 1) Small 64x64 icon from 256x256 coarse mask: dst_n <= mask_n uses exact full_r=4
+        let mask_w = 256usize;
+        let mask_h = 256usize;
+        let mut mask = vec![0.0f32; mask_w * mask_h];
+        for y in 64..192 {
+            for x in 64..192 {
+                mask[y * mask_w + x] = 1.0;
+            }
+        }
+        let trimap_icon = build_trimap_from_coarse_mask(&mask, mask_w, mask_h, 64, 64);
+        assert_eq!(trimap_icon[32 * 64 + 32], TRIMAP_FG);
+        assert_eq!(trimap_icon[2 * 64 + 2], TRIMAP_BG);
+        // 3px inside boundary (x=19, y=32) must still be UNKNOWN with full_r=4
+        assert_eq!(trimap_icon[32 * 64 + 19], TRIMAP_UNKNOWN);
+
+        // 2) Panorama 2000x40 (dst_n=80k <= 256*256? 80k > 65536 -> exercises anisotropic coarse_rx/ry!)
+        let trimap_pano = build_trimap_from_coarse_mask(&mask, mask_w, mask_h, 2000, 40);
+        // Vertical boundary around y=10 (halfway down top quarter) must have UNKNOWN transition band
+        assert_eq!(trimap_pano[10 * 2000 + 1000], TRIMAP_UNKNOWN);
+        assert_eq!(trimap_pano[20 * 2000 + 1000], TRIMAP_FG);
     }
 }

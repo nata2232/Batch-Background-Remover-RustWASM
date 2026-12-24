@@ -167,15 +167,19 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
         .min((width - inset * 2) / 2)
         .min((height - inset * 2) / 2)
         .max(1);
-    let step = (width.max(height) / 1024).max(1);
-    let est_side = (width.max(height) / step + 1)
+    let step_x = (width / 1024).max(1);
+    let step_y = (height / 1024).max(1);
+    let est_h = (width / step_x + 1)
+        .saturating_mul(ring)
+        .min(width.saturating_mul(height));
+    let est_v = (height / step_y + 1)
         .saturating_mul(ring)
         .min(width.saturating_mul(height));
 
-    let mut top_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);
-    let mut bot_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);
-    let mut left_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);
-    let mut right_s: Vec<[u8; 3]> = Vec::with_capacity(est_side);
+    let mut top_s: Vec<[u8; 3]> = Vec::with_capacity(est_h);
+    let mut bot_s: Vec<[u8; 3]> = Vec::with_capacity(est_h);
+    let mut left_s: Vec<[u8; 3]> = Vec::with_capacity(est_v);
+    let mut right_s: Vec<[u8; 3]> = Vec::with_capacity(est_v);
 
     for dy in 0..ring {
         let top_row = (inset + dy) * width;
@@ -186,7 +190,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
             top_s.push([t[0], t[1], t[2]]);
             let b = pixels[bot_row + x];
             bot_s.push([b[0], b[1], b[2]]);
-            x += step;
+            x += step_x;
         }
     }
     let mut y = inset + ring;
@@ -198,7 +202,7 @@ pub fn analyze_border_background(rgba: &[u8], width: usize, height: usize) -> Bo
             let r = pixels[row + (width - 1 - inset - dx)];
             right_s.push([r[0], r[1], r[2]]);
         }
-        y += step;
+        y += step_y;
     }
 
     let total_samples = top_s.len() + bot_s.len() + left_s.len() + right_s.len();

@@ -9,6 +9,8 @@
 //! Runs on a `<= 768px` strided grid (`< 1.5ms` & `<= 2.4 MiB` peak temp RAM even on 36 MP images),
 //! with an immediate fast-exit when no smooth low-contrast AI-confirmed subject tones exist.
 
+use std::collections::VecDeque;
+
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32};
 
 const SHIELD_GRID_MAX: usize = 512;
@@ -17,8 +19,101 @@ const TONE_DIST_MAX_SQ: i32 = 145 * 145;
 const TONE_CHROMA_MAX: u8 = 28;
 const SAME_FAMILY_DIST_MAX_SQ: i32 = 175 * 175;
 const SAME_FAMILY_CHROMA_MAX: u8 = 42;
+const COLORED_BG_CHROMA_MIN: i32 = 18;
+const COLORED_TONE_C3_DIST_MAX_SQ: i32 = 9 * 26 * 26;
+const COLORED_FAMILY_C3_DIST_MAX_SQ: i32 = 9 * 36 * 36;
 const TONE_GRAD_MAX_SUM: i32 = 24 * 3; // mean-channel gradient <= 24 (rejects steep AA ramps)
 const MIN_SEED_PIXELS: usize = 16;
+
+#[inline(always)]
+fn scaled_chroma_vec3(r: i32, g: i32, b: i32) -> [i32; 3] {
+    [2 * r - g - b, 2 * g - r - b, 2 * b - r - g]
+}
+
+#[inline(always)]
+fn chroma_vec3_dist_sq(p: [u8; 4], bg_c3: [i32; 3]) -> i32 {
+    let pc = scaled_chroma_vec3(i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+    let d0 = pc[0] - bg_c3[0];
+    let d1 = pc[1] - bg_c3[1];
+    let d2 = pc[2] - bg_c3[2];
+    d0 * d0 + d1 * d1 + d2 * d2
+}
+
+#[inline(always)]
+fn matches_tone_chroma(p: [u8; 4], bg_c3: [i32; 3], is_colored_bg: bool) -> bool {
+    let ch = rgb_chroma_u8(p[0], p[1], p[2]);
+    if is_colored_bg {
+        ch >= 16 && chroma_vec3_dist_sq(p, bg_c3) <= COLORED_TONE_C3_DIST_MAX_SQ
+    } else {
+        ch <= TONE_CHROMA_MAX
+    }
+}
+
+#[inline(always)]
+fn matches_same_family_pixel(
+    p: [u8; 4],
+    bg_i32: [i32; 3],
+    bg_c3: [i32; 3],
+    is_colored_bg: bool,
+) -> bool {
+    if rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32) > SAME_FAMILY_DIST_MAX_SQ {
+        return false;
+    }
+    if is_colored_bg {
+        chroma_vec3_dist_sq(p, bg_c3) <= COLORED_FAMILY_C3_DIST_MAX_SQ
+    } else {
+        rgb_chroma_u8(p[0], p[1], p[2]) <= SAME_FAMILY_CHROMA_MAX
+    }
+}
+
+/// Checks destination pixel AND full-res pixels along the 1D segment between `(fx0, fy0)` and
+/// `(fx1, fy1)` (stride <= 2px) so coarse-grid BFS can NEVER hop over thin `>= 2px` outlines
+/// (e.g. a 4–10px `#000000` ink outline separating a shaded gray body from a trapped white hole).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step_passes_same_family_barrier(
+    pixels: &[[u8; 4]],
+    width: usize,
+    fx0: usize,
+    fy0: usize,
+    fx1: usize,
+    fy1: usize,
+    bg_i32: [i32; 3],
+    bg_c3: [i32; 3],
+    is_colored_bg: bool,
+) -> bool {
+    if !matches_same_family_pixel(pixels[fy1 * width + fx1], bg_i32, bg_c3, is_colored_bg) {
+        return false;
+    }
+    if fy0 == fy1 {
+        let lo = fx0.min(fx1);
+        let hi = fx0.max(fx1);
+        if hi > lo + 1 {
+            let row = fy0 * width;
+            let mut x = lo + 1;
+            while x < hi {
+                if !matches_same_family_pixel(pixels[row + x], bg_i32, bg_c3, is_colored_bg) {
+                    return false;
+                }
+                x += 2;
+            }
+        }
+    } else {
+        let lo = fy0.min(fy1);
+        let hi = fy0.max(fy1);
+        if hi > lo + 1 {
+            let mut y = lo + 1;
+            while y < hi {
+                if !matches_same_family_pixel(pixels[y * width + fx0], bg_i32, bg_c3, is_colored_bg)
+                {
+                    return false;
+                }
+                y += 2;
+            }
+        }
+    }
+    true
+}
 
 /// AI threshold where `AiToneShield` blocks exterior BG flood fill (keeps full silhouette width).
 pub(super) const SHIELD_EXT_AI_MIN: u8 = 145;
@@ -80,14 +175,22 @@ impl AiToneShield {
         for (gx, sx) in sx_lut.iter_mut().enumerate() {
             *sx = ((gx as u64 * width as u64) / gw as u64).min((width - 1) as u64) as usize;
         }
+        let mut sy_lut = vec![0usize; gh];
+        for (gy, sy) in sy_lut.iter_mut().enumerate() {
+            *sy = ((gy as u64 * height as u64) / gh as u64).min((height - 1) as u64) as usize;
+        }
         let step_x = (width / gw).max(1);
         let step_y = (height / gh).max(1);
+
+        let bg_chroma = bg_i32[0].max(bg_i32[1]).max(bg_i32[2])
+            - bg_i32[0].min(bg_i32[1]).min(bg_i32[2]);
+        let is_colored_bg = bg_chroma > COLORED_BG_CHROMA_MIN;
+        let bg_c3 = scaled_chroma_vec3(bg_i32[0], bg_i32[1], bg_i32[2]);
 
         let mut seed = vec![0u8; gn];
         let mut seed_count = 0usize;
 
-        for gy in 0..gh {
-            let y = ((gy as u64 * height as u64) / gh as u64).min((height - 1) as u64) as usize;
+        for (gy, &y) in sy_lut.iter().enumerate() {
             let row = y * width;
             let y_dn = (y + step_y).min(height - 1);
             let row_dn = y_dn * width;
@@ -105,7 +208,7 @@ impl AiToneShield {
                 if d2 <= tight_bg_tol_sq_i32 || d2 > TONE_DIST_MAX_SQ {
                     continue;
                 }
-                if rgb_chroma_u8(p[0], p[1], p[2]) > TONE_CHROMA_MAX {
+                if !matches_tone_chroma(p, bg_c3, is_colored_bg) {
                     continue;
                 }
 
@@ -152,62 +255,83 @@ impl AiToneShield {
             return Self::empty();
         }
         // Whole-object promotion for predominantly same-tone AI subjects (e.g. a black crow on
-        // #000000 or a white shirt/cat on #FFFFFF): if a connected `ai >= 200` component on the
-        // coarse grid has >= 25% smooth low-contrast tone pixels (`seed`) and >= 16 eroded `core`
-        // pixels, promote the entire component into `core` (before a small 2px rim dilation) so
-        // thin beak tips, densely hatched wing shoulders, and dark tail bases stay 100% intact
-        // even under `Tight` + `Remove all enclosed BG holes`.
-        // Colorful subjects with small neutral parts (e.g. Pickleball shoes/gloves, Cosmic chest)
-        // stay well below 25% and use local `r_seal` dilation only.
+        // #000000 or a white shirt/cat on #FFFFFF, or blue-on-blue): 0-1 BFS caps consecutive
+        // pure-BG steps (`d2 <= tight_bg_tol_sq_i32`) at `max_bg_steps` so AI over-prediction into
+        // open background voids is never absorbed, while keeping thin beaks, wing shoulders &
+        // dark feather grooves 100% intact.
         let mut whole_obj = vec![0u8; gn];
         let mut has_whole_obj = false;
-        let mut comp_vis = vec![0u8; gn];
-        let mut comp_q: Vec<u32> = Vec::new();
+        let max_bg_steps = (grid_long / 6).clamp(16, 64) as u8;
+        let mut bg_steps = vec![u8::MAX; gn];
+        let mut comp_cells: Vec<u32> = Vec::new();
+        let mut bfs_q: VecDeque<u32> = VecDeque::new();
 
         for start in 0..gn {
-            if core[start] == 0 || comp_vis[start] != 0 {
+            if core[start] == 0 || bg_steps[start] != u8::MAX {
                 continue;
             }
-            comp_q.clear();
-            let mut head = 0usize;
+            comp_cells.clear();
+            bfs_q.clear();
             let mut seed_in_comp = 0usize;
             let mut core_in_comp = 0usize;
-            comp_vis[start] = 1;
-            comp_q.push(start as u32);
+            bg_steps[start] = 0;
+            comp_cells.push(start as u32);
+            bfs_q.push_front(start as u32);
 
-            while head < comp_q.len() {
-                let idx = comp_q[head] as usize;
-                head += 1;
-                if seed[idx] != 0 {
-                    seed_in_comp += 1;
-                }
-                if core[idx] != 0 {
-                    core_in_comp += 1;
-                }
+            while let Some(idx_u32) = bfs_q.pop_front() {
+                let idx = idx_u32 as usize;
+                let cur_bg_dist = bg_steps[idx];
 
                 let gy = idx / gw;
                 let gx = idx - gy * gw;
+                let cur_fx = sx_lut[gx];
+                let cur_fy = sy_lut[gy];
+
                 let mut try_push = |ni: usize, ngx: usize, ngy: usize| {
-                    if comp_vis[ni] != 0 {
-                        return;
-                    }
-                    let fy = ((ngy as u64 * height as u64) / gh as u64).min((height - 1) as u64)
-                        as usize;
                     let fx = sx_lut[ngx];
+                    let fy = sy_lut[ngy];
                     let f_idx = fy * width + fx;
-                    if coarse_alpha[f_idx] < 200 {
+                    let n_ai = coarse_alpha[f_idx];
+                    if n_ai < 200 {
                         return;
                     }
-                    // Never cross high-contrast outlines (e.g. black outline on white BG) or vivid
-                    // colored regions (e.g. green leaf) into unrelated enclosed background pockets.
+                    if !step_passes_same_family_barrier(
+                        pixels,
+                        width,
+                        cur_fx,
+                        cur_fy,
+                        fx,
+                        fy,
+                        bg_i32,
+                        bg_c3,
+                        is_colored_bg,
+                    ) {
+                        return;
+                    }
                     let np = pixels[f_idx];
-                    if rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32) > SAME_FAMILY_DIST_MAX_SQ
-                        || rgb_chroma_u8(np[0], np[1], np[2]) > SAME_FAMILY_CHROMA_MAX
-                    {
+                    let nd2 = rgb_dist_sq_i32(np[0], np[1], np[2], bg_i32);
+                    let next_bg_dist = if nd2 <= tight_bg_tol_sq_i32 {
+                        // Pure-BG steps require strong AI certainty (>= 220) to block soft over-prediction halos
+                        if n_ai < TONE_AI_MIN {
+                            return;
+                        }
+                        cur_bg_dist.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    if next_bg_dist > max_bg_steps || next_bg_dist >= bg_steps[ni] {
                         return;
                     }
-                    comp_vis[ni] = 1;
-                    comp_q.push(ni as u32);
+                    let first_visit = bg_steps[ni] == u8::MAX;
+                    bg_steps[ni] = next_bg_dist;
+                    if first_visit {
+                        comp_cells.push(ni as u32);
+                    }
+                    if next_bg_dist == 0 {
+                        bfs_q.push_front(ni as u32);
+                    } else {
+                        bfs_q.push_back(ni as u32);
+                    }
                 };
                 if gy > 0 {
                     try_push(idx - gw, gx, gy - 1);
@@ -223,39 +347,68 @@ impl AiToneShield {
                 }
             }
 
-            if core_in_comp >= MIN_SEED_PIXELS && seed_in_comp * 4 >= comp_q.len() {
+            for &c_idx in &comp_cells {
+                let ci = c_idx as usize;
+                if seed[ci] != 0 {
+                    seed_in_comp += 1;
+                }
+                if core[ci] != 0 {
+                    core_in_comp += 1;
+                }
+            }
+
+            if core_in_comp >= MIN_SEED_PIXELS && seed_in_comp * 4 >= comp_cells.len() {
                 has_whole_obj = true;
-                for &c_idx in &comp_q {
+                for &c_idx in &comp_cells {
                     whole_obj[c_idx as usize] = 1;
                 }
             }
         }
         drop(seed);
-        drop(comp_vis);
-        drop(comp_q);
+        drop(bg_steps);
+        drop(comp_cells);
+        drop(bfs_q);
 
-        // Local sealing dilation around eroded `core` pixels (protects local shaded parts like
-        // white shoes/socks/gloves without affecting unrelated colorful/background regions).
+        // Barrier-constrained BFS dilation around eroded `core` pixels (radius `r_seal`):
+        // protects local shaded parts (white shoes/socks/gloves) without EVER jumping across
+        // high-contrast outlines (e.g. a 4–10px `#000` outline) into trapped white BG holes.
         let r_seal = ((9.0 * grid_long as f32) / SHIELD_GRID_MAX as f32)
             .round()
-            .clamp(3.0, 11.0) as usize;
-        let dilated_sums = box_sum_binary_u32(&core, gw, gh, r_seal);
+            .clamp(3.0, 11.0) as u8;
+        let mut grid = barrier_dilate_grid(
+            &core,
+            gw,
+            gh,
+            r_seal,
+            width,
+            pixels,
+            &sx_lut,
+            &sy_lut,
+            bg_i32,
+            bg_c3,
+            is_colored_bg,
+        );
         drop(core);
 
-        let mut grid = vec![0u8; gn];
-        for (dst, &sum) in grid.iter_mut().zip(&dilated_sums) {
-            if sum > 0 {
-                *dst = 1;
-            }
-        }
-        drop(dilated_sums);
-
         if has_whole_obj {
-            // Small 2-grid-px halo around promoted same-tone objects so the smooth `ai 110..200`
-            // outer silhouette ramp stays inside `in_dilated_zone`.
-            let whole_dil = box_sum_binary_u32(&whole_obj, gw, gh, 2);
-            for (dst, &sum) in grid.iter_mut().zip(&whole_dil) {
-                if sum > 0 {
+            // Small barrier-constrained 2-grid-px halo around promoted same-tone objects so the
+            // smooth `ai 110..200` outer silhouette ramp stays inside `in_dilated_zone` without
+            // crossing outlines into unrelated background holes.
+            let whole_dil = barrier_dilate_grid(
+                &whole_obj,
+                gw,
+                gh,
+                2,
+                width,
+                pixels,
+                &sx_lut,
+                &sy_lut,
+                bg_i32,
+                bg_c3,
+                is_colored_bg,
+            );
+            for (dst, &flag) in grid.iter_mut().zip(&whole_dil) {
+                if flag != 0 {
                     *dst = 1;
                 }
             }
@@ -314,6 +467,84 @@ impl AiToneShield {
 #[inline(always)]
 fn channel_sum_diff(a: [u8; 4], b: [u8; 4]) -> i32 {
     i32::from(a[0].abs_diff(b[0])) + i32::from(a[1].abs_diff(b[1])) + i32::from(a[2].abs_diff(b[2]))
+}
+
+/// Multi-source barrier-constrained BFS dilation on the coarse shield grid up to `max_steps`.
+/// Halts cleanly at any high-contrast outline or vivid color boundary (checking intermediate
+/// full-res pixels so thin 2–10px outlines at 2K–6K can never be jumped across).
+#[allow(clippy::too_many_arguments)]
+fn barrier_dilate_grid(
+    src: &[u8],
+    gw: usize,
+    gh: usize,
+    max_steps: u8,
+    full_width: usize,
+    pixels: &[[u8; 4]],
+    sx_lut: &[usize],
+    sy_lut: &[usize],
+    bg_i32: [i32; 3],
+    bg_c3: [i32; 3],
+    is_colored_bg: bool,
+) -> Vec<u8> {
+    let gn = gw * gh;
+    let mut out = vec![0u8; gn];
+    let mut cur_front: Vec<u32> = Vec::new();
+    let mut next_front: Vec<u32> = Vec::new();
+    for (i, &v) in src.iter().enumerate() {
+        if v != 0 {
+            out[i] = 1;
+            cur_front.push(i as u32);
+        }
+    }
+    for _step in 0..max_steps {
+        if cur_front.is_empty() {
+            break;
+        }
+        for &idx_u32 in &cur_front {
+            let idx = idx_u32 as usize;
+            let gy = idx / gw;
+            let gx = idx - gy * gw;
+            let cur_fx = sx_lut[gx];
+            let cur_fy = sy_lut[gy];
+
+            let mut try_expand = |ni: usize, ngx: usize, ngy: usize| {
+                if out[ni] != 0 {
+                    return;
+                }
+                let fx = sx_lut[ngx];
+                let fy = sy_lut[ngy];
+                if step_passes_same_family_barrier(
+                    pixels,
+                    full_width,
+                    cur_fx,
+                    cur_fy,
+                    fx,
+                    fy,
+                    bg_i32,
+                    bg_c3,
+                    is_colored_bg,
+                ) {
+                    out[ni] = 1;
+                    next_front.push(ni as u32);
+                }
+            };
+            if gy > 0 {
+                try_expand(idx - gw, gx, gy - 1);
+            }
+            if gy + 1 < gh {
+                try_expand(idx + gw, gx, gy + 1);
+            }
+            if gx > 0 {
+                try_expand(idx - 1, gx - 1, gy);
+            }
+            if gx + 1 < gw {
+                try_expand(idx + 1, gx + 1, gy);
+            }
+        }
+        cur_front.clear();
+        std::mem::swap(&mut cur_front, &mut next_front);
+    }
+    out
 }
 
 /// Exact `O(N)` separable sliding-window box sum for binary `0/1` grids.

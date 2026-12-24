@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use jpeg_encoder::{ColorType, Encoder};
 
 use crate::png_encode::encode_straight_rgba_png;
@@ -93,7 +95,10 @@ pub fn filter_speckles_with_trimap(
     let trimap_opt = trimap_opt.filter(|tm| tm.len() == n);
 
     let mut visited = vec![0u8; n];
-    let mut queue: Vec<usize> = Vec::with_capacity(1024);
+    // Frontier-only VecDeque keeps BFS memory O(perimeter) (~KiB even on 36 MP all-0.5 frames)
+    // instead of retaining an entire connected component (~256+ MiB); `small_comp` caps at `min_speckle_px`.
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(1024);
+    let mut small_comp: Vec<usize> = Vec::with_capacity(min_speckle_px.min(64));
     let mut speckles_removed = 0u32;
 
     let mut min_x = width;
@@ -138,19 +143,22 @@ pub fn filter_speckles_with_trimap(
         }
 
         queue.clear();
-        queue.push(start);
+        small_comp.clear();
+        queue.push_back(start);
         visited[start] = 1;
 
-        let mut head = 0usize;
+        let mut comp_count = 0usize;
         let mut touches_core = false;
         let mut c_min_x = width;
         let mut c_min_y = height;
         let mut c_max_x = 0usize;
         let mut c_max_y = 0usize;
 
-        while head < queue.len() {
-            let idx = queue[head];
-            head += 1;
+        while let Some(idx) = queue.pop_front() {
+            comp_count += 1;
+            if comp_count <= min_speckle_px {
+                small_comp.push(idx);
+            }
 
             let y = idx / width;
             let x = idx - y * width;
@@ -169,7 +177,7 @@ pub fn filter_speckles_with_trimap(
 
             let check_neighbor = |nb: usize,
                                   visited: &mut [u8],
-                                  queue: &mut Vec<usize>,
+                                  queue: &mut VecDeque<usize>,
                                   touches_core: &mut bool| {
                 if let Some(tm) = trimap_opt {
                     if tm[nb] == 255 {
@@ -179,7 +187,7 @@ pub fn filter_speckles_with_trimap(
                 }
                 if visited[nb] == 0 && alpha[nb] >= bbox_threshold {
                     visited[nb] = 1;
-                    queue.push(nb);
+                    queue.push_back(nb);
                 }
             };
 
@@ -197,8 +205,8 @@ pub fn filter_speckles_with_trimap(
             }
         }
 
-        if !touches_core && queue.len() < min_speckle_px {
-            for &idx in &queue {
+        if !touches_core && comp_count < min_speckle_px {
+            for &idx in &small_comp {
                 alpha[idx] = 0;
             }
             speckles_removed += 1;

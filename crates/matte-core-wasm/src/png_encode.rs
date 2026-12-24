@@ -37,14 +37,44 @@ fn has_exif_chunk(png_bytes: &[u8]) -> bool {
     false
 }
 
-fn new_hardened_png_decoder(png_bytes: &[u8]) -> Decoder<&[u8]> {
-    let limits = Limits {
-        bytes: MAX_PNG_METADATA_BYTES,
-    };
+/// Zero-allocation peek at PNG `IHDR` dimensions (offset 8..24) to validate pixel bounds
+/// and size internal scanline decoder limits cleanly for valid ultra-wide strips (e.g. `2.1M x 1`).
+fn peek_png_ihdr_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png_bytes.len() < 24 || png_bytes[..8] != PNG_SIG {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
+    if ihdr_len != 13 || &png_bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    Some((w, h))
+}
+
+fn new_hardened_png_decoder(png_bytes: &[u8]) -> Result<Decoder<&[u8]>, String> {
+    let mut limit_bytes = MAX_PNG_METADATA_BYTES;
+    if let Some((w, h)) = peek_png_ihdr_dimensions(png_bytes) {
+        let pixels = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+        if pixels == 0 || pixels > MAX_DECODED_PNG_PIXELS {
+            return Err(format!("PNG dimensions exceed safety limit ({w}x{h})"));
+        }
+        // Valid wide strips (e.g. 2_100_000 x 1) need >= 2 scanlines of filter scratch inside `png`
+        let scanline_budget = (w as usize)
+            .saturating_mul(24)
+            .saturating_add(256 * 1024);
+        limit_bytes = MAX_PNG_METADATA_BYTES
+            .max(scanline_budget)
+            .min(MAX_DECODED_PNG_PIXELS.saturating_mul(4));
+    }
+    let limits = Limits { bytes: limit_bytes };
     let mut decoder = Decoder::new_with_limits(png_bytes, limits);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
-    decoder
+    Ok(decoder)
 }
 
 /// Encodes straight-alpha RGBA8 pixels directly to PNG without any premultiplication loss.
@@ -83,7 +113,7 @@ pub fn encode_straight_rgba_png(
 
 /// Decodes a straight-alpha RGBA8 `.base.png` stored in OPFS back into raw RGBA8 bytes + dimensions.
 pub fn decode_straight_rgba_png(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let decoder = new_hardened_png_decoder(png_bytes);
+    let decoder = new_hardened_png_decoder(png_bytes)?;
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("PNG header decode failed: {err}"))?;
@@ -136,7 +166,7 @@ pub fn decode_input_png_to_rgba(
         );
     }
 
-    let mut decoder = new_hardened_png_decoder(png_bytes);
+    let mut decoder = new_hardened_png_decoder(png_bytes)?;
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
@@ -363,5 +393,22 @@ mod tests {
         exif_png.extend_from_slice(&base_png[idat_pos..]);
         let exif_err = decode_input_png_to_rgba(&exif_png, 2, 1);
         assert!(exif_err.is_err(), "PNG containing eXIf chunk must return Err");
+
+        // 6) Ultra-wide valid horizontal strip (600_000 x 1 = 0.6 MP <= 64 MP) must roundtrip cleanly
+        //    without triggering the 8 MiB metadata Limits::bytes cap.
+        let wide_w = 600_000u32;
+        let mut wide_rgba = vec![0u8; wide_w as usize * 4];
+        wide_rgba[0..4].copy_from_slice(&[12, 34, 56, 255]);
+        let last = (wide_w as usize - 1) * 4;
+        wide_rgba[last..last + 4].copy_from_slice(&[200, 150, 100, 128]);
+        let wide_png = encode_straight_rgba_png(&wide_rgba, wide_w, 1).expect("encode wide strip");
+        let (decoded_wide, dw, dh) =
+            decode_straight_rgba_png(&wide_png).expect("decode wide straight PNG");
+        assert_eq!((dw, dh), (wide_w, 1));
+        assert_eq!(&decoded_wide[0..4], &[12, 34, 56, 255]);
+        assert_eq!(&decoded_wide[last..last + 4], &[200, 150, 100, 128]);
+        let decoded_in =
+            decode_input_png_to_rgba(&wide_png, wide_w, 1).expect("decode wide input PNG");
+        assert_eq!(&decoded_in[last..last + 4], &[200, 150, 100, 128]);
     }
 }
