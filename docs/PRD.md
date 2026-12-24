@@ -1,4 +1,4 @@
-# PRD — Client-Side Batch Background Remover (Shipped v1.0 — Zero-Halo, AiToneShield & Hardened)
+# PRD — Client-Side Batch Background Remover (v0.1 — Zero-Halo, AiToneShield & Hardened)
 
 ## 1. Product Goals & Non-Negotiable Constraints
 

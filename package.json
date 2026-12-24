@@ -1,7 +1,7 @@
 {
   "name": "batch-background-remover",
   "private": true,
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "100% client-side, zero-upload 4K batch background remover powered by WebGPU AI and Rust/WASM SIMD optical matting.",
   "license": "MIT",
   "homepage": "https://batch-background-remover.clouds-workers.workers.dev/",
