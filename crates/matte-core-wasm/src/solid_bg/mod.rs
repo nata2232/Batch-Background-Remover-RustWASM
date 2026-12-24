@@ -326,6 +326,7 @@ pub fn run_solid_graphic_matte_with_field_in_place(
             &shield,
             &mut state,
             bg_i32,
+            bg_field,
             tight_bg_tol_sq_i32,
             max_bg_chroma_u8,
             cfg.remove_all_interior_holes,

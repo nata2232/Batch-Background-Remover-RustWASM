@@ -1153,6 +1153,88 @@ fn hardens_ray_overshoot_wall_ramp_ai_shield_barrier_and_scale_invariant_crevice
 }
 
 #[test]
+fn u4_symmetric_radial_vignette_removes_outer_ring_and_enclosed_hole_end_to_end() {
+    use crate::pipeline::run_pipeline_in_place;
+    use crate::trimap_band::decompress_mask_lz4_bounded;
+
+    let w = 256usize;
+    let h = 256usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let mut coarse = vec![0.0f32; w * h];
+    for y in 0..h {
+        let yn = 2.0 * y as f32 / (h - 1) as f32 - 1.0;
+        for x in 0..w {
+            let xn = 2.0 * x as f32 / (w - 1) as f32 - 1.0;
+            // Radially symmetric softbox vignette: [250 center -> 200 corners]
+            // All 4 perimeter sides have identical median -> tests variance-reduction upgrade!
+            let bg_v = (250.0 - 25.0 * (xn * xn + yn * yn)).round().clamp(0.0, 255.0) as u8;
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[bg_v, bg_v, bg_v, 255]);
+
+            let dx = x as f32 - 128.0;
+            let dy = y as f32 - 128.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            if (36.0..=74.0).contains(&d) {
+                let c = if d >= 66.0 || d <= 42.0 {
+                    [12, 16, 24, 255]
+                } else {
+                    [245, 165, 20, 255]
+                };
+                rgba[i..i + 4].copy_from_slice(&c);
+            }
+            if d <= 70.0 && d > 36.0 {
+                coarse[y * w + x] = 1.0;
+            }
+            // Small blue diamond outside AI mask
+            if (x as f32 - 204.0).abs() + (y as f32 - 52.0).abs() <= 12.0 {
+                rgba[i..i + 4].copy_from_slice(&[20, 140, 235, 255]);
+            }
+        }
+    }
+
+    let res = run_pipeline_in_place(
+        rgba,
+        w as u32,
+        h as u32,
+        &coarse,
+        w as u32,
+        h as u32,
+        128,
+        MattingMode::SolidGraphic,
+        SolidBgConfig {
+            tolerance: 1.0,
+            remove_all_interior_holes: false,
+        },
+    )
+    .expect("vignette pipeline must succeed");
+    let alpha = decompress_mask_lz4_bounded(&res.mask_lz4, w * h).expect("lz4 mask");
+
+    assert_eq!(
+        res.resolved_matting_mode,
+        MattingMode::SolidGraphic.to_resolved_code()
+    );
+    // Bright studio center just outside the ring (d = 80, bg ~ 240) must be cleanly cut (no white ring!)
+    assert_eq!(
+        alpha[128 * w + 208],
+        0,
+        "bright vignette ring right outside subject must be removed by StudioBgField"
+    );
+    // Enclosed center hole (bg = 250, coarse_alpha = 0) must ALSO be cut using StudioBgField!
+    assert_eq!(
+        alpha[128 * w + 128],
+        0,
+        "enclosed center hole on vignetted studio backdrop must be removed by StudioBgField"
+    );
+    // Orange ring body & AI-missed blue diamond must remain solid!
+    assert_eq!(alpha[128 * w + 182], 255, "orange ring must remain opaque");
+    assert_eq!(
+        alpha[52 * w + 204],
+        255,
+        "AI-missed blue diamond must remain opaque"
+    );
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

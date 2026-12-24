@@ -216,24 +216,20 @@ pub fn run_pipeline_in_place(
     };
 
     let (mut refined_alpha, mut bbox, speckles_removed) = if resolved_mode == MattingMode::SolidGraphic {
-        let (effective_profile, field_ref) = if !border_profile.is_uniform_bg {
-            if let Some(ref fit) = smooth_studio_fit {
-                (
-                    BorderBgProfile {
-                        is_uniform_bg: true,
-                        bg_rgb: fit.field.mean_rgb(),
-                        p90_inlier: fit.residual_p90,
-                        p95_inlier: fit.residual_p99,
-                        p99_inlier: fit.residual_p99,
-                        ch_noise_p99: fit.ch_noise_p99,
-                        border_chroma_p99: fit.border_chroma_p99,
-                        ..border_profile
-                    },
-                    Some(&fit.field),
-                )
-            } else {
-                (border_profile, None)
-            }
+        let (effective_profile, field_ref) = if let Some(ref fit) = smooth_studio_fit {
+            (
+                BorderBgProfile {
+                    is_uniform_bg: true,
+                    bg_rgb: fit.field.mean_rgb(),
+                    p90_inlier: fit.residual_p90,
+                    p95_inlier: fit.residual_p99,
+                    p99_inlier: fit.residual_p99,
+                    ch_noise_p99: fit.ch_noise_p99,
+                    border_chroma_p99: fit.border_chroma_p99,
+                    ..border_profile
+                },
+                Some(&fit.field),
+            )
         } else {
             (border_profile, None)
         };

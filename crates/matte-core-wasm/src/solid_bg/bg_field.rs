@@ -210,8 +210,9 @@ pub fn fit_smooth_studio_bg_field(
     // Fast skip: already clean flat uniform backdrop with negligible vignette -> keep Constant fast path
     if profile.is_uniform_bg
         && profile.sides_matching_bg >= 3
-        && profile.max_side_med_diff <= 10.0
-        && profile.p90_inlier <= 14.0
+        && profile.max_side_med_diff <= 6.0
+        && profile.p90_inlier <= 5.0
+        && profile.p99_inlier <= 10.0
     {
         return None;
     }
@@ -240,8 +241,9 @@ pub fn fit_smooth_studio_bg_field(
     let mut samples: Vec<(f64, f64, [f64; 3])> = Vec::with_capacity(grid * grid + 256);
     let mut local_grads: Vec<f32> = Vec::with_capacity(grid * grid);
     let mut ext_chromas: Vec<f32> = Vec::with_capacity(grid * grid);
-    let mut min_rgb = [255.0f32; 3];
-    let mut max_rgb = [0.0f32; 3];
+    let mut rs: Vec<f32> = Vec::with_capacity(grid * grid + 256);
+    let mut gs: Vec<f32> = Vec::with_capacity(grid * grid + 256);
+    let mut bs: Vec<f32> = Vec::with_capacity(grid * grid + 256);
     let mut sum_rgb = [0.0f64; 3];
 
     let mut push_sample = |x: usize, y: usize, p: [u8; 4]| {
@@ -254,15 +256,9 @@ pub fn fit_smooth_studio_bg_field(
         sum_rgb[0] += rf;
         sum_rgb[1] += gf;
         sum_rgb[2] += bf;
-        for c in 0..3 {
-            let v = f32::from(p[c]);
-            if v < min_rgb[c] {
-                min_rgb[c] = v;
-            }
-            if v > max_rgb[c] {
-                max_rgb[c] = v;
-            }
-        }
+        rs.push(f32::from(p[0]));
+        gs.push(f32::from(p[1]));
+        bs.push(f32::from(p[2]));
         ext_chromas.push(f32::from(rgb_chroma_u8(p[0], p[1], p[2])));
 
         let x1 = (x + step_dx).min(width - 1);
@@ -306,13 +302,15 @@ pub fn fit_smooth_studio_bg_field(
         return None;
     }
 
-    // Hue-consistency gate: reject dual-hue outdoor photos (e.g. blue sky top + green grass bottom)
-    // by checking that chroma-removed channel spread across exterior stays bounded or single-hue.
-    let mut hue_spans = [0.0f32; 3];
-    for c in 0..3 {
-        hue_spans[c] = max_rgb[c] - min_rgb[c];
-    }
-    let max_bg_span = hue_spans[0].max(hue_spans[1]).max(hue_spans[2]);
+    // Robust P05..P95 exterior span (consistent with rg_iqr90/bg_iqr90; immune to up to 5%
+    // AI-missed exterior logos/stars/rims while capturing studio vignettes and rejecting >130).
+    rs.sort_unstable_by(|a, b| a.total_cmp(b));
+    gs.sort_unstable_by(|a, b| a.total_cmp(b));
+    bs.sort_unstable_by(|a, b| a.total_cmp(b));
+    let span_r = percentile_sorted_f32(&rs, 0.95) - percentile_sorted_f32(&rs, 0.05);
+    let span_g = percentile_sorted_f32(&gs, 0.95) - percentile_sorted_f32(&gs, 0.05);
+    let span_b = percentile_sorted_f32(&bs, 0.95) - percentile_sorted_f32(&bs, 0.05);
+    let max_bg_span = span_r.max(span_g).max(span_b);
     // Pure constant (no meaningful gradient to model) or extreme multi-scene contrast (> 130)
     if !(8.0..=130.0).contains(&max_bg_span) {
         return None;
@@ -388,8 +386,14 @@ pub fn fit_smooth_studio_bg_field(
 
     // Evaluate polynomial residuals on non-shadow exterior samples
     let mut res_dists: Vec<f32> = Vec::with_capacity(samples.len());
+    let mut const_dists: Vec<f32> = Vec::with_capacity(samples.len());
     let mut ch_devs: Vec<f32> = Vec::with_capacity(samples.len());
     let mut non_shadow_cnt = 0usize;
+    let ref_bg = [
+        f64::from(profile.bg_rgb[0]),
+        f64::from(profile.bg_rgb[1]),
+        f64::from(profile.bg_rgb[2]),
+    ];
     for &(xn, yn, rgb) in &samples {
         let pr = eval_poly_channel(&coeffs[0], xn, yn).clamp(0.0, 255.0);
         let pg = eval_poly_channel(&coeffs[1], xn, yn).clamp(0.0, 255.0);
@@ -402,6 +406,10 @@ pub fn fit_smooth_studio_bg_field(
             non_shadow_cnt += 1;
             let d = (dr * dr + dg * dg + db * db).sqrt() as f32;
             res_dists.push(d);
+            let cdr = rgb[0] - ref_bg[0];
+            let cdg = rgb[1] - ref_bg[1];
+            let cdb = rgb[2] - ref_bg[2];
+            const_dists.push((cdr * cdr + cdg * cdg + cdb * cdb).sqrt() as f32);
             ch_devs.push((dr.abs().max(dg.abs()).max(db.abs()) / 255.0) as f32);
         }
     }
@@ -410,11 +418,13 @@ pub fn fit_smooth_studio_bg_field(
     }
 
     res_dists.sort_unstable_by(|a, b| a.total_cmp(b));
+    const_dists.sort_unstable_by(|a, b| a.total_cmp(b));
     ch_devs.sort_unstable_by(|a, b| a.total_cmp(b));
     ext_chromas.sort_unstable_by(|a, b| a.total_cmp(b));
 
     let poly_p90 = percentile_sorted_f32(&res_dists, 0.90);
     let poly_p99 = percentile_sorted_f32(&res_dists, 0.99);
+    let const_p90 = percentile_sorted_f32(&const_dists, 0.90);
     let ch_noise_p99 = percentile_sorted_f32(&ch_devs, 0.99);
     let border_chroma_p99 = percentile_sorted_f32(&ext_chromas, 0.99);
 
@@ -425,7 +435,15 @@ pub fn fit_smooth_studio_bg_field(
         (sum_rgb[2] * inv_cnt) as f32,
     ];
 
-    if poly_p90 <= POLY_ACCEPT_P90 {
+    // When `border_profile.is_uniform_bg` already passed (e.g. flat POD with paper grain vs
+    // radially symmetric studio vignette where all 4 edges look identical), only upgrade to
+    // `StudioBgField` if the spatial field genuinely halves exterior error over a constant color.
+    let field_beats_constant = |field_p90: f32| -> bool {
+        !profile.is_uniform_bg
+            || (max_bg_span >= 18.0 && const_p90 >= 10.0 && field_p90 <= const_p90 * 0.50)
+    };
+
+    if poly_p90 <= POLY_ACCEPT_P90 && field_beats_constant(poly_p90) {
         return Some(SmoothStudioBgFit {
             field: StudioBgField::QuadraticPoly {
                 coeffs,
@@ -578,7 +596,7 @@ pub fn fit_smooth_studio_bg_field(
             let h_p90 = percentile_sorted_f32(&h_dists, 0.90);
             let h_p99 = percentile_sorted_f32(&h_dists, 0.99);
             let h_ch_p99 = percentile_sorted_f32(&h_ch_devs, 0.99);
-            if h_p90 <= HARMONIC_ACCEPT_P90 {
+            if h_p90 <= HARMONIC_ACCEPT_P90 && field_beats_constant(h_p90) {
                 return Some(SmoothStudioBgFit {
                     field,
                     residual_p90: h_p90,

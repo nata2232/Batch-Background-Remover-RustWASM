@@ -725,6 +725,7 @@ fn flood_interior_hole_component(
     shield: &AiToneShield,
     state: &mut [u8],
     bg_i32: [i32; 3],
+    bg_field: Option<&StudioBgField>,
     tight_bg_tol_sq_i32: i32,
     max_bg_chroma_u8: u8,
     remove_all_interior_holes: bool,
@@ -735,6 +736,9 @@ fn flood_interior_hole_component(
     interior_bg_pixels: &mut Vec<u32>,
     any_kept_interior: &mut bool,
 ) {
+    let eval_bg = |x: usize, y: usize| -> [i32; 3] {
+        bg_field.map_or(bg_i32, |field| field.eval_i32(x, y))
+    };
     hq.clear();
     let mut h_head = 0usize;
     let mut ai_sum = 0u64;
@@ -755,7 +759,7 @@ fn flood_interior_hole_component(
                 && !shield.blocks_interior_hole(x, y - 1, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
-                    bg_i32,
+                    eval_bg(x, y - 1),
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -770,7 +774,7 @@ fn flood_interior_hole_component(
                 && !shield.blocks_interior_hole(x, y + 1, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
-                    bg_i32,
+                    eval_bg(x, y + 1),
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -785,7 +789,7 @@ fn flood_interior_hole_component(
                 && !shield.blocks_interior_hole(x - 1, y, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
-                    bg_i32,
+                    eval_bg(x - 1, y),
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -800,7 +804,7 @@ fn flood_interior_hole_component(
                 && !shield.blocks_interior_hole(x + 1, y, coarse_alpha[ni])
                 && is_strict_bg_pixel(
                     pixels[ni],
-                    bg_i32,
+                    eval_bg(x + 1, y),
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -956,6 +960,7 @@ pub(super) fn detect_interior_holes(
     shield: &AiToneShield,
     state: &mut [u8],
     bg_i32: [i32; 3],
+    bg_field: Option<&StudioBgField>,
     tight_bg_tol_sq_i32: i32,
     max_bg_chroma_u8: u8,
     remove_all_interior_holes: bool,
@@ -975,6 +980,15 @@ pub(super) fn detect_interior_holes(
     let mut interior_bg_pixels: Vec<u32> = Vec::new();
     let mut hq: Vec<u32> = Vec::new();
     let mut any_kept_interior = false;
+    let eval_bg_idx = |idx: usize| -> [i32; 3] {
+        if let Some(field) = bg_field {
+            let y = idx / width;
+            let x = idx - y * width;
+            field.eval_i32(x, y)
+        } else {
+            bg_i32
+        }
+    };
 
     if remove_all_interior_holes {
         let shield_active = shield.is_active();
@@ -982,7 +996,7 @@ pub(super) fn detect_interior_holes(
             if state[start] == STATE_FG
                 && is_strict_bg_pixel(
                     pixels[start],
-                    bg_i32,
+                    eval_bg_idx(start),
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -1003,6 +1017,7 @@ pub(super) fn detect_interior_holes(
                     shield,
                     state,
                     bg_i32,
+                    bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                     true,
@@ -1031,7 +1046,7 @@ pub(super) fn detect_interior_holes(
                         && coarse_alpha[start] < AI_HOLE_SEED_PREFILTER_MAX
                         && is_strict_bg_pixel(
                             pixels[start],
-                            bg_i32,
+                            eval_bg_idx(start),
                             tight_bg_tol_sq_i32,
                             max_bg_chroma_u8,
                         )
@@ -1045,6 +1060,7 @@ pub(super) fn detect_interior_holes(
                             shield,
                             state,
                             bg_i32,
+                            bg_field,
                             tight_bg_tol_sq_i32,
                             max_bg_chroma_u8,
                             false,

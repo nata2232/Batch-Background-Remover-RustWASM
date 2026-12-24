@@ -452,7 +452,7 @@ fn collect_jpeg_420_chroma_resnaps(
             let max_ch = p[0].max(p[1]).max(p[2]);
             let min_ch = p[0].min(p[1]).min(p[2]);
             let y_use = if clean_w_sum > 1e-4
-                && ((max_ch >= 253 && y_bg >= 245.0) || (min_ch <= 2 && y_bg <= 12.0))
+                && ((max_ch >= 253 && y_bg >= 245.0) || (min_ch <= 2 && y_bg <= 36.0))
             {
                 clean_y_sum / clean_w_sum
             } else {
