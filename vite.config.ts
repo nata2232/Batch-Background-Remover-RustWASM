@@ -5,6 +5,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 
+const DEFAULT_SITE_ORIGIN = 'https://batch-background-remover.clouds-workers.workers.dev';
+
 const BASE_SECURITY_HEADERS: Record<string, string> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'credentialless',
@@ -171,6 +173,39 @@ function pinProductionHeaders(env: Record<string, string | undefined>): Plugin {
   };
 }
 
+/**
+ * Rewrites canonical, Open Graph, robots.txt, and sitemap.xml URLs in `dist/` when a custom
+ * `VITE_SITE_URL` origin is configured, making custom-domain deployments and forks zero-edit.
+ */
+function rewritePublicSiteOrigin(env: Record<string, string | undefined>): Plugin {
+  let outDir = path.resolve(process.cwd(), 'dist');
+
+  return {
+    name: 'rewrite-public-site-origin',
+    apply: 'build',
+    configResolved(resolved) {
+      outDir = path.resolve(resolved.root, resolved.build.outDir);
+    },
+    closeBundle() {
+      const targetOrigin = extractHttpOrigin(env.VITE_SITE_URL);
+      if (!targetOrigin || targetOrigin === DEFAULT_SITE_ORIGIN) {
+        return;
+      }
+
+      for (const relFile of ['index.html', 'robots.txt', 'sitemap.xml']) {
+        const filePath = path.join(outDir, relFile);
+        if (!fs.existsSync(filePath)) {
+          continue;
+        }
+        const raw = fs.readFileSync(filePath, 'utf8');
+        if (raw.includes(DEFAULT_SITE_ORIGIN)) {
+          fs.writeFileSync(filePath, raw.replaceAll(DEFAULT_SITE_ORIGIN, targetOrigin), 'utf8');
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const rootDir = process.cwd();
   const env = loadEnv(mode, rootDir, '');
@@ -185,6 +220,7 @@ export default defineConfig(({ mode }) => {
     plugins: [
       serveOrtRuntimeDev(ortVersion),
       pinProductionHeaders(env),
+      rewritePublicSiteOrigin(env),
       react(),
       tailwindcss(),
       ...(mode === 'test' ? [] : [cloudflare()]),

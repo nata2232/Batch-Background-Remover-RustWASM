@@ -3,6 +3,8 @@ name = "matte-core-wasm"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/nata2232/Batch-Background-Remover-RustWASM"
+homepage = "https://batch-background-remover.clouds-workers.workers.dev/"
 description = "Rust/WASM SIMD optical matting, brush refinement, and straight-alpha PNG/JPG encoding core"
 
 [lib]

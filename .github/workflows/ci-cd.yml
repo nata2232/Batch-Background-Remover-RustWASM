@@ -76,6 +76,7 @@ jobs:
 
       - name: Production build (ORT assets + tsc + Vite + 25 MiB & integrity guard)
         env:
+          VITE_SITE_URL: ${{ vars.VITE_SITE_URL }}
           VITE_MODEL_BASE_URL: ${{ vars.VITE_MODEL_BASE_URL }}
           VITE_BIREFNET_MODEL_PATH: ${{ vars.VITE_BIREFNET_MODEL_PATH }}
           VITE_BIREFNET_MODEL_SHA256: ${{ vars.VITE_BIREFNET_MODEL_SHA256 }}
@@ -101,9 +102,10 @@ jobs:
           VITE_BIREFNET_MODEL_PATH: ${{ vars.VITE_BIREFNET_MODEL_PATH }}
           VITE_FALLBACK_MODEL_PATH: ${{ vars.VITE_FALLBACK_MODEL_PATH }}
           R2_VERIFY_ORIGIN: ${{ vars.R2_VERIFY_ORIGIN }}
+          VITE_SITE_URL: ${{ vars.VITE_SITE_URL }}
         run: |
           MODEL_BASE="${VITE_MODEL_BASE_URL%/}"
-          ORIGIN_ARG="${R2_VERIFY_ORIGIN:-https://batch-background-remover.clouds-workers.workers.dev}"
+          ORIGIN_ARG="${R2_VERIFY_ORIGIN:-${VITE_SITE_URL:-https://batch-background-remover.clouds-workers.workers.dev}}"
           npm run verify:r2 -- "${MODEL_BASE}${VITE_BIREFNET_MODEL_PATH}" "${ORIGIN_ARG}"
           if [ -n "${VITE_FALLBACK_MODEL_PATH}" ]; then
             npm run verify:r2 -- "${MODEL_BASE}${VITE_FALLBACK_MODEL_PATH}" "${ORIGIN_ARG}"

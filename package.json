@@ -1,7 +1,29 @@
 {
   "name": "batch-background-remover",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "100% client-side, zero-upload 4K batch background remover powered by WebGPU AI and Rust/WASM SIMD optical matting.",
+  "license": "MIT",
+  "homepage": "https://batch-background-remover.clouds-workers.workers.dev/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nata2232/Batch-Background-Remover-RustWASM.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nata2232/Batch-Background-Remover-RustWASM/issues"
+  },
+  "keywords": [
+    "background-remover",
+    "webgpu",
+    "rust",
+    "webassembly",
+    "wasm-simd",
+    "onnxruntime-web",
+    "cloudflare-workers",
+    "privacy-first",
+    "client-side",
+    "birefnet"
+  ],
   "type": "module",
   "scripts": {
     "build:wasm": "wasm-pack build crates/matte-core-wasm --target web --release",

@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   Clipboard,
   ExternalLink,
+  GitHubMark,
   Layers,
   Loader2,
   LogoMark,
@@ -1475,15 +1476,26 @@ export function App() {
               <ShieldCheck size={13} className="text-[var(--status-ok)]" />
               <span>{t('FOOTER_LOCAL_NOTICE', locale)}</span>
             </span>
-            <a
-              href="/THIRD_PARTY_NOTICES.txt"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
-            >
-              <span>{t('THIRD_PARTY_LICENSES_LINK', locale)}</span>
-              <ExternalLink size={12} />
-            </a>
+            <div className="flex flex-wrap items-center gap-4">
+              <a
+                href="https://github.com/nata2232/Batch-Background-Remover-RustWASM"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+              >
+                <GitHubMark size={13} />
+                <span>{t('FOOTER_GITHUB_LINK', locale)}</span>
+              </a>
+              <a
+                href="/THIRD_PARTY_NOTICES.txt"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[36px] items-center gap-1.5 text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-4 transition hover:text-[var(--text-primary)]"
+              >
+                <span>{t('THIRD_PARTY_LICENSES_LINK', locale)}</span>
+                <ExternalLink size={12} />
+              </a>
+            </div>
           </div>
         </footer>
       </div>

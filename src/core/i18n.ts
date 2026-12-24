@@ -223,6 +223,7 @@ export type MessageKey =
   | 'BRUSH_SHORTCUT_ORIGINAL'
   | 'BRUSH_STROKE_APPLYING'
   | 'FOOTER_LOCAL_NOTICE'
+  | 'FOOTER_GITHUB_LINK'
   | 'ERROR_BOUNDARY_TITLE'
   | 'ERROR_BOUNDARY_DESC'
   | 'ERROR_BOUNDARY_RETRY_BTN'
@@ -490,6 +491,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SHORTCUT_ORIGINAL: 'Hold O for Original',
     BRUSH_STROKE_APPLYING: 'Refining…',
     FOOTER_LOCAL_NOTICE: '100% local processing · Zero uploads',
+    FOOTER_GITHUB_LINK: 'GitHub',
     ERROR_BOUNDARY_TITLE: 'Something went wrong in the studio',
     ERROR_BOUNDARY_DESC:
       'An unexpected rendering error occurred. Your local files and saved OPFS results remain private on this device.',
@@ -756,6 +758,7 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     BRUSH_SHORTCUT_ORIGINAL: 'Giữ O xem ảnh gốc',
     BRUSH_STROKE_APPLYING: 'Đang tinh chỉnh…',
     FOOTER_LOCAL_NOTICE: '100% xử lý tại máy · Không upload',
+    FOOTER_GITHUB_LINK: 'GitHub',
     ERROR_BOUNDARY_TITLE: 'Đã xảy ra sự cố không mong muốn',
     ERROR_BOUNDARY_DESC:
       'Đã xảy ra lỗi hiển thị ngoài ý muốn. Các tệp cục bộ và kết quả đã lưu trong OPFS vẫn an toàn trên thiết bị.',

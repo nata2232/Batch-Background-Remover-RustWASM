@@ -16,6 +16,7 @@ const targetUrl = process.argv[2] ?? process.env.R2_MODEL_TEST_URL;
 const rawOrigin = (
   process.argv[3] ??
   process.env.R2_VERIFY_ORIGIN ??
+  process.env.VITE_SITE_URL ??
   'https://batch-background-remover.clouds-workers.workers.dev'
 ).trim();
 
