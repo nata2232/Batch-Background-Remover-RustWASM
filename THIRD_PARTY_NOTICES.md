@@ -47,17 +47,17 @@ This application's original source code (TypeScript/React UI, Web Workers, and R
 ### Rust / WASM Core (`crates/matte-core-wasm` — `wasm32-unknown-unknown`)
 - **`wasm-bindgen`** (`0.2.130`), **`wasm-bindgen-shared`** (`0.2.130`), **`wasm-bindgen-macro`** (`0.2.130`), **`wasm-bindgen-macro-support`** (`0.2.130`): MIT OR Apache-2.0 — https://github.com/wasm-bindgen/wasm-bindgen
 - **`bytemuck`** (`1.25.2`): Zlib OR Apache-2.0 OR MIT — https://github.com/Lokathor/bytemuck
-- **`png`** (`0.17.16`): MIT OR Apache-2.0 — https://github.com/image-rs/image-png
+- **`png`** (`0.18.1`): MIT OR Apache-2.0 — https://github.com/image-rs/image-png
+- **`fdeflate`** (`0.3.7`): MIT OR Apache-2.0 — https://github.com/image-rs/fdeflate
+- **`crc32fast`** (`1.5.6`): MIT OR Apache-2.0 — https://github.com/srijs/rust-crc32fast
 - **`jpeg-encoder`** (`0.6.1`): (MIT OR Apache-2.0) AND IJG — https://github.com/vstroebel/jpeg-encoder
   - *Required IJG Attribution*: "this software is based in part on the work of the Independent JPEG Group."
 - **`lz4_flex`** (`0.11.7`): MIT License — https://github.com/pseitz/lz4_flex
 - **`flate2`** (`1.1.11`, transitive): MIT OR Apache-2.0 — https://github.com/rust-lang/flate2-rs
-- **`fdeflate`** (`0.3.7`, transitive): MIT OR Apache-2.0 — https://github.com/image-rs/fdeflate
 - **`miniz_oxide`** (`0.8.9`, `0.9.1`, transitive): MIT OR Zlib OR Apache-2.0 — https://github.com/Frommi/miniz_oxide
 - **`zlib-rs`** (`0.6.9`, transitive): Zlib License — https://github.com/trifectatechfoundation/zlib-rs
-- **`crc32fast`** (`1.5.6`, transitive): MIT OR Apache-2.0 — https://github.com/srijs/rust-crc32fast
 - **`adler2`** (`2.0.1`, transitive): 0BSD OR MIT OR Apache-2.0 — https://github.com/oyvindln/adler2
 - **`simd-adler32`** (`0.3.10`, transitive): MIT License — https://github.com/mcountryman/simd-adler32
-- **`bitflags`** (`1.3.2`, transitive): MIT OR Apache-2.0 — https://github.com/bitflags/bitflags
+- **`bitflags`** (`2.13.2`, transitive): MIT OR Apache-2.0 — https://github.com/bitflags/bitflags
 - **`cfg-if`** (`1.0.5`, transitive): MIT OR Apache-2.0 — https://github.com/rust-lang/cfg-if
 - **Proc-macro build dependencies** (`bumpalo` `3.20.4`, `proc-macro2` `1.0.107`, `quote` `1.0.47`, `rustversion` `1.0.23`, `syn` `3.0.10`, `unicode-ident` `1.0.27`): MIT OR Apache-2.0 (`unicode-ident`: `(MIT OR Apache-2.0) AND Unicode-3.0`).

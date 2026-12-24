@@ -561,6 +561,11 @@ pub fn apply_export_preset(
     // PNG output (transparent straight-alpha OR solid-color background)
     let out_w32 = u32::try_from(out_w).map_err(|_| "Output width exceeds PNG limit")?;
     let out_h32 = u32::try_from(out_h).map_err(|_| "Output height exceeds PNG limit")?;
+    // Zero-copy fast path when no crop, padding, aspect expansion, or background fill is needed
+    if !opts.bg_solid && crop_x == 0 && crop_y == 0 && out_w == src_w && out_h == src_h {
+        return encode_straight_rgba_png(src_rgba, out_w32, out_h32);
+    }
+
     let out_rgba_bytes = out_pixels
         .checked_mul(4)
         .ok_or_else(|| "PNG output buffer size overflow".to_string())?;
@@ -568,14 +573,11 @@ pub fn apply_export_preset(
     let dst_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut out_rgba);
     if opts.bg_solid {
         dst_px.fill([opts.bg_rgb[0], opts.bg_rgb[1], opts.bg_rgb[2], 255]);
-    }
-
-    for dy in 0..crop_h {
-        let srow = (crop_y + dy) * src_w;
-        let drow = (offset_y + dy) * out_w;
-        for dx in 0..crop_w {
-            let [sr, sg, sb, sa] = src_px[srow + crop_x + dx];
-            if opts.bg_solid {
+        for dy in 0..crop_h {
+            let srow = (crop_y + dy) * src_w;
+            let drow = (offset_y + dy) * out_w;
+            for dx in 0..crop_w {
+                let [sr, sg, sb, sa] = src_px[srow + crop_x + dx];
                 if sa == 0 {
                     continue;
                 }
@@ -585,9 +587,13 @@ pub fn apply_export_preset(
                 let g = ((u16::from(sg) * a + u16::from(opts.bg_rgb[1]) * inv_a + 127) / 255) as u8;
                 let b = ((u16::from(sb) * a + u16::from(opts.bg_rgb[2]) * inv_a + 127) / 255) as u8;
                 dst_px[drow + offset_x + dx] = [r, g, b, 255];
-            } else {
-                dst_px[drow + offset_x + dx] = [sr, sg, sb, sa];
             }
+        }
+    } else {
+        for dy in 0..crop_h {
+            let s_start = (crop_y + dy) * src_w + crop_x;
+            let d_start = (offset_y + dy) * out_w + offset_x;
+            dst_px[d_start..d_start + crop_w].copy_from_slice(&src_px[s_start..s_start + crop_w]);
         }
     }
 
