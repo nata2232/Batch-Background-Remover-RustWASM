@@ -33,6 +33,30 @@ pub(super) fn is_strict_bg_pixel(
     true
 }
 
+#[inline(always)]
+fn is_strict_bg_at(
+    x: usize,
+    y: usize,
+    px: [u8; 4],
+    bg_i32: [i32; 3],
+    bg_field: Option<&StudioBgField>,
+    tight_bg_tol_sq_i32: i32,
+    max_bg_chroma_u8: u8,
+) -> bool {
+    let d2 = if let Some(field) = bg_field {
+        field.bg_dist_sq_i32(x, y, px)
+    } else {
+        rgb_dist_sq_i32(px[0], px[1], px[2], bg_i32)
+    };
+    if d2 > tight_bg_tol_sq_i32 {
+        return false;
+    }
+    if max_bg_chroma_u8 < 255 && rgb_chroma_u8(px[0], px[1], px[2]) > max_bg_chroma_u8 {
+        return false;
+    }
+    true
+}
+
 /// High-speed Scanline Span Flood Fill from all 4 borders at full native resolution.
 /// Const-generic `CHECK_CHROMA` + `USE_SHIELD` + slice-zipped neighbor scans eliminate per-pixel
 /// bounds checks and keep zero overhead when `AiToneShield` is inactive (`< 65ms` at 3840x4352).
@@ -593,8 +617,7 @@ pub(super) fn scanline_flood_fill_with_field(
         if use_shield && shield.blocks_bg_flood(x, y, ai) {
             return false;
         }
-        let bg_xy = field.eval_i32(x, y);
-        if rgb_dist_sq_i32(px[0], px[1], px[2], bg_xy) > tight_bg_tol_sq_i32 {
+        if field.bg_dist_sq_i32(x, y, px) > tight_bg_tol_sq_i32 {
             return false;
         }
         if check_chroma && rgb_chroma_u8(px[0], px[1], px[2]) > max_bg_chroma_u8 {
@@ -743,13 +766,15 @@ fn flood_interior_hole_component(
     interior_bg_pixels: &mut Vec<u32>,
     any_kept_interior: &mut bool,
 ) {
-    let eval_bg = |x: usize, y: usize| -> [i32; 3] {
-        bg_field.map_or(bg_i32, |field| field.eval_i32(x, y))
-    };
     hq.clear();
     let mut h_head = 0usize;
     let mut ai_sum = 0u64;
     let mut zero_ai_count = 0usize;
+    let mut checker_b1_hits = 0usize;
+    let mut checker_b2_hits = 0usize;
+    let mut checker_flat_hits = 0usize;
+    let is_checker = bg_field.is_some_and(StudioBgField::is_checkerboard);
+    let is_unphased_checker = bg_field.is_some_and(StudioBgField::is_unphased_checkerboard);
     state[start] = STATE_HOLE_VISITED;
     hq.push(start as u32);
 
@@ -764,14 +789,38 @@ fn flood_interior_hole_component(
 
         let y = idx / width;
         let x = idx - y * width;
+        if is_checker {
+            if let Some(field) = bg_field {
+                if let Some(is_b1) = field.checkerboard_tile_parity(x, y, pixels[idx]) {
+                    if is_b1 {
+                        checker_b1_hits += 1;
+                    } else {
+                        checker_b2_hits += 1;
+                    }
+                    if is_unphased_checker && x + 1 < width && y + 1 < height {
+                        let p0 = pixels[idx];
+                        let px1 = pixels[idx + 1];
+                        let py1 = pixels[idx + width];
+                        let gx = p0[0].abs_diff(px1[0]).max(p0[1].abs_diff(px1[1])).max(p0[2].abs_diff(px1[2]));
+                        let gy = p0[0].abs_diff(py1[0]).max(p0[1].abs_diff(py1[1])).max(p0[2].abs_diff(py1[2]));
+                        if gx <= 6 && gy <= 6 {
+                            checker_flat_hits += 1;
+                        }
+                    }
+                }
+            }
+        }
 
         if y > 0 {
             let ni = idx - width;
             if state[ni] == STATE_FG
                 && !shield.blocks_interior_hole(x, y - 1, coarse_alpha[ni])
-                && is_strict_bg_pixel(
+                && is_strict_bg_at(
+                    x,
+                    y - 1,
                     pixels[ni],
-                    eval_bg(x, y - 1),
+                    bg_i32,
+                    bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -784,9 +833,12 @@ fn flood_interior_hole_component(
             let ni = idx + width;
             if state[ni] == STATE_FG
                 && !shield.blocks_interior_hole(x, y + 1, coarse_alpha[ni])
-                && is_strict_bg_pixel(
+                && is_strict_bg_at(
+                    x,
+                    y + 1,
                     pixels[ni],
-                    eval_bg(x, y + 1),
+                    bg_i32,
+                    bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -799,9 +851,12 @@ fn flood_interior_hole_component(
             let ni = idx - 1;
             if state[ni] == STATE_FG
                 && !shield.blocks_interior_hole(x - 1, y, coarse_alpha[ni])
-                && is_strict_bg_pixel(
+                && is_strict_bg_at(
+                    x - 1,
+                    y,
                     pixels[ni],
-                    eval_bg(x - 1, y),
+                    bg_i32,
+                    bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -814,9 +869,12 @@ fn flood_interior_hole_component(
             let ni = idx + 1;
             if state[ni] == STATE_FG
                 && !shield.blocks_interior_hole(x + 1, y, coarse_alpha[ni])
-                && is_strict_bg_pixel(
+                && is_strict_bg_at(
+                    x + 1,
+                    y,
                     pixels[ni],
-                    eval_bg(x + 1, y),
+                    bg_i32,
+                    bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
                 )
@@ -828,8 +886,26 @@ fn flood_interior_hole_component(
     }
 
     let comp_len = hq.len();
+    let proven_checker_hole = if !is_checker {
+        false
+    } else if !is_unphased_checker {
+        checker_b1_hits >= 4 && checker_b2_hits >= 4
+    } else {
+        // AI phase-slipped checkerboard proof: pocket must contain BOTH dark (B1) and light (B2)
+        // tiles with strong flat-tile concentration (rejects single-tone white fills and
+        // high-frequency neutral embroidery/fur textures!).
+        let total_hits = checker_b1_hits + checker_b2_hits;
+        let min_hits = checker_b1_hits.min(checker_b2_hits);
+        min_hits >= 10
+            && total_hits.saturating_mul(100) >= comp_len.saturating_mul(55)
+            && min_hits.saturating_mul(100) >= comp_len.saturating_mul(12)
+            && checker_flat_hits.saturating_mul(100) >= comp_len.saturating_mul(42)
+    };
     let mut should_cut = if remove_all_interior_holes {
         comp_len >= MIN_INTERIOR_HOLE_PX
+    } else if proven_checker_hole {
+        // M3 Dual-Tile Proof: enclosed pocket contains both B1 & B2 flat checkerboard tiles!
+        true
     } else {
         let mean_ai = ai_sum / comp_len.max(1) as u64;
         let strict_ai = comp_len >= MIN_AI_HOLE_PX && mean_ai < AI_HOLE_STRICT_MEAN_MAX;
@@ -893,8 +969,9 @@ fn flood_interior_hole_component(
         strict_ai || topo_partial_ai
     };
 
-    // Shaded-white specular highlight guard (e.g. bright #FFFFFF highlight on cool-gray shaded sock/lace)
-    if should_cut && !remove_all_interior_holes && is_light_bg {
+    // Shaded-white specular highlight guard (e.g. bright #FFFFFF highlight on cool-gray shaded sock/lace).
+    // Never override a verified dual-phase M3 checkerboard hole.
+    if should_cut && !remove_all_interior_holes && !proven_checker_hole && is_light_bg {
         let max_highlight_px = ((180.0 * scale * scale).min(2400.0)) as usize;
         if comp_len <= max_highlight_px {
             let probe_off = (2.0 * scale).round().clamp(2.0, 8.0) as usize;
@@ -1052,33 +1129,40 @@ pub(super) fn detect_interior_holes(
     let mut hq: Vec<u32> = Vec::new();
     let mut any_kept_interior = false;
     let mut edt_cap = 0u8;
-    let eval_bg_idx = |idx: usize| -> [i32; 3] {
+    let is_checker = bg_field.is_some_and(StudioBgField::is_checkerboard);
+    let matches_strict_idx = |idx: usize| -> bool {
         if let Some(field) = bg_field {
             let y = idx / width;
             let x = idx - y * width;
-            field.eval_i32(x, y)
+            is_strict_bg_at(
+                x,
+                y,
+                pixels[idx],
+                bg_i32,
+                Some(field),
+                tight_bg_tol_sq_i32,
+                max_bg_chroma_u8,
+            )
         } else {
-            bg_i32
+            is_strict_bg_pixel(pixels[idx], bg_i32, tight_bg_tol_sq_i32, max_bg_chroma_u8)
         }
     };
 
-    if remove_all_interior_holes {
+    if remove_all_interior_holes || is_checker {
         let shield_active = shield.is_active();
         for start in 0..n {
-            if state[start] == STATE_FG
-                && is_strict_bg_pixel(
-                    pixels[start],
-                    eval_bg_idx(start),
-                    tight_bg_tol_sq_i32,
-                    max_bg_chroma_u8,
-                )
-            {
+            if state[start] == STATE_FG && matches_strict_idx(start) {
                 if shield_active {
                     let sy = start / width;
                     let sx = start - sy * width;
                     if shield.blocks_interior_hole(sx, sy, coarse_alpha[start]) {
                         continue;
                     }
+                }
+                if !remove_all_interior_holes && edt_cap == 0 {
+                    let cap = (96.0 * scale).ceil().clamp(64.0, f32::from(EDT_MAX_RADIUS)) as u8;
+                    compute_bounded_edt_px(state, width, height, cap, edt_buf);
+                    edt_cap = cap;
                 }
                 flood_interior_hole_component(
                     start,
@@ -1089,12 +1173,12 @@ pub(super) fn detect_interior_holes(
                     shield,
                     state,
                     edt_buf,
-                    0,
+                    edt_cap,
                     bg_i32,
                     bg_field,
                     tight_bg_tol_sq_i32,
                     max_bg_chroma_u8,
-                    true,
+                    remove_all_interior_holes,
                     is_light_bg,
                     is_dark_bg,
                     scale,
@@ -1105,59 +1189,110 @@ pub(super) fn detect_interior_holes(
             }
         }
     } else {
-        // Fast chunked prefilter avoids allocating `hole_seeds` and lazily computes exterior
-        // Meijster EDT (`edt_buf`) ONLY upon encountering the first real strict-BG interior hole
-        // candidate (zero extra full-frame scan when no interior candidates exist!).
+        // Fast SWAR u64 prefilter skips 8 pixels in 2 integer instructions whenever all 8 are
+        // `STATE_BG` (`255`) / `STATE_HOLE_VISITED` (`254`) or all 8 have `coarse_alpha >= 128`
+        // (> `AI_HOLE_SEED_PREFILTER_MAX = 24`), lazily computing exterior Meijster EDT ONLY on
+        // the first real interior hole candidate.
+        const HI_BIT_MASK: u64 = 0x8080_8080_8080_8080;
+        const NON_FG_MASK: u64 = 0xFEFE_FEFE_FEFE_FEFE;
         let mut base = 0usize;
-        while base < n {
-            let end = (base + 64).min(n);
-            let has_candidate = state[base..end]
-                .iter()
-                .zip(&coarse_alpha[base..end])
-                .any(|(&st, &ca)| st == STATE_FG && ca < AI_HOLE_SEED_PREFILTER_MAX);
-            if has_candidate {
-                for start in base..end {
-                    if state[start] == STATE_FG
-                        && coarse_alpha[start] < AI_HOLE_SEED_PREFILTER_MAX
-                        && is_strict_bg_pixel(
-                            pixels[start],
-                            eval_bg_idx(start),
-                            tight_bg_tol_sq_i32,
-                            max_bg_chroma_u8,
-                        )
-                    {
-                        if edt_cap == 0 {
-                            let cap =
-                                (96.0 * scale).ceil().clamp(64.0, f32::from(EDT_MAX_RADIUS)) as u8;
-                            compute_bounded_edt_px(state, width, height, cap, edt_buf);
-                            edt_cap = cap;
+        while base + 8 <= n {
+            let st_w = u64::from_ne_bytes([
+                state[base],
+                state[base + 1],
+                state[base + 2],
+                state[base + 3],
+                state[base + 4],
+                state[base + 5],
+                state[base + 6],
+                state[base + 7],
+            ]);
+            if (st_w & NON_FG_MASK) != NON_FG_MASK {
+                let ai_w = u64::from_ne_bytes([
+                    coarse_alpha[base],
+                    coarse_alpha[base + 1],
+                    coarse_alpha[base + 2],
+                    coarse_alpha[base + 3],
+                    coarse_alpha[base + 4],
+                    coarse_alpha[base + 5],
+                    coarse_alpha[base + 6],
+                    coarse_alpha[base + 7],
+                ]);
+                if (ai_w & HI_BIT_MASK) != HI_BIT_MASK {
+                    for start in base..base + 8 {
+                        if state[start] == STATE_FG
+                            && coarse_alpha[start] < AI_HOLE_SEED_PREFILTER_MAX
+                            && matches_strict_idx(start)
+                        {
+                            if edt_cap == 0 {
+                                let cap = (96.0 * scale)
+                                    .ceil()
+                                    .clamp(64.0, f32::from(EDT_MAX_RADIUS))
+                                    as u8;
+                                compute_bounded_edt_px(state, width, height, cap, edt_buf);
+                                edt_cap = cap;
+                            }
+                            flood_interior_hole_component(
+                                start,
+                                width,
+                                height,
+                                pixels,
+                                coarse_alpha,
+                                shield,
+                                state,
+                                edt_buf,
+                                edt_cap,
+                                bg_i32,
+                                bg_field,
+                                tight_bg_tol_sq_i32,
+                                max_bg_chroma_u8,
+                                false,
+                                is_light_bg,
+                                is_dark_bg,
+                                scale,
+                                &mut hq,
+                                &mut interior_bg_pixels,
+                                &mut any_kept_interior,
+                            );
                         }
-                        flood_interior_hole_component(
-                            start,
-                            width,
-                            height,
-                            pixels,
-                            coarse_alpha,
-                            shield,
-                            state,
-                            edt_buf,
-                            edt_cap,
-                            bg_i32,
-                            bg_field,
-                            tight_bg_tol_sq_i32,
-                            max_bg_chroma_u8,
-                            false,
-                            is_light_bg,
-                            is_dark_bg,
-                            scale,
-                            &mut hq,
-                            &mut interior_bg_pixels,
-                            &mut any_kept_interior,
-                        );
                     }
                 }
             }
-            base = end;
+            base += 8;
+        }
+        for start in base..n {
+            if state[start] == STATE_FG
+                && coarse_alpha[start] < AI_HOLE_SEED_PREFILTER_MAX
+                && matches_strict_idx(start)
+            {
+                if edt_cap == 0 {
+                    let cap = (96.0 * scale).ceil().clamp(64.0, f32::from(EDT_MAX_RADIUS)) as u8;
+                    compute_bounded_edt_px(state, width, height, cap, edt_buf);
+                    edt_cap = cap;
+                }
+                flood_interior_hole_component(
+                    start,
+                    width,
+                    height,
+                    pixels,
+                    coarse_alpha,
+                    shield,
+                    state,
+                    edt_buf,
+                    edt_cap,
+                    bg_i32,
+                    bg_field,
+                    tight_bg_tol_sq_i32,
+                    max_bg_chroma_u8,
+                    false,
+                    is_light_bg,
+                    is_dark_bg,
+                    scale,
+                    &mut hq,
+                    &mut interior_bg_pixels,
+                    &mut any_kept_interior,
+                );
+            }
         }
     }
 

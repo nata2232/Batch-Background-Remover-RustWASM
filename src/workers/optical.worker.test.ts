@@ -54,6 +54,7 @@ vi.mock('../../crates/matte-core-wasm/pkg/matte_core_wasm.js', () => ({
   decode_png_rgba: (...args: unknown[]) => mockDecodePngRgba(...args),
   process_optical_matte: (...args: unknown[]) => mockProcessOpticalMatte(...args),
   export_from_base_png: (...args: unknown[]) => mockExportFromBasePng(...args),
+  export_from_base_png_with_print: (...args: unknown[]) => mockExportFromBasePng(...args),
 }));
 
 vi.mock('./imageDecoder', () => {
@@ -488,5 +489,40 @@ describe('optical.worker', () => {
       (m) => m.type === 'WORKER_ERROR' || m.type === 'MATTE_RESULT',
     );
     expect(mockDecodePngRgba).not.toHaveBeenCalled();
+  });
+
+  it('bypasses identity PNG fast path when printAlphaMode is dtf_halftone and forwards dot pitch to WASM', async () => {
+    const opfs = createFakeOpfsRoot();
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => opfs.root },
+    });
+    mockExportFromBasePng.mockReturnValue(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 9]));
+
+    const { sendAndWait } = await bootOpticalWorker();
+    const baseBuf = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]).buffer;
+
+    const resp = await sendAndWait(
+      {
+        type: 'EXPORT_ITEM',
+        requestId: 'exp_dtf_1',
+        jobId: 'job_dtf',
+        itemId: 'item_dtf',
+        bbox: { x: 0, y: 0, width: 4, height: 4 },
+        preset: {
+          ...DEFAULT_TRANSPARENT_PNG_PRESET,
+          printAlphaMode: 'dtf_halftone',
+          halftoneDotPx: 4,
+        },
+        basePngBuffer: baseBuf,
+      },
+      (m) => m.type === 'EXPORT_RESULT' || m.type === 'WORKER_ERROR',
+    );
+
+    expect(resp.type).toBe('EXPORT_RESULT');
+    expect(mockExportFromBasePng).toHaveBeenCalledTimes(1);
+    const args = mockExportFromBasePng.mock.calls[0];
+    expect(args?.[14]).toBe(2); // PrintAlphaMode::DtfHalftone
+    expect(args?.[15]).toBe(4); // halftone_dot_px
   });
 });

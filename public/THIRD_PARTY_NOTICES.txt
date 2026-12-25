@@ -71,3 +71,13 @@ Upstream Source Code:
 - Proc-macro build crates: bumpalo (3.20.4), proc-macro2 (1.0.107), quote (1.0.47),
   rustversion (1.0.23), syn (3.0.10) [MIT OR Apache-2.0];
   unicode-ident (1.0.27) [(MIT OR Apache-2.0) AND Unicode-3.0].
+
+5. OPTICAL & COLOR-SPACE ALGORITHMIC ATTRIBUTIONS (CLEAN-ROOM / PERMISSIVE)
+---------------------------------------------------------------------------
+- Oklab Perceptual Color Space (Bjorn Ottosson, 2020; W3C CSS Color 4 M1 matrix):
+  MIT / Public Domain (https://bottosson.github.io/posts/oklab/)
+- Exact Euclidean Distance Transform (Meijster, Roerdink, Hesselink, 2000):
+  Clean-room pure-Rust implementation.
+- 64x64 Blue-Noise Halftone Matrix (DTF/DTG Print Export):
+  Clean-room Ulichney (1993) Void-and-Cluster toroidal Gaussian generation
+  (expired 1993 patents, CC0-compatible methodology).

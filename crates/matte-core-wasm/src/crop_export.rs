@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use jpeg_encoder::{ColorType, Encoder};
 
+use crate::blue_noise::{BLUE_NOISE_64X64, BLUE_NOISE_DIM, BLUE_NOISE_MASK};
 use crate::png_encode::encode_straight_rgba_png;
 
 pub const SPECKLE_MIN_PIXELS: usize = 12;
@@ -37,6 +38,31 @@ impl AspectRatioMode {
     }
 }
 
+/// Transparent PNG alpha finishing mode for commercial DTF / DTG garment printing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrintAlphaMode {
+    /// Standard continuous 8-bit straight alpha (default for web/design).
+    #[default]
+    Standard = 0,
+    /// DTF-Safe ramp: clears faint semi-transparent haze (`alpha < 38`) and promotes
+    /// strong pixels (`alpha >= 184`) to `255` with a smooth Hermite transition in between,
+    /// sharply reducing DTF white-underbase crust while preserving smooth edges.
+    DtfSafe = 1,
+    /// DTF `64x64` Void-and-Cluster Blue-Noise Halftone: converts semi-transparent pixels
+    /// into strictly binary `{0, 255}` stochastic dots with zero moire and 0% underbase crust.
+    DtfHalftone = 2,
+}
+
+impl PrintAlphaMode {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::DtfSafe,
+            2 => Self::DtfHalftone,
+            _ => Self::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExportPresetOptions {
     pub auto_trim: bool,
@@ -46,6 +72,85 @@ pub struct ExportPresetOptions {
     pub bg_rgb: [u8; 3],
     pub output_jpg: bool,
     pub jpg_quality: u8,
+    pub print_alpha_mode: PrintAlphaMode,
+    pub halftone_dot_px: u8,
+}
+
+/// Applies DTF / DTG print-ready alpha finishing directly in-place on straight-alpha RGBA8.
+/// - `DtfSafe`: 256-entry LUT zeroing faint haze (`alpha < 38`) and snapping `alpha >= 184` to 255.
+/// - `DtfHalftone`: strictly binary `{0, 255}` blue-noise stochastic halftone (`dot_px` in `1..=8`).
+pub fn apply_print_alpha_mode_in_place(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    mode: PrintAlphaMode,
+    halftone_dot_px: u8,
+) {
+    if mode == PrintAlphaMode::Standard || width == 0 || height == 0 {
+        return;
+    }
+    let Some(expected_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if rgba.len() != expected_len {
+        return;
+    }
+
+    let pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(rgba);
+    match mode {
+        PrintAlphaMode::Standard => {}
+        PrintAlphaMode::DtfSafe => {
+            const LOW: f32 = 38.0;
+            const HIGH: f32 = 184.0;
+            const SPAN: f32 = HIGH - LOW;
+            let mut lut = [0u8; 256];
+            for (a, slot) in lut.iter_mut().enumerate() {
+                if a < 38 {
+                    *slot = 0;
+                } else if a >= 184 {
+                    *slot = 255;
+                } else {
+                    let t = (a as f32 - LOW) / SPAN;
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    *slot = (smooth.powf(0.75) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            for px in pixels {
+                let new_a = lut[usize::from(px[3])];
+                if new_a == 0 {
+                    *px = [0, 0, 0, 0];
+                } else {
+                    px[3] = new_a;
+                }
+            }
+        }
+        PrintAlphaMode::DtfHalftone => {
+            // Physical DTF dot size (1..=8 px, default 3px ~ 100 LPI at 300 DPI).
+            // Noise floor < 8 (< 3% coverage) prevents stray 100%-opacity salt speckles in blank BG;
+            // >= 248 (>= 97%) snaps cleanly to solid ink.
+            let dot = usize::from(halftone_dot_px.clamp(1, 8));
+            for y in 0..height {
+                let by = ((y / dot) & BLUE_NOISE_MASK) * BLUE_NOISE_DIM;
+                let row = y * width;
+                for x in 0..width {
+                    let px = &mut pixels[row + x];
+                    let a = px[3];
+                    if a < 8 {
+                        *px = [0, 0, 0, 0];
+                    } else if a >= 248 {
+                        px[3] = 255;
+                    } else {
+                        let thresh = BLUE_NOISE_64X64[by + ((x / dot) & BLUE_NOISE_MASK)];
+                        if a > thresh {
+                            px[3] = 255;
+                        } else {
+                            *px = [0, 0, 0, 0];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Removes isolated tiny foreground noise islands (`< min_speckle_px` 4-connected pixels)
@@ -561,8 +666,14 @@ pub fn apply_export_preset(
     // PNG output (transparent straight-alpha OR solid-color background)
     let out_w32 = u32::try_from(out_w).map_err(|_| "Output width exceeds PNG limit")?;
     let out_h32 = u32::try_from(out_h).map_err(|_| "Output height exceeds PNG limit")?;
-    // Zero-copy fast path when no crop, padding, aspect expansion, or background fill is needed
-    if !opts.bg_solid && crop_x == 0 && crop_y == 0 && out_w == src_w && out_h == src_h {
+    // Zero-copy fast path when no crop, padding, aspect expansion, print finishing, or BG fill is needed
+    if !opts.bg_solid
+        && opts.print_alpha_mode == PrintAlphaMode::Standard
+        && crop_x == 0
+        && crop_y == 0
+        && out_w == src_w
+        && out_h == src_h
+    {
         return encode_straight_rgba_png(src_rgba, out_w32, out_h32);
     }
 
@@ -594,6 +705,15 @@ pub fn apply_export_preset(
             let s_start = (crop_y + dy) * src_w + crop_x;
             let d_start = (offset_y + dy) * out_w + offset_x;
             dst_px[d_start..d_start + crop_w].copy_from_slice(&src_px[s_start..s_start + crop_w]);
+        }
+        if opts.print_alpha_mode != PrintAlphaMode::Standard {
+            apply_print_alpha_mode_in_place(
+                &mut out_rgba,
+                out_w,
+                out_h,
+                opts.print_alpha_mode,
+                opts.halftone_dot_px,
+            );
         }
     }
 
@@ -682,6 +802,8 @@ mod tests {
                 bg_rgb: [255, 255, 255],
                 output_jpg: false,
                 jpg_quality: 92,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         )
         .expect("preset PNG must succeed");
@@ -713,6 +835,8 @@ mod tests {
                 bg_rgb: [255, 255, 255],
                 output_jpg: false,
                 jpg_quality: 92,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         );
         assert!(err_32k.is_err(), "1x32768 -> 1:1 PNG must return Err");
@@ -737,6 +861,8 @@ mod tests {
                 bg_rgb: [255, 255, 255],
                 output_jpg: true,
                 jpg_quality: 90,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         );
         assert!(err_40k.is_err(), "1x40000 -> 1:1 JPG must return Err");
@@ -761,6 +887,8 @@ mod tests {
                 bg_rgb: [255, 255, 255],
                 output_jpg: false,
                 jpg_quality: 92,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         );
         assert!(err_10k.is_err(), "100 MP export must exceed MAX_EXPORT_PIXELS");
@@ -796,6 +924,8 @@ mod tests {
                 bg_rgb: [250, 248, 240],
                 output_jpg: false,
                 jpg_quality: 92,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         )
         .expect("4:5 PNG must succeed");
@@ -816,6 +946,8 @@ mod tests {
                 bg_rgb: [255, 255, 255],
                 output_jpg: true,
                 jpg_quality: 90,
+                print_alpha_mode: PrintAlphaMode::Standard,
+                halftone_dot_px: 3,
             },
         )
         .expect("4:5 JPG must succeed");
@@ -843,6 +975,138 @@ mod tests {
         assert!(empty_buf.is_empty() && ew == 0 && eh == 0);
         let (zero_buf, zw, zh) = downscale_straight_rgba_thumbnail(&[], 0, 10, 32);
         assert!(zero_buf.is_empty() && zw == 0 && zh == 0);
+    }
+
+    #[test]
+    fn blue_noise_matrix_has_exact_uniform_histogram_and_dtf_modes_match_print_physics() {
+        // 1. Verify exact 16x uniform histogram across all 256 byte thresholds
+        let mut counts = [0u16; 256];
+        for &v in &BLUE_NOISE_64X64 {
+            counts[usize::from(v)] += 1;
+        }
+        for (val, &cnt) in counts.iter().enumerate() {
+            assert_eq!(cnt, 16, "BLUE_NOISE_64X64 must contain value {val} exactly 16 times");
+        }
+
+        // 2. DtfSafe: zeroes faint haze (alpha < 38), snaps >= 184 to 255, monotonic in between
+        let w = 256usize;
+        let h = 4usize;
+        let mut ramp_rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                ramp_rgba[i..i + 4].copy_from_slice(&[240, 80, 40, x as u8]);
+            }
+        }
+        let dtf_safe_png = apply_export_preset(
+            &ramp_rgba,
+            w,
+            h,
+            CleanAlphaBBox {
+                x: 0,
+                y: 0,
+                width: w as u32,
+                height: h as u32,
+            },
+            ExportPresetOptions {
+                auto_trim: false,
+                padding_percent: 0,
+                aspect_mode: AspectRatioMode::Original,
+                bg_solid: false,
+                bg_rgb: [255, 255, 255],
+                output_jpg: false,
+                jpg_quality: 92,
+                print_alpha_mode: PrintAlphaMode::DtfSafe,
+                halftone_dot_px: 3,
+            },
+        )
+        .expect("DtfSafe PNG must succeed");
+        let (safe_dec, _, _) = decode_straight_rgba_png(&dtf_safe_png).expect("decode DtfSafe");
+        let mut prev_a = 0u8;
+        for x in 0..256 {
+            let a = safe_dec[x * 4 + 3];
+            assert!(a >= prev_a, "DtfSafe ramp must be monotonic at x={x}: {a} < {prev_a}");
+            prev_a = a;
+            if x < 38 {
+                assert_eq!(
+                    &safe_dec[x * 4..x * 4 + 4],
+                    &[0, 0, 0, 0],
+                    "DtfSafe must clear alpha < 38 at x={x}"
+                );
+            } else if x >= 184 {
+                assert_eq!(a, 255, "DtfSafe must snap alpha >= 184 to 255 at x={x}");
+            }
+        }
+
+        // 3. DtfHalftone: strictly binary {0, 255} across dot pitches, exact coverage +/-1.5%,
+        //    and zero salt dust for faint noise alpha=4
+        for &dot_px in &[1u8, 3u8, 4u8] {
+            let hw = 192usize;
+            let hh = 192usize;
+            for &target_a in &[4u8, 64u8, 128u8, 192u8, 252u8] {
+                let mut patch = vec![0u8; hw * hh * 4];
+                for px in patch.as_chunks_mut::<4>().0 {
+                    *px = [220, 45, 90, target_a];
+                }
+                let ht_png = apply_export_preset(
+                    &patch,
+                    hw,
+                    hh,
+                    CleanAlphaBBox {
+                        x: 0,
+                        y: 0,
+                        width: hw as u32,
+                        height: hh as u32,
+                    },
+                    ExportPresetOptions {
+                        auto_trim: false,
+                        padding_percent: 0,
+                        aspect_mode: AspectRatioMode::Original,
+                        bg_solid: false,
+                        bg_rgb: [255, 255, 255],
+                        output_jpg: false,
+                        jpg_quality: 92,
+                        print_alpha_mode: PrintAlphaMode::DtfHalftone,
+                        halftone_dot_px: dot_px,
+                    },
+                )
+                .expect("DtfHalftone PNG must succeed");
+                let (ht_dec, _, _) =
+                    decode_straight_rgba_png(&ht_png).expect("decode DtfHalftone");
+
+                let mut solid_cnt = 0usize;
+                for px in ht_dec.as_chunks::<4>().0 {
+                    assert!(
+                        px[3] == 0 || px[3] == 255,
+                        "DtfHalftone must emit strictly binary alpha {{0, 255}}, got {}",
+                        px[3]
+                    );
+                    if px[3] == 255 {
+                        solid_cnt += 1;
+                        assert_eq!(
+                            &px[0..3],
+                            &[220, 45, 90],
+                            "DtfHalftone opaque dots must preserve straight RGB"
+                        );
+                    } else {
+                        assert_eq!(*px, [0, 0, 0, 0], "DtfHalftone zero pixels must clear RGB");
+                    }
+                }
+
+                let coverage = solid_cnt as f64 / (hw * hh) as f64;
+                if target_a < 8 {
+                    assert_eq!(solid_cnt, 0, "DtfHalftone must emit 0 stray dots for alpha={target_a}");
+                } else if target_a >= 248 {
+                    assert_eq!(solid_cnt, hw * hh, "DtfHalftone must emit 100% solid for alpha={target_a}");
+                } else {
+                    let expected = f64::from(target_a) / 255.0;
+                    assert!(
+                        (coverage - expected).abs() <= 0.015,
+                        "DtfHalftone dot={dot_px} alpha={target_a}: coverage {coverage:.4} drifted from {expected:.4}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -876,6 +1140,8 @@ mod tests {
             bg_rgb: [255, 255, 255],
             output_jpg: true,
             jpg_quality: 92,
+            print_alpha_mode: PrintAlphaMode::Standard,
+            halftone_dot_px: 3,
         };
 
         let t0 = std::time::Instant::now();

@@ -14,9 +14,9 @@ use crate::png_encode::{
     decode_straight_rgba_png, encode_straight_rgba_png, MAX_DECODED_PNG_PIXELS,
 };
 use crate::solid_bg::{
-    analyze_border_background, classify_auto_matting_mode_with_field, fit_smooth_studio_bg_field,
-    run_solid_graphic_matte_with_field_in_place, AutoModeReason, BorderBgProfile, MattingMode,
-    SolidBgConfig,
+    analyze_border_background, classify_auto_matting_mode_with_field, fit_checkerboard_bg_field,
+    fit_smooth_studio_bg_field, run_solid_graphic_matte_with_field_in_place, AutoModeReason,
+    BorderBgProfile, MattingMode, SolidBgConfig,
 };
 use crate::trimap_band::{
     adaptive_trimap_radius, build_trimap_from_coarse_mask, compress_mask_lz4,
@@ -174,7 +174,8 @@ pub fn run_pipeline_in_place(
 
     let border_profile = analyze_border_background(&rgba_buf, w, h);
     let coarse_u8 = upsample_mask_bilinear_u8(coarse_mask, mw, mh, w, h);
-    let smooth_studio_fit = fit_smooth_studio_bg_field(&rgba_buf, &coarse_u8, w, h, border_profile);
+    let smooth_studio_fit = fit_checkerboard_bg_field(&rgba_buf, w, h, border_profile)
+        .or_else(|| fit_smooth_studio_bg_field(&rgba_buf, &coarse_u8, w, h, border_profile));
     let solid_bg_detected = border_profile.is_uniform_bg || smooth_studio_fit.is_some();
 
     let (resolved_mode, auto_reason) = match mode {

@@ -63,6 +63,8 @@ export const DEFAULT_TRANSPARENT_PNG_PRESET: ExportPreset = {
   backgroundColor: null,
   format: 'png',
   jpgQuality: 92,
+  printAlphaMode: 'standard',
+  halftoneDotPx: 3,
 };
 
 function utf8ByteLengthOfCodePoint(cp: number): number {

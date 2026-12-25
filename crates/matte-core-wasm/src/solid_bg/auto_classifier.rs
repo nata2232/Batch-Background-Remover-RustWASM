@@ -87,6 +87,12 @@ pub fn classify_auto_matting_mode_with_field(
     profile: BorderBgProfile,
     smooth_studio_fit: Option<&SmoothStudioBgFit>,
 ) -> (MattingMode, AutoModeReason) {
+    // M3: Verified periodic 2-tone neutral fake PNG checkerboard background -> route straight to
+    // SolidGraphic (with `StudioBgField::Checkerboard` dual-mode `{B1, B2}` seam unmixing).
+    if smooth_studio_fit.is_some_and(|fit| fit.field.is_checkerboard()) {
+        return (MattingMode::SolidGraphic, AutoModeReason::AutoSolidGraphic);
+    }
+
     let flat_border_ok = profile.is_uniform_bg
         && profile.sides_matching_bg >= AUTO_TUNING.min_matching_sides
         && profile.inlier_ratio >= AUTO_TUNING.min_border_inlier_ratio

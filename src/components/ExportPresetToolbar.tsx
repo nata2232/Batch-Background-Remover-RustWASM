@@ -1,6 +1,12 @@
 import { useId, useState } from 'react';
 import { t } from '../core/i18n';
-import type { AspectRatioPreset, ExportFormat, ExportPreset, Locale } from '../core/types';
+import type {
+  AspectRatioPreset,
+  ExportFormat,
+  ExportPreset,
+  Locale,
+  PrintAlphaMode,
+} from '../core/types';
 import { ChevronDown, Crop, SlidersHorizontal, Sparkles } from './Icons';
 
 interface ExportPresetToolbarProps {
@@ -12,6 +18,7 @@ interface ExportPresetToolbarProps {
 }
 
 const PADDING_OPTIONS = [0, 5, 10, 15] as const;
+const HALFTONE_DOT_OPTIONS = [2, 3, 4, 6] as const;
 
 export function ExportPresetToolbar({
   locale,
@@ -32,6 +39,8 @@ export function ExportPresetToolbar({
         backgroundColor: null,
         format: 'png',
         jpgQuality: 92,
+        printAlphaMode: 'standard',
+        halftoneDotPx: 3,
       });
     } else if (kind === 'white_1x1') {
       onChange({
@@ -41,6 +50,8 @@ export function ExportPresetToolbar({
         backgroundColor: '#FFFFFF',
         format: 'jpg',
         jpgQuality: 92,
+        printAlphaMode: 'standard',
+        halftoneDotPx: 3,
       });
     } else {
       onChange({
@@ -50,6 +61,8 @@ export function ExportPresetToolbar({
         backgroundColor: '#FFFFFF',
         format: 'jpg',
         jpgQuality: 92,
+        printAlphaMode: 'standard',
+        halftoneDotPx: 3,
       });
     }
   };
@@ -81,6 +94,8 @@ export function ExportPresetToolbar({
   };
 
   const normalizedBg = preset.backgroundColor?.toUpperCase() ?? null;
+  const activePrintMode: PrintAlphaMode = preset.printAlphaMode ?? 'standard';
+  const activeDotPx = preset.halftoneDotPx ?? 3;
   const isCustomColor =
     normalizedBg !== null && normalizedBg !== '#FFFFFF' && normalizedBg !== '#000000';
 
@@ -89,7 +104,8 @@ export function ExportPresetToolbar({
     preset.paddingPercent === 0 &&
     preset.aspectRatio === 'original' &&
     normalizedBg === null &&
-    preset.format === 'png';
+    preset.format === 'png' &&
+    activePrintMode === 'standard';
 
   const isWhite1x1Preset =
     preset.autoTrim &&
@@ -120,6 +136,10 @@ export function ExportPresetToolbar({
   }
   if (preset.format === 'jpg') {
     summaryParts.push(`Q${preset.jpgQuality}`);
+  } else if (normalizedBg === null && activePrintMode === 'dtf_safe') {
+    summaryParts.push(t('PRESET_DTF_SHORT_SAFE', locale));
+  } else if (normalizedBg === null && activePrintMode === 'dtf_halftone') {
+    summaryParts.push(`${t('PRESET_DTF_SHORT_HALFTONE', locale)} ${activeDotPx}px`);
   }
 
   const chipClass = (active: boolean) =>
@@ -465,6 +485,86 @@ export function ExportPresetToolbar({
               </div>
             </div>
           </div>
+
+          {/* Row 3: DTF / DTG Print-Ready Transparent PNG Edge Finishing */}
+          {preset.format === 'png' && normalizedBg === null && (
+            <div className="mt-3 space-y-1.5 border-t border-[var(--border-subtle)]/70 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] leading-4 font-medium text-[var(--text-secondary)]">
+                  {t('PRESET_PRINT_ALPHA', locale)}
+                </p>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {t('PRESET_DTF_HINT', locale)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="grid min-h-[42px] w-full max-w-md grid-cols-3 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                  {(
+                    [
+                      ['standard', t('PRESET_PRINT_STANDARD', locale)],
+                      ['dtf_safe', t('PRESET_PRINT_DTF_SAFE', locale)],
+                      ['dtf_halftone', t('PRESET_PRINT_DTF_HALFTONE', locale)],
+                    ] as const
+                  ).map(([mode, label]) => {
+                    const active = activePrintMode === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        data-testid={`preset-print-${mode}`}
+                        disabled={disabled}
+                        aria-pressed={active}
+                        aria-label={`${t('PRESET_PRINT_ALPHA', locale)} ${label}`}
+                        onClick={() =>
+                          onChange({
+                            ...preset,
+                            printAlphaMode: mode,
+                            halftoneDotPx: activeDotPx,
+                          })
+                        }
+                        className={segmentClass(active)}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activePrintMode === 'dtf_halftone' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t('PRESET_DTF_DOT_SIZE', locale)}
+                    </span>
+                    <div className="grid min-h-[42px] grid-cols-4 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                      {HALFTONE_DOT_OPTIONS.map((dot) => {
+                        const active = activeDotPx === dot;
+                        return (
+                          <button
+                            key={dot}
+                            type="button"
+                            data-testid={`preset-dtf-dot-${dot}`}
+                            disabled={disabled}
+                            aria-pressed={active}
+                            aria-label={`${t('PRESET_DTF_DOT_SIZE', locale)} ${dot}px`}
+                            onClick={() =>
+                              onChange({
+                                ...preset,
+                                printAlphaMode: 'dtf_halftone',
+                                halftoneDotPx: dot,
+                              })
+                            }
+                            className={`font-mono-metrics ${segmentClass(active)}`}
+                          >
+                            {dot}px
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

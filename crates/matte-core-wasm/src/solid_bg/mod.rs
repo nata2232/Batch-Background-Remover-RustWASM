@@ -12,6 +12,7 @@ mod ai_shield;
 pub mod auto_classifier;
 pub mod bg_field;
 pub mod border_profile;
+mod color_space;
 mod edt;
 mod flood_fill;
 mod narrow_band;
@@ -19,7 +20,9 @@ mod narrow_band;
 mod tests;
 
 pub use auto_classifier::{classify_auto_matting_mode, classify_auto_matting_mode_with_field};
-pub use bg_field::{fit_smooth_studio_bg_field, SmoothStudioBgFit, StudioBgField};
+pub use bg_field::{
+    fit_checkerboard_bg_field, fit_smooth_studio_bg_field, SmoothStudioBgFit, StudioBgField,
+};
 pub use border_profile::{analyze_border_background, BorderBgProfile};
 
 use ai_shield::AiToneShield;
@@ -261,6 +264,7 @@ pub fn run_solid_graphic_matte_with_field_in_place(
             pixels,
             coarse_alpha,
             bg_i32,
+            bg_field,
             tight_bg_tol_sq_i32,
         );
         let spans = if let Some(field) = bg_field {

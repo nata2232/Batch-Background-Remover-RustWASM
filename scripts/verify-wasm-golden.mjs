@@ -701,3 +701,98 @@ function assertNotWasmTrap(err, label) {
     );
   }
 }
+
+// 10. Wave B M6 DTF Print-Ready Export (`export_from_base_png_with_print` in real WASM32)
+{
+  const w = 128;
+  const h = 128;
+  const rgba = new Uint8Array(w * h * 4);
+  const mask = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const a = x < 32 ? 0.0 : x < 96 ? (x - 32) / 64.0 : 1.0;
+      rgba[i] = Math.round(230 * a + 255 * (1 - a));
+      rgba[i + 1] = Math.round(60 * a + 255 * (1 - a));
+      rgba[i + 2] = Math.round(90 * a + 255 * (1 - a));
+      rgba[i + 3] = 255;
+      mask[y * w + x] = a;
+    }
+  }
+  const out = wasmMod.process_optical_matte(rgba, w, h, mask, w, h, 64, 0, 1.0, false);
+  const basePng = out.take_base_png();
+  out.free();
+
+  // DTF-Safe (mode=1) must sharply reduce semi-transparent haze pixels and clear input alpha < 38
+  const baseDec = wasmMod.decode_png_rgba(basePng, w, h);
+  const dtfSafePng = wasmMod.export_from_base_png_with_print(
+    basePng,
+    0,
+    0,
+    w,
+    h,
+    false,
+    0,
+    0,
+    false,
+    255,
+    255,
+    255,
+    false,
+    92,
+    1,
+    3,
+  );
+  const safeDec = wasmMod.decode_png_rgba(dtfSafePng, w, h);
+  let baseSemi = 0;
+  let safeSemi = 0;
+  let unclearedLow = 0;
+  for (let i = 0; i < w * h; i++) {
+    const ba = baseDec[i * 4 + 3];
+    const sa = safeDec[i * 4 + 3];
+    if (ba > 0 && ba < 255) baseSemi++;
+    if (sa > 0 && sa < 255) safeSemi++;
+    if (ba < 38 && sa !== 0) unclearedLow++;
+  }
+  if (unclearedLow !== 0 || safeSemi >= Math.floor(baseSemi * 0.65)) {
+    throw new Error(
+      `DTF-Safe export failed: unclearedLow=${unclearedLow}, semi ${baseSemi} -> ${safeSemi}`,
+    );
+  }
+
+  // DTF Blue-Noise Halftone (mode=2, dot=3) must have ZERO semi-transparent pixels (1..=254)
+  const dtfHtPng = wasmMod.export_from_base_png_with_print(
+    basePng,
+    0,
+    0,
+    w,
+    h,
+    false,
+    0,
+    0,
+    false,
+    255,
+    255,
+    255,
+    false,
+    92,
+    2,
+    3,
+  );
+  const htDec = wasmMod.decode_png_rgba(dtfHtPng, w, h);
+  let semiCount = 0;
+  let opaqueCount = 0;
+  for (let i = 0; i < w * h; i++) {
+    const a = htDec[i * 4 + 3];
+    if (a > 0 && a < 255) semiCount++;
+    if (a === 255) opaqueCount++;
+  }
+  if (semiCount !== 0 || opaqueCount === 0) {
+    throw new Error(
+      `DTF Halftone export failed binary check: semiCount=${semiCount}, opaqueCount=${opaqueCount}`,
+    );
+  }
+  console.log(
+    `[verify-wasm-golden] OK: M6 DTF-Safe (0 haze) & DTF Halftone (0 semi-alpha, ${opaqueCount} opaque px) PASS`,
+  );
+}

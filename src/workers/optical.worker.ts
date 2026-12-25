@@ -4,7 +4,7 @@ import init, {
   BrushSession,
   core_version,
   decode_png_rgba,
-  export_from_base_png,
+  export_from_base_png_with_print,
   type InitOutput,
   type OpticalMatteOutput,
   process_optical_matte,
@@ -485,13 +485,26 @@ function parseHexRgb(hex: string | null): [number, number, number] {
 }
 
 function isIdentityTransparentPngPreset(preset: ExportPreset): boolean {
+  const printMode = preset.printAlphaMode ?? 'standard';
   return (
     preset.format === 'png' &&
     !preset.autoTrim &&
     preset.paddingPercent === 0 &&
     preset.aspectRatio === 'original' &&
-    preset.backgroundColor === null
+    preset.backgroundColor === null &&
+    printMode === 'standard'
   );
+}
+
+function printAlphaModeToCode(mode: ExportPreset['printAlphaMode']): number {
+  if (mode === 'dtf_safe') return 1;
+  if (mode === 'dtf_halftone') return 2;
+  return 0;
+}
+
+function clampHalftoneDotPx(dotPx: number | undefined): number {
+  if (typeof dotPx !== 'number' || !Number.isFinite(dotPx)) return 3;
+  return Math.max(1, Math.min(8, Math.round(dotPx)));
 }
 
 function aspectRatioToCode(mode: ExportPreset['aspectRatio']): number {
@@ -767,7 +780,7 @@ async function handleExportItem(
       outputBytes = basePng;
     } else {
       const [bgR, bgG, bgB] = parseHexRgb(req.preset.backgroundColor);
-      outputBytes = export_from_base_png(
+      outputBytes = export_from_base_png_with_print(
         basePng,
         req.bbox.x,
         req.bbox.y,
@@ -782,6 +795,8 @@ async function handleExportItem(
         bgB,
         req.preset.format === 'jpg',
         req.preset.jpgQuality,
+        printAlphaModeToCode(req.preset.printAlphaMode),
+        clampHalftoneDotPx(req.preset.halftoneDotPx),
       );
     }
 
@@ -850,6 +865,8 @@ async function handleBuildZip(
     const hasSolidBg = req.preset.backgroundColor !== null;
     const outputJpg = req.preset.format === 'jpg';
     const jpgQuality = req.preset.jpgQuality;
+    const printAlphaCode = printAlphaModeToCode(req.preset.printAlphaMode);
+    const halftoneDotPx = clampHalftoneDotPx(req.preset.halftoneDotPx);
 
     // Yield one image at a time so peak RAM stays O(1) (~1 decoded image max)
     async function* entryStream() {
@@ -857,7 +874,7 @@ async function handleBuildZip(
         const basePng = await readOpfsFileSync(req.jobId, `${entry.itemId}.base.png`);
         const bytes = identityPng
           ? basePng
-          : export_from_base_png(
+          : export_from_base_png_with_print(
               basePng,
               entry.bbox.x,
               entry.bbox.y,
@@ -872,6 +889,8 @@ async function handleBuildZip(
               bgB,
               outputJpg,
               jpgQuality,
+              printAlphaCode,
+              halftoneDotPx,
             );
         yield {
           name: entry.archiveName,

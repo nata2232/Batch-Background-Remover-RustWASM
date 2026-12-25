@@ -1543,6 +1543,291 @@ fn m4_auto_classifier_routes_digital_watercolor_and_smooth_vignette_patch_but_ke
 }
 
 #[test]
+fn m3_checkerboard_strips_non_integer_period_cuts_enclosed_holes_keeps_solid_white_and_rejects_stripes() {
+    let w = 256usize;
+    let h = 256usize;
+    let period = 40.98f64; // non-integer period (tile = 20.49 px, matching real Anh[15] NURSE)
+    let half_p = 0.5 * period;
+    let phi_x = 7.3f64;
+    let phi_y = 13.7f64;
+    let b1 = [204u8, 204, 204];
+    let b2 = [254u8, 254, 254];
+
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+
+    for y in 0..h {
+        let uy = ((y as f64 - phi_y) / half_p).rem_euclid(2.0);
+        for x in 0..w {
+            let ux = ((x as f64 - phi_x) / half_p).rem_euclid(2.0);
+            let is_b1 = (ux >= 1.0) ^ (uy >= 1.0);
+            let c = if is_b1 { b1 } else { b2 };
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+
+    // Occlude 35% of left border with pink artwork to verify masked autocorrelation resilience
+    for y in 40..130 {
+        for x in 0..18 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[225, 95, 145, 255]);
+            coarse_ai[y * w + x] = 255;
+        }
+    }
+
+    // Draw dark-outlined ring (x=50..130, y=50..130) enclosing a REAL checkerboard pocket (64..116)
+    // Even if AI wrongly marks the enclosed pocket as alpha=255, M3 dual-phase must cut it!
+    for y in 50..130 {
+        for x in 50..130 {
+            let inside_hole = (64..116).contains(&x) && (64..116).contains(&y);
+            coarse_ai[y * w + x] = 255;
+            if !inside_hole {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[25, 28, 35, 255]);
+            }
+        }
+    }
+
+    // Draw dark-outlined badge (x=150..220, y=140..210) enclosing SOLID WHITE artwork [254,254,254]
+    // Single-tone white interior MUST stay 100% opaque (not cut as a checkerboard hole!)
+    for y in 140..210 {
+        for x in 150..220 {
+            let inside_white = (162..208).contains(&x) && (152..198).contains(&y);
+            coarse_ai[y * w + x] = 255;
+            let i = (y * w + x) * 4;
+            if inside_white {
+                rgba[i..i + 4].copy_from_slice(&[254, 254, 254, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[195, 45, 85, 255]);
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(!profile.is_uniform_bg, "checkerboard border must not trigger flat uniform_bg");
+    let fit = fit_checkerboard_bg_field(&rgba, w, h, profile)
+        .expect("M3 must detect 40.98px fake PNG checkerboard even with 35% occluded left border");
+    assert!(fit.field.is_checkerboard());
+
+    // Auto-classifier must immediately route detected checkerboard to SolidGraphic
+    let (auto_mode, _) =
+        classify_auto_matting_mode_with_field(&rgba, &coarse_ai, w, h, profile, Some(&fit));
+    assert_eq!(auto_mode, MattingMode::SolidGraphic);
+
+    let mut work = rgba.clone();
+    let alpha = run_solid_graphic_matte_with_field_in_place(
+        &mut work,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        Some(&fit.field),
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+
+    // Exterior checkerboard tiles (both dark and light) must be 100% removed
+    assert_eq!(alpha[10 * w + 10], 0, "exterior checkerboard corner must be cut");
+    assert_eq!(alpha[10 * w + 32], 0, "adjacent exterior checkerboard tile must be cut");
+    // Enclosed dual-phase checkerboard pocket must be cut even though coarse_ai == 255!
+    assert_eq!(
+        alpha[90 * w + 90],
+        0,
+        "enclosed dual-phase checkerboard pocket must be cut despite coarse_ai=255"
+    );
+    // Dark outline and pink badge must remain opaque
+    assert_eq!(alpha[56 * w + 90], 255, "ring outline must stay opaque");
+    assert_eq!(alpha[146 * w + 185], 255, "pink badge outline must stay opaque");
+    // Single-tone solid white interior inside pink badge MUST stay 100% opaque!
+    assert_eq!(
+        alpha[175 * w + 185],
+        255,
+        "solid single-tone white artwork interior must NOT be cut by checkerboard hole detector"
+    );
+
+    // Negative test 1: 1D vertical stripes (no Y periodicity) MUST be rejected by M3!
+    let mut stripes = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let c = if (x / 16) % 2 == 0 { b1 } else { b2 };
+            let i = (y * w + x) * 4;
+            stripes[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    let stripe_prof = analyze_border_background(&stripes, w, h);
+    assert!(
+        fit_checkerboard_bg_field(&stripes, w, h, stripe_prof).is_none(),
+        "1D stripes must never trigger M3 checkerboard"
+    );
+
+    // Negative test 2: pure solid white MUST be rejected by M3!
+    let solid_white = vec![255u8; w * h * 4];
+    let solid_prof = analyze_border_background(&solid_white, w, h);
+    assert!(
+        fit_checkerboard_bg_field(&solid_white, w, h, solid_prof).is_none(),
+        "pure solid white must never trigger M3 checkerboard"
+    );
+
+    // Phase-slipped AI-generated checkerboard (180-deg Y parity flip at y=120 + 4-way corner ringing)
+    let mut slipped = vec![0u8; w * h * 4];
+    let mut slipped_ai = vec![0u8; w * h];
+    let sb1 = [178u8, 178, 178];
+    let sb2 = [225u8, 225, 225];
+    let st = 12usize;
+    for y in 0..h {
+        let row_tile = if y < 120 { y / st } else { (y / st) + 1 }; // true double-tile AI phase slip!
+        for x in 0..w {
+            let is_b1 = ((x / st) ^ row_tile) & 1 == 0;
+            let mut c = if is_b1 { sb1 } else { sb2 };
+            // Inject 4-way corner bicubic overshoot (+10 luma -> [235,235,235])
+            if x % st == st - 1 && y % st == st - 1 && !is_b1 {
+                c = [235, 235, 235];
+            }
+            let i = (y * w + x) * 4;
+            slipped[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    // Enclose a dual-phase checkerboard pocket (60..140, 60..140) inside dark outline with AI=255
+    for y in 52..148 {
+        for x in 52..148 {
+            slipped_ai[y * w + x] = 255;
+            if !(60..140).contains(&x) || !(60..140).contains(&y) {
+                let i = (y * w + x) * 4;
+                slipped[i..i + 4].copy_from_slice(&[28, 30, 34, 255]);
+            }
+        }
+    }
+    let sl_prof = analyze_border_background(&slipped, w, h);
+    let sl_fit = fit_checkerboard_bg_field(&slipped, w, h, sl_prof)
+        .expect("M3 must detect AI phase-slipped checkerboard via 2D orth/diag autocorrelation");
+    assert!(sl_fit.field.is_unphased_checkerboard());
+    let sl_eff_prof = BorderBgProfile {
+        is_uniform_bg: true,
+        bg_rgb: sl_fit.field.mean_rgb(),
+        p90_inlier: sl_fit.residual_p90,
+        p95_inlier: sl_fit.residual_p99,
+        p99_inlier: sl_fit.residual_p99,
+        ch_noise_p99: sl_fit.ch_noise_p99,
+        border_chroma_p99: sl_fit.border_chroma_p99,
+        ..sl_prof
+    };
+    let mut sl_work = slipped.clone();
+    let sl_alpha = run_solid_graphic_matte_with_field_in_place(
+        &mut sl_work,
+        &slipped_ai,
+        w,
+        h,
+        sl_eff_prof,
+        Some(&sl_fit.field),
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+    // Exterior corner overshoot pixel [235,235,235] at (23, 11) MUST be cleanly cut!
+    assert_eq!(sl_alpha[11 * w + 23], 0, "checkerboard corner ringing pixel must be cut");
+    // Enclosed dual-tile pocket inside dark outline MUST be cut despite AI=255 and phase slip!
+    assert_eq!(sl_alpha[100 * w + 100], 0, "enclosed phase-slipped checkerboard pocket must be cut");
+    assert_eq!(sl_alpha[56 * w + 100], 255, "dark enclosing outline must stay opaque");
+}
+
+#[test]
+fn m5_adaptive_gamma_recovers_linear_light_orange_teal_edge_accurately() {
+    let w = 128usize;
+    let h = 128usize;
+    let bg = [248u8, 159, 42]; // vivid orange backdrop
+    let fg = [0u8, 180, 180]; // vivid teal square
+    let bg_lin = [
+        color_space::srgb_u8_to_linear(bg[0]),
+        color_space::srgb_u8_to_linear(bg[1]),
+        color_space::srgb_u8_to_linear(bg[2]),
+    ];
+    let fg_lin = [
+        color_space::srgb_u8_to_linear(fg[0]),
+        color_space::srgb_u8_to_linear(fg[1]),
+        color_space::srgb_u8_to_linear(fg[2]),
+    ];
+
+    // Linear-light composited graphic with 2px smooth anti-aliased edge ramp around (32..96, 32..96)
+    let mut lin_rgba = vec![0u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = if x < 32 {
+                32 - x
+            } else if x >= 96 {
+                x - 95
+            } else {
+                0
+            };
+            let dy = if y < 32 {
+                32 - y
+            } else if y >= 96 {
+                y - 95
+            } else {
+                0
+            };
+            let dist = dx.max(dy);
+            let a = match dist {
+                0 => 1.0f32,
+                1 => 0.65f32,
+                2 => 0.35f32,
+                _ => 0.0f32,
+            };
+            let i = (y * w + x) * 4;
+            if a == 0.0 {
+                lin_rgba[i..i + 4].copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
+            } else if a == 1.0 {
+                lin_rgba[i..i + 4].copy_from_slice(&[fg[0], fg[1], fg[2], 255]);
+                coarse_ai[y * w + x] = 255;
+            } else {
+                let r = color_space::linear_to_srgb_255(a * fg_lin[0] + (1.0 - a) * bg_lin[0])
+                    .round() as u8;
+                let g = color_space::linear_to_srgb_255(a * fg_lin[1] + (1.0 - a) * bg_lin[1])
+                    .round() as u8;
+                let b = color_space::linear_to_srgb_255(a * fg_lin[2] + (1.0 - a) * bg_lin[2])
+                    .round() as u8;
+                lin_rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                coarse_ai[y * w + x] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&lin_rgba, w, h);
+    assert!(profile.is_uniform_bg);
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &lin_rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.0,
+            remove_all_interior_holes: false,
+        },
+    );
+
+    // Verify outer BG is 0, interior teal is 255, and the 0.65 linear edge pixel stays crisp teal
+    // with alpha near 0.65*255 (~166) rather than dark sRGB bias!
+    assert_eq!(out_alpha[8 * w + 8], 0);
+    assert_eq!(out_alpha[64 * w + 64], 255);
+    let e_idx = 64 * w + 31; // dist == 1 -> true linear alpha = 0.65 (166)
+    let a_est = out_alpha[e_idx];
+    assert!(
+        (115..=210).contains(&a_est),
+        "Linear-light edge pixel at a=0.65 should recover alpha near ~166, got {a_est}"
+    );
+    let ep = &out_rgba[e_idx * 4..e_idx * 4 + 4];
+    assert!(
+        ep[0] <= 45 && ep[1] >= 145 && ep[2] >= 145,
+        "Linear-light edge pixel must defringe cleanly to teal [0,180,180], got {ep:?}"
+    );
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

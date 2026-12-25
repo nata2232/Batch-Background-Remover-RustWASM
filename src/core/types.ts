@@ -12,6 +12,8 @@ export type AspectRatioPreset = 'original' | '1:1' | '4:5';
 
 export type ExportFormat = 'png' | 'jpg';
 
+export type PrintAlphaMode = 'standard' | 'dtf_safe' | 'dtf_halftone';
+
 export type BrushToolMode = 'keep' | 'erase' | 'smart_edge';
 
 export type MattingMode = 'auto' | 'photo_ai' | 'solid_graphic';
@@ -69,6 +71,10 @@ export interface ExportPreset {
   backgroundColor: string | null; // null = transparent (PNG only), hex "#FFFFFF" = solid
   format: ExportFormat;
   jpgQuality: number;
+  /** Optional DTF/DTG transparent PNG alpha finishing mode (defaults to 'standard'). */
+  printAlphaMode?: PrintAlphaMode;
+  /** Blue-noise halftone dot pitch in pixels (`1..=8`, default `3`) when `printAlphaMode === 'dtf_halftone'`. */
+  halftoneDotPx?: number;
 }
 
 export type WorkerStatusCode =

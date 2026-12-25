@@ -209,6 +209,14 @@ export type MessageKey =
   | 'PRESET_LABEL_SHORT'
   | 'PRESET_JPG_QUALITY_LABEL'
   | 'PRESET_INSTANT_BADGE'
+  | 'PRESET_PRINT_ALPHA'
+  | 'PRESET_PRINT_STANDARD'
+  | 'PRESET_PRINT_DTF_SAFE'
+  | 'PRESET_PRINT_DTF_HALFTONE'
+  | 'PRESET_DTF_DOT_SIZE'
+  | 'PRESET_DTF_SHORT_SAFE'
+  | 'PRESET_DTF_SHORT_HALFTONE'
+  | 'PRESET_DTF_HINT'
   | 'MODAL_ZOOM_FIT'
   | 'MODAL_ZOOM_IN'
   | 'MODAL_ZOOM_OUT'
@@ -477,6 +485,15 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_LABEL_SHORT: 'Export',
     PRESET_JPG_QUALITY_LABEL: 'JPEG Quality',
     PRESET_INSTANT_BADGE: 'Instant · Zero AI re-runs',
+    PRESET_PRINT_ALPHA: 'Print Edge (DTF / DTG)',
+    PRESET_PRINT_STANDARD: 'Standard',
+    PRESET_PRINT_DTF_SAFE: 'DTF Clean',
+    PRESET_PRINT_DTF_HALFTONE: 'DTF Halftone',
+    PRESET_DTF_DOT_SIZE: 'Dot Pitch',
+    PRESET_DTF_SHORT_SAFE: 'DTF Clean',
+    PRESET_DTF_SHORT_HALFTONE: 'DTF Halftone',
+    PRESET_DTF_HINT:
+      'Removes faint semi-transparent haze so DTF white underbase never prints as a gray crust on dark garments.',
     MODAL_ZOOM_FIT: 'Fit',
     MODAL_ZOOM_IN: 'Zoom in',
     MODAL_ZOOM_OUT: 'Zoom out',
@@ -744,6 +761,15 @@ const DICTIONARY: Record<Locale, Record<MessageKey, string>> = {
     PRESET_LABEL_SHORT: 'Xuất ảnh',
     PRESET_JPG_QUALITY_LABEL: 'Chất lượng JPEG',
     PRESET_INSTANT_BADGE: 'Tức thì · Không chạy lại AI',
+    PRESET_PRINT_ALPHA: 'Viền in áo (DTF / DTG)',
+    PRESET_PRINT_STANDARD: 'Tiêu chuẩn',
+    PRESET_PRINT_DTF_SAFE: 'DTF Sạch viền',
+    PRESET_PRINT_DTF_HALFTONE: 'DTF Halftone',
+    PRESET_DTF_DOT_SIZE: 'Cỡ hạt',
+    PRESET_DTF_SHORT_SAFE: 'DTF Sạch',
+    PRESET_DTF_SHORT_HALFTONE: 'DTF Halftone',
+    PRESET_DTF_HINT:
+      'Loại bỏ viền mờ bán trong suốt để lớp lót trắng DTF không bị mốc xám khi ép lên áo tối màu.',
     MODAL_ZOOM_FIT: 'Vừa khung',
     MODAL_ZOOM_IN: 'Phóng to',
     MODAL_ZOOM_OUT: 'Thu nhỏ',

@@ -61,3 +61,11 @@ This application's original source code (TypeScript/React UI, Web Workers, and R
 - **`bitflags`** (`2.13.2`, transitive): MIT OR Apache-2.0 — https://github.com/bitflags/bitflags
 - **`cfg-if`** (`1.0.5`, transitive): MIT OR Apache-2.0 — https://github.com/rust-lang/cfg-if
 - **Proc-macro build dependencies** (`bumpalo` `3.20.4`, `proc-macro2` `1.0.107`, `quote` `1.0.47`, `rustversion` `1.0.23`, `syn` `3.0.10`, `unicode-ident` `1.0.27`): MIT OR Apache-2.0 (`unicode-ident`: `(MIT OR Apache-2.0) AND Unicode-3.0`).
+
+---
+
+## 4. Optical & Color-Space Algorithmic Attributions (Permissive / Clean-Room)
+
+- **Oklab Perceptual Color Space** (Björn Ottosson, 2020 — W3C CSS Color Module Level 4 `M1` matrix): **MIT License** / Public Domain — https://bottosson.github.io/posts/oklab/
+- **Exact Euclidean Distance Transform** (Meijster, Roerdink, Hesselink, 2000): Academic algorithm implemented clean-room in pure Rust.
+- **64×64 Blue-Noise Halftone Threshold Matrix**: Generated clean-room in pure Rust/Python via Robert Ulichney (1993) Void-and-Cluster toroidal Gaussian relaxation (expired 1993 patents, CC0-compatible methodology).

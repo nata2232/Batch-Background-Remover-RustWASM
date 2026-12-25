@@ -5,7 +5,7 @@
 //! alpha/halo fidelity metrics, and adversarial edge-case inputs.
 
 use matte_core_wasm::crop_export::{
-    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions,
+    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions, PrintAlphaMode,
 };
 use matte_core_wasm::pipeline::{open_brush_session_core, run_pipeline_in_place};
 use matte_core_wasm::png_encode::{decode_straight_rgba_png, encode_straight_rgba_png};
@@ -514,6 +514,8 @@ fn studio_photo_ai_single_pass_hair_rgb_fidelity_and_lz4_bomb_fallback() {
             bg_rgb: [255, 255, 255],
             output_jpg: true,
             jpg_quality: 90,
+            print_alpha_mode: PrintAlphaMode::Standard,
+            halftone_dot_px: 3,
         },
     )
     .expect("Portrait4x5 JPG export must succeed");

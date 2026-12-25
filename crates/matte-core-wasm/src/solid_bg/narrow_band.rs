@@ -5,6 +5,9 @@
 use super::ai_shield::{AiToneShield, SHIELD_RAMP_AI_MIN, SHIELD_RAMP_AI_SPAN};
 use super::bg_field::StudioBgField;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32, UnmixContext};
+use super::color_space::{
+    oklab_chroma_u8, project_two_color_linear, should_use_linear_light_from_samples,
+};
 use super::edt::{
     compute_bounded_edt_half_px, compute_sparse_band_edt_half_px, edtaa3_inward_offset,
 };
@@ -270,7 +273,10 @@ fn seed_phase4c_medial_ridge(
         let chroma = rgb_chroma_u8(p[0], p[1], p[2]);
         let a_unmix = unmix.alpha_unmix_u8(p[0], p[1], p[2]);
 
-        let distinct_chroma = (enforce_chroma_guard && chroma > pastel_chroma_u8 && d2 >= 400)
+        let distinct_chroma = (enforce_chroma_guard
+            && (chroma > pastel_chroma_u8
+                || (chroma >= 10 && oklab_chroma_u8(p[0], p[1], p[2]) >= 0.028))
+            && d2 >= 400)
             || (is_neutral_bg && chroma > dark_neutral_chroma && d2 >= pastel_dist_sq);
         let strong_neutral_contrast = d2 >= pastel_dist_sq && a_unmix >= 0.17;
         if !(strong_neutral_contrast || distinct_chroma) {
@@ -1201,6 +1207,42 @@ pub(super) fn run_narrow_band_unmix_in_place(
         );
     }
 
+    // Phase 4e (M5): Per-Image Adaptive Gamma Compositing Selection (`\hat{\gamma} in {1.0, 2.2}`).
+    // Samples up to 512 strided high-contrast edge pixels (`< 0.3 ms`) to check whether the image
+    // was composited in Linear Light (cameras/SVG/3D) vs sRGB (Photoshop/Canva/Gigapixel POD).
+    let use_linear_unmix = {
+        let mut gamma_samples: Vec<([u8; 3], [f32; 3], [u8; 3])> = Vec::with_capacity(512);
+        let stride = if let Some(nodes) = band_nodes_opt {
+            (nodes.len() / 512).max(1)
+        } else {
+            (n / 4096).max(1)
+        };
+        let mut seen = 0usize;
+        for_each_band_node(band_nodes_opt, state, |idx_u32| {
+            if gamma_samples.len() >= 512 {
+                return;
+            }
+            seen += 1;
+            if !seen.is_multiple_of(stride) {
+                return;
+            }
+            let Some(core_rgb) = band_cores.get(idx_u32) else {
+                return;
+            };
+            let i = idx_u32 as usize;
+            let p = pixels[i];
+            let bg_xy = if let Some(field) = bg_field {
+                let y = i / width;
+                let x = i - y * width;
+                field.eval(x, y)
+            } else {
+                bg
+            };
+            gamma_samples.push(([p[0], p[1], p[2]], bg_xy, core_rgb));
+        });
+        should_use_linear_light_from_samples(&gamma_samples)
+    };
+
     // Phase 5: In-place Finalization + Exact 2-Color Core-Guided Alpha Projection (`B(x,y) -> F_core`)
     let out_px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(rgba);
     for (idx_u32, fixed_rgb) in chroma_fixes {
@@ -1211,6 +1253,7 @@ pub(super) fn run_narrow_band_unmix_in_place(
     }
     let mut out_alpha = vec![0u8; n];
 
+    let is_unphased_checker = bg_field.is_some_and(StudioBgField::is_unphased_checkerboard);
     for y in 0..height {
         let row = y * width;
         let row_st = &state[row..row + width];
@@ -1225,7 +1268,9 @@ pub(super) fn run_narrow_band_unmix_in_place(
                 while x < width && row_st[x] == STATE_BG {
                     x += 1;
                 }
-                out_px[row + x0..row + x].fill([0, 0, 0, 0]);
+                if !is_unphased_checker {
+                    out_px[row + x0..row + x].fill([0, 0, 0, 0]);
+                }
             } else if row_st[x] == STATE_FG {
                 let x0 = x;
                 x += 1;
@@ -1237,7 +1282,9 @@ pub(super) fn run_narrow_band_unmix_in_place(
                 }
                 out_alpha[row + x0..row + x].fill(255);
                 for px in &mut out_px[row + x0..row + x] {
-                    px[3] = 255;
+                    if px[3] != 255 {
+                        px[3] = 255;
+                    }
                 }
             } else {
                 x += 1;
@@ -1264,7 +1311,11 @@ pub(super) fn run_narrow_band_unmix_in_place(
         let (bg_xy, bg_xy_i32) = if let Some(field) = bg_field {
             let y = i / width;
             let x = i - y * width;
-            let b = field.eval(x, y);
+            let b = if is_unphased_checker {
+                field.eval_checker_near_bg(x, y, width, height, state, out_px, STATE_BG)
+            } else {
+                field.eval(x, y)
+            };
             (
                 b,
                 [b[0].round() as i32, b[1].round() as i32, b[2].round() as i32],
@@ -1355,7 +1406,20 @@ pub(super) fn run_narrow_band_unmix_in_place(
                         used_two_color = true;
                         raw_alpha = t;
                         pure_core_rgb = core_rgb;
-                    } else if d_f <= gibbs_max_step && dot_pv < 0.0 {
+                    } else if use_linear_unmix {
+                        // M5: Verified linear-light composited image -> project in IEC 61966-2-1
+                        // linear photon space, recovering exact coverage without gamma hue bias!
+                        if let Some((t_lin, lin_res_sq)) =
+                            project_two_color_linear([sr, sg, sb], bg_xy, core_rgb)
+                        {
+                            if lin_res_sq <= res_limit_sq {
+                                used_two_color = true;
+                                raw_alpha = t_lin;
+                                pure_core_rgb = core_rgb;
+                            }
+                        }
+                    }
+                    if !used_two_color && d_f <= gibbs_max_step && dot_pv < 0.0 {
                         let p_len_sq = dr * dr + dg * dg + db * db;
                         let gibbs_cap_sq = if v_len_sq >= 210.0 * 210.0 {
                             (v_len_sq * 0.09).min(5200.0)
@@ -1365,6 +1429,16 @@ pub(super) fn run_narrow_band_unmix_in_place(
                         if p_len_sq <= gibbs_cap_sq {
                             used_two_color = true;
                             raw_alpha = 0.0;
+                        }
+                    } else if used_two_color && use_linear_unmix && t > 0.0 && t < 1.0 {
+                        // When image is verified Linear Light, refine 2-color coverage `raw_alpha`
+                        // in linear space whenever linear fit beats sRGB residual!
+                        if let Some((t_lin, lin_res_sq)) =
+                            project_two_color_linear([sr, sg, sb], bg_xy, core_rgb)
+                        {
+                            if lin_res_sq <= res_sq + 4.0 {
+                                raw_alpha = t_lin;
+                            }
                         }
                     }
                 }
@@ -1657,6 +1731,14 @@ pub(super) fn run_narrow_band_unmix_in_place(
                     out_alpha[i] = 0;
                     out_px[i] = [0, 0, 0, 0];
                 }
+            }
+        }
+    }
+
+    if is_unphased_checker {
+        for (px, &st) in out_px.iter_mut().zip(state.iter()) {
+            if st == STATE_BG {
+                *px = [0, 0, 0, 0];
             }
         }
     }

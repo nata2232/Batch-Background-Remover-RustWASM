@@ -1,3 +1,4 @@
+pub mod blue_noise;
 pub mod brush_refine;
 pub mod crop_export;
 pub mod decontamination;
@@ -11,7 +12,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::brush_refine::{BrushMode, BrushRoiPatch, BrushSessionCore};
 use crate::crop_export::{
-    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions,
+    apply_export_preset, AspectRatioMode, CleanAlphaBBox, ExportPresetOptions, PrintAlphaMode,
 };
 use crate::pipeline::{
     open_brush_session_core, run_encoder_self_test, run_pipeline_in_place, PipelineMatteResult,
@@ -255,6 +256,54 @@ pub fn export_from_base_png(
             bg_rgb: [bg_r, bg_g, bg_b],
             output_jpg,
             jpg_quality,
+            print_alpha_mode: PrintAlphaMode::Standard,
+            halftone_dot_px: 3,
+        },
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn export_from_base_png_with_print(
+    base_png: &[u8],
+    bbox_x: u32,
+    bbox_y: u32,
+    bbox_w: u32,
+    bbox_h: u32,
+    auto_trim: bool,
+    padding_pct: u8,
+    aspect_mode: u8,
+    bg_solid: bool,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+    output_jpg: bool,
+    jpg_quality: u8,
+    print_alpha_mode: u8,
+    halftone_dot_px: u8,
+) -> Result<Vec<u8>, JsValue> {
+    let (rgba, w, h) = decode_straight_rgba_png(base_png).map_err(|e| JsValue::from_str(&e))?;
+    apply_export_preset(
+        &rgba,
+        w as usize,
+        h as usize,
+        CleanAlphaBBox {
+            x: bbox_x,
+            y: bbox_y,
+            width: bbox_w,
+            height: bbox_h,
+        },
+        ExportPresetOptions {
+            auto_trim,
+            padding_percent: padding_pct,
+            aspect_mode: AspectRatioMode::from_code(aspect_mode),
+            bg_solid,
+            bg_rgb: [bg_r, bg_g, bg_b],
+            output_jpg,
+            jpg_quality,
+            print_alpha_mode: PrintAlphaMode::from_code(print_alpha_mode),
+            halftone_dot_px,
         },
     )
     .map_err(|e| JsValue::from_str(&e))

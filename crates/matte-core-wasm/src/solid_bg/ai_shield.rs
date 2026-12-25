@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 
+use super::bg_field::StudioBgField;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32};
 
 const SHIELD_GRID_MAX: usize = 512;
@@ -150,6 +151,7 @@ impl AiToneShield {
         pixels: &[[u8; 4]],
         coarse_alpha: &[u8],
         bg_i32: [i32; 3],
+        bg_field: Option<&StudioBgField>,
         tight_bg_tol_sq_i32: i32,
     ) -> Self {
         let Some(n) = width.checked_mul(height) else {
@@ -186,6 +188,7 @@ impl AiToneShield {
             - bg_i32[0].min(bg_i32[1]).min(bg_i32[2]);
         let is_colored_bg = bg_chroma > COLORED_BG_CHROMA_MIN;
         let bg_c3 = scaled_chroma_vec3(bg_i32[0], bg_i32[1], bg_i32[2]);
+        let checker_field = bg_field.filter(|f| f.is_checkerboard());
 
         let mut seed = vec![0u8; gn];
         let mut seed_count = 0usize;
@@ -204,6 +207,13 @@ impl AiToneShield {
                     continue;
                 }
                 let p = pixels[idx];
+                if let Some(cf) = checker_field {
+                    // On fake PNG checkerboards, never seed `AiToneShield` on pixels that
+                    // match the global checkerboard phase (`B1` or `B2` tile / seam).
+                    if cf.bg_dist_sq_i32(x, y, p) <= tight_bg_tol_sq_i32 {
+                        continue;
+                    }
+                }
                 let d2 = rgb_dist_sq_i32(p[0], p[1], p[2], bg_i32);
                 if d2 <= tight_bg_tol_sq_i32 || d2 > TONE_DIST_MAX_SQ {
                     continue;
