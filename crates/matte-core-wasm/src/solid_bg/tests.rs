@@ -1235,6 +1235,314 @@ fn u4_symmetric_radial_vignette_removes_outer_ring_and_enclosed_hole_end_to_end(
 }
 
 #[test]
+fn m1_three_color_simplex_eliminates_vivid_orange_cyan_halo_and_guards_collinearity() {
+    // 1. Direct Wolfram-verified exact identity check:
+    //    B=[255,255,255], F1=[255,220,0], F2=[10,10,10], a1=0.35, a2=0.35 -> a_tot=0.70, F=[132.5,115,5]
+    let b = [255.0f32, 255.0, 255.0];
+    let f1 = [255.0f32, 220.0, 0.0];
+    let f2 = [10.0f32, 10.0, 10.0];
+    let s = [
+        0.35 * f1[0] + 0.35 * f2[0] + 0.30 * b[0],
+        0.35 * f1[1] + 0.35 * f2[1] + 0.30 * b[1],
+        0.35 * f1[2] + 0.35 * f2[2] + 0.30 * b[2],
+    ];
+    let (a_tot, f_mix, res_sq) =
+        narrow_band::solve_three_color_simplex(s, b, f1, f2).expect("non-collinear triple junction");
+    assert!((a_tot - 0.70).abs() < 1e-4, "expected a_tot=0.70, got {a_tot}");
+    assert!(res_sq < 1e-4, "expected near-zero residual, got {res_sq}");
+    assert!(
+        (i32::from(f_mix[0]) - 133).abs() <= 1
+            && (i32::from(f_mix[1]) - 115).abs() <= 1
+            && (i32::from(f_mix[2]) - 5).abs() <= 1,
+        "expected F_mix near [133,115,5], got {f_mix:?}"
+    );
+
+    // 2. Collinearity guard: F2 lies on segment B -> F1 => det(G) == 0 => None (no NaN/Inf!)
+    let f_col = [127.5f32, 127.5, 127.5];
+    assert!(
+        narrow_band::solve_three_color_simplex([180.0, 180.0, 180.0], b, f2, f_col).is_none(),
+        "collinear 3-color triple must return None instead of dividing by zero"
+    );
+
+    // 3. Full end-to-end Anh[00] vivid-orange POD triple junction (B=[248,159,42], tan=[150,128,92],
+    //    dark outline=[38,34,28]): anti-aliased triple-junction rim MUST NOT explode into cyan!
+    let w = 96usize;
+    let h = 96usize;
+    let bg = [248u8, 159, 42];
+    let tan = [150u8, 128, 92];
+    let dark = [38u8, 34, 28];
+    let mut rgba = vec![0u8; w * h * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = bg[0];
+        px[1] = bg[1];
+        px[2] = bg[2];
+        px[3] = 255;
+    }
+    let mut coarse_ai = vec![0u8; w * h];
+
+    // Upper half of letter block: tan fill [150,128,92]; lower half: dark outline [38,34,28]
+    // Right edge x=64..66: 2px triple-junction blend of 35% tan + 35% dark + 30% orange BG!
+    for y in 20..76 {
+        for x in 24..64 {
+            let i = (y * w + x) * 4;
+            let c = if y < 48 { tan } else { dark };
+            rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            coarse_ai[y * w + x] = 255;
+        }
+        // Triple junction column right outside the tan/dark join (x=64)
+        let tri = [
+            (0.35 * f32::from(tan[0]) + 0.35 * f32::from(dark[0]) + 0.30 * f32::from(bg[0])).round()
+                as u8,
+            (0.35 * f32::from(tan[1]) + 0.35 * f32::from(dark[1]) + 0.30 * f32::from(bg[1])).round()
+                as u8,
+            (0.35 * f32::from(tan[2]) + 0.35 * f32::from(dark[2]) + 0.30 * f32::from(bg[2])).round()
+                as u8,
+        ];
+        for x in 64..66 {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[tri[0], tri[1], tri[2], 255]);
+            coarse_ai[y * w + x] = 180;
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+
+    // Check junction pixels around y=46..50, x=64..66: zero cyan crust (`B <= R + 10`, `B <= 110`)!
+    for y in 46..50 {
+        for x in 64..66 {
+            let idx = y * w + x;
+            let a = out_alpha[idx];
+            if a > 0 {
+                let px = &out_rgba[idx * 4..idx * 4 + 4];
+                assert!(
+                    px[2] <= px[0].saturating_add(10) && px[2] <= 115,
+                    "Vivid orange triple junction at ({x},{y}) produced cyan halo crust: {px:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(out_alpha[4 * w + 4], 0);
+    assert_eq!(out_alpha[34 * w + 40], 255);
+    assert_eq!(out_alpha[60 * w + 40], 255);
+}
+
+#[test]
+fn m2_topological_partial_ai_hole_rescue_cuts_blurred_pocket_while_protecting_hair_and_toe() {
+    // Reproduces Anh[02] LAVISH SALON dark-teal backdrop [35,43,45]:
+    // 1) Frame pocket with blurred 1024px AI rim (`mean_ai ~ 140`, `zero_ai_ratio ~ 0.45`, thin wall=6px) -> CUT
+    // 2) Interior dark-teal hair shadow (`mean_ai = 254`, `zero_ai_ratio = 0.0`) -> KEEP
+    // 3) Uncertain toe/highlight (`mean_ai = 24`, `zero_ai_ratio = 0.0`) -> KEEP
+    let w = 128usize;
+    let h = 128usize;
+    let bg = [35u8, 43, 45];
+    let mut rgba = vec![0u8; w * h * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = bg[0];
+        px[1] = bg[1];
+        px[2] = bg[2];
+        px[3] = 255;
+    }
+    let mut coarse_ai = vec![0u8; w * h];
+
+    // 1) Left gold frame (x=12..54, y=20..76) enclosing dark-teal pocket (x=18..48, y=26..70)
+    //    Outer 4px rim of pocket has blurred AI = 240, inner core has AI = 0 (mean_ai ~ 135, z10 ~ 0.43!)
+    for y in 20..76 {
+        for x in 12..54 {
+            let in_pocket = (18..48).contains(&x) && (26..70).contains(&y);
+            let in_zero_core = (23..43).contains(&x) && (32..64).contains(&y);
+            let i = (y * w + x) * 4;
+            if in_pocket {
+                coarse_ai[y * w + x] = if in_zero_core { 0 } else { 240 };
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[218, 195, 130, 255]);
+                coarse_ai[y * w + x] = 255;
+            }
+        }
+    }
+
+    // 2) Right portrait block (x=66..118, y=16..112) with sealed dark hair shadow (x=82..102, y=28..56, AI=254)
+    //    and uncertain AI pocket (x=82..102, y=72..96, AI=24 everywhere -> zero_ai_ratio = 0.0)
+    for y in 16..112 {
+        for x in 66..118 {
+            let in_hair = (82..102).contains(&x) && (28..56).contains(&y);
+            let in_uncertain = (82..102).contains(&x) && (72..96).contains(&y);
+            let i = (y * w + x) * 4;
+            if in_hair {
+                coarse_ai[y * w + x] = 254;
+            } else if in_uncertain {
+                coarse_ai[y * w + x] = 24;
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[190, 120, 105, 255]);
+                coarse_ai[y * w + x] = 255;
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    let (_out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.35,
+            remove_all_interior_holes: false,
+        },
+    );
+
+    assert_eq!(
+        out_alpha[48 * w + 33],
+        0,
+        "Blurred-rim partial-AI frame pocket must be rescued and cut by M2 topological classifier"
+    );
+    assert_eq!(
+        out_alpha[42 * w + 92],
+        255,
+        "Deep interior hair shadow (AI=254, zero_ai=0) must stay opaque"
+    );
+    assert_eq!(
+        out_alpha[84 * w + 92],
+        255,
+        "Uncertain AI=24 pocket (zero_ai=0) must stay opaque"
+    );
+}
+
+#[test]
+fn m4_auto_classifier_routes_digital_watercolor_and_smooth_vignette_patch_but_keeps_vignette_portrait_in_photo_ai(
+) {
+    let w = 128usize;
+    let h = 128usize;
+
+    // 1. Soft-shaded illustration / watercolor on pure digital #FFFFFF (fg_flat ~ 0.35, zero drop shadow)
+    let mut wc = vec![255u8; w * h * 4];
+    let mut wc_ai = vec![0u8; w * h];
+    for y in 24..104 {
+        for x in 24..104 {
+            let dx = (x as f32 - 64.0) / 36.0;
+            let dy = (y as f32 - 64.0) / 36.0;
+            if dx * dx + dy * dy <= 1.0 {
+                // Continuous soft gradient shading (grad ~ 10..18, fails flat_ratio >= 0.56!)
+                let r = (155.0 + 45.0 * (x as f32 * 0.25).sin() + 18.0 * dx).clamp(0.0, 255.0) as u8;
+                let g = (110.0 + 40.0 * (y as f32 * 0.23).cos() + 15.0 * dy).clamp(0.0, 255.0) as u8;
+                let b = (90.0 + 35.0 * ((x + y) as f32 * 0.2).sin()).clamp(0.0, 255.0) as u8;
+                let i = (y * w + x) * 4;
+                wc[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                wc_ai[y * w + x] = 255;
+            }
+        }
+    }
+    let wc_prof = analyze_border_background(&wc, w, h);
+    let (wc_mode, _) = classify_auto_matting_mode_with_field(&wc, &wc_ai, w, h, wc_prof, None);
+    assert_eq!(
+        wc_mode,
+        MattingMode::SolidGraphic,
+        "Soft-shaded illustration/watercolor on pure digital #FFFFFF must route to SolidGraphic"
+    );
+
+    // 2. Embroidered badge/patch on smooth vignette studio paper (sdiff > 14, flat graphic interior)
+    let mut patch = vec![0u8; w * h * 4];
+    let mut patch_ai = vec![0u8; w * h];
+    for y in 0..h {
+        let yn = 2.0 * y as f32 / (h - 1) as f32 - 1.0;
+        for x in 0..w {
+            let xn = 2.0 * x as f32 / (w - 1) as f32 - 1.0;
+            // Smooth studio lighting falloff (top=246, bottom=220 -> sdiff=26 > 14!)
+            let bg_v = (234.0 - 12.0 * yn - 8.0 * (xn * xn + yn * yn)).clamp(0.0, 255.0) as u8;
+            let i = (y * w + x) * 4;
+            if (32..96).contains(&x) && (32..96).contains(&y) {
+                let border = !(38..90).contains(&x) || !(38..90).contains(&y);
+                let c = if border { [22, 42, 78] } else { [215, 165, 45] };
+                patch[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                patch_ai[y * w + x] = 255;
+            } else {
+                patch[i..i + 4].copy_from_slice(&[bg_v, bg_v, bg_v, 255]);
+            }
+        }
+    }
+    let patch_prof = analyze_border_background(&patch, w, h);
+    let patch_fit = fit_smooth_studio_bg_field(&patch, &patch_ai, w, h, patch_prof);
+    assert!(patch_fit.is_some(), "smooth vignette patch backdrop must fit StudioBgField");
+    let (patch_mode, _) =
+        classify_auto_matting_mode_with_field(&patch, &patch_ai, w, h, patch_prof, patch_fit.as_ref());
+    assert_eq!(
+        patch_mode,
+        MattingMode::SolidGraphic,
+        "Sharp graphic badge on smooth vignette studio backdrop must route to SolidGraphic"
+    );
+
+    // 3. Soft-shaded studio portrait on the SAME vignette paper MUST stay in PhotoAi!
+    let mut port = vec![0u8; w * h * 4];
+    let mut port_ai = vec![0u8; w * h];
+    for y in 0..h {
+        let yn = 2.0 * y as f32 / (h - 1) as f32 - 1.0;
+        for x in 0..w {
+            let xn = 2.0 * x as f32 / (w - 1) as f32 - 1.0;
+            let bg_v = (234.0 - 12.0 * yn - 8.0 * (xn * xn + yn * yn)).clamp(0.0, 255.0) as u8;
+            let i = (y * w + x) * 4;
+            if (32..96).contains(&x) && (32..96).contains(&y) {
+                let wave = ((x * 7 + y * 11) % 21) as u8;
+                port[i..i + 4].copy_from_slice(&[170 + wave, 125 + wave, 100 + wave, 255]);
+                port_ai[y * w + x] = 255;
+            } else {
+                port[i..i + 4].copy_from_slice(&[bg_v, bg_v, bg_v, 255]);
+            }
+        }
+    }
+    let port_prof = analyze_border_background(&port, w, h);
+    let port_fit = fit_smooth_studio_bg_field(&port, &port_ai, w, h, port_prof);
+    let (port_mode, _) =
+        classify_auto_matting_mode_with_field(&port, &port_ai, w, h, port_prof, port_fit.as_ref());
+    assert_eq!(
+        port_mode,
+        MattingMode::PhotoAi,
+        "Soft-shaded studio portrait on vignette paper must stay in PhotoAi"
+    );
+
+    // 4. Physical patch/product on vignette paper WITH a dark 3D contact shadow ring MUST stay in PhotoAi!
+    let mut patch_sh = patch.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let outside_patch = !(32..96).contains(&x) || !(32..96).contains(&y);
+            let in_contact_ring = (27..101).contains(&x) && (27..101).contains(&y) && outside_patch;
+            if in_contact_ring {
+                let i = (y * w + x) * 4;
+                patch_sh[i] = patch_sh[i].saturating_sub(28);
+                patch_sh[i + 1] = patch_sh[i + 1].saturating_sub(28);
+                patch_sh[i + 2] = patch_sh[i + 2].saturating_sub(28);
+            }
+        }
+    }
+    let patch_sh_prof = analyze_border_background(&patch_sh, w, h);
+    let patch_sh_fit = fit_smooth_studio_bg_field(&patch_sh, &patch_ai, w, h, patch_sh_prof);
+    let (patch_sh_mode, _) = classify_auto_matting_mode_with_field(
+        &patch_sh,
+        &patch_ai,
+        w,
+        h,
+        patch_sh_prof,
+        patch_sh_fit.as_ref(),
+    );
+    assert_eq!(
+        patch_sh_mode,
+        MattingMode::PhotoAi,
+        "Physical studio patch with dark 3D contact shadow ring must stay in PhotoAi"
+    );
+}
+
+#[test]
 #[ignore = "Release benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_4k_3840x4352_zero_halo_solid_bg_under_80ms() {
     let w = 3840usize;

@@ -4,19 +4,21 @@
 //! - [`ai_shield`]: Coarse-grid morphological opening + same-tone AI core shield (`< 1.5ms`).
 //! - [`border_profile`]: 4-edge symmetry/vignette probe & algebraic Color-to-Alpha context.
 //! - [`auto_classifier`]: `< 1ms` 128x128 strided Auto router.
-//! - [`flood_fill`]: Scanline span flood fill (const-generic chroma guard) & interior holes.
-//! - [`narrow_band`]: Narrow-band BFS, in-place `BandCoreMap` propagation & 2-color unmixing.
+//! - [`edt`]: Bounded exact $O(N)$ Meijster EDT (`1 B/px`) & clean-room MIT `edtaa3` sub-pixel SDF.
+//! - [`flood_fill`]: Scanline span flood fill (const-generic chroma guard) & topological holes.
+//! - [`narrow_band`]: Wall-stopped BFS, isotropic EDT, `BandCoreMap`, 2-Color + 3-Color Simplex unmixing.
 
 mod ai_shield;
 pub mod auto_classifier;
 pub mod bg_field;
 pub mod border_profile;
+mod edt;
 mod flood_fill;
 mod narrow_band;
 #[cfg(test)]
 mod tests;
 
-pub use auto_classifier::classify_auto_matting_mode;
+pub use auto_classifier::{classify_auto_matting_mode, classify_auto_matting_mode_with_field};
 pub use bg_field::{fit_smooth_studio_bg_field, SmoothStudioBgFit, StudioBgField};
 pub use border_profile::{analyze_border_background, BorderBgProfile};
 
@@ -104,13 +106,17 @@ pub(super) struct SolidPresetParams {
 
 // Compact 1-byte/pixel state encoding (strictly 1 byte/px O(N) state array):
 // - 0            : STATE_FG (deep unvisited interior foreground — primary clean core RGB seed!)
-// - 1..=30       : STATE_BAND pixel at inward step distance `d = state`
+// - 1..=60       : STATE_BAND pixel; during Phase 3 BFS stores integer step `1..=30`, then
+//                  overwritten by exact Meijster half-pixel isotropic Euclidean distance `1..=60`
+//                  (`0.5..=30.0 px`) so `edt_buf` drops BEFORE `BandCoreMap` (+0 MB peak RAM!).
 // - bit 6 (0x40) : STATE_RIDGE_BIT (exempts verified 1-2px continuous stroke ridges from choke_steps)
-// - 128..=158    : STATE_WALL pixel (solid ink stop) at inward step distance `d = state - 128`
+// - bit 7 (0x80) : STATE_WALL_BASE (solid ink stop) combined with low 6-bit distance `1..=60`
+//                  (max combined value `128 + 64 + 60 = 252 < 254`, zero collision with 254/255!)
 // - 254          : STATE_HOLE_VISITED (temporary BFS marker for component-level interior holes)
 // - 255          : STATE_BG (definite background)
 pub(super) const STATE_FG: u8 = 0;
-pub(super) const STATE_BAND_MAX: u8 = 30;
+pub(super) const STATE_BAND_BFS_MAX: u8 = 30;
+pub(super) const STATE_BAND_MAX: u8 = 60;
 pub(super) const STATE_RIDGE_BIT: u8 = 64;
 pub(super) const STATE_WALL_BASE: u8 = 128;
 pub(super) const STATE_HOLE_VISITED: u8 = 254;
@@ -124,13 +130,13 @@ pub(super) fn is_band_or_wall(st: u8) -> bool {
 }
 
 #[inline(always)]
+pub(super) fn is_wall_state(st: u8) -> bool {
+    st != STATE_HOLE_VISITED && st != STATE_BG && (st & STATE_WALL_BASE) != 0
+}
+
+#[inline(always)]
 pub(super) fn band_step_of(st: u8) -> u8 {
-    let raw = st & !STATE_RIDGE_BIT;
-    if raw >= STATE_WALL_BASE {
-        raw - STATE_WALL_BASE
-    } else {
-        raw
-    }
+    st & 0x3F
 }
 
 fn preset_params(tolerance: f32, scale: f32) -> SolidPresetParams {
@@ -245,6 +251,7 @@ pub fn run_solid_graphic_matte_with_field_in_place(
     let pastel_chroma_u8 = raw_max_chroma.round() as u8;
 
     let mut state = vec![STATE_FG; n];
+    let mut edt_buf: Vec<u8> = Vec::new();
 
     let (shield, bg_spans, interior_bg_pixels) = {
         let pixels: &[[u8; 4]] = bytemuck::cast_slice(rgba);
@@ -325,6 +332,7 @@ pub fn run_solid_graphic_matte_with_field_in_place(
             coarse_alpha,
             &shield,
             &mut state,
+            &mut edt_buf,
             bg_i32,
             bg_field,
             tight_bg_tol_sq_i32,
@@ -344,6 +352,7 @@ pub fn run_solid_graphic_matte_with_field_in_place(
         width,
         height,
         &mut state,
+        edt_buf,
         bg_spans,
         interior_bg_pixels,
         bg,

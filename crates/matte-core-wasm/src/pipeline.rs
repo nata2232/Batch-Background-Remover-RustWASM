@@ -14,7 +14,7 @@ use crate::png_encode::{
     decode_straight_rgba_png, encode_straight_rgba_png, MAX_DECODED_PNG_PIXELS,
 };
 use crate::solid_bg::{
-    analyze_border_background, classify_auto_matting_mode, fit_smooth_studio_bg_field,
+    analyze_border_background, classify_auto_matting_mode_with_field, fit_smooth_studio_bg_field,
     run_solid_graphic_matte_with_field_in_place, AutoModeReason, BorderBgProfile, MattingMode,
     SolidBgConfig,
 };
@@ -178,9 +178,14 @@ pub fn run_pipeline_in_place(
     let solid_bg_detected = border_profile.is_uniform_bg || smooth_studio_fit.is_some();
 
     let (resolved_mode, auto_reason) = match mode {
-        MattingMode::Auto => {
-            classify_auto_matting_mode(&rgba_buf, &coarse_u8, w, h, border_profile)
-        }
+        MattingMode::Auto => classify_auto_matting_mode_with_field(
+            &rgba_buf,
+            &coarse_u8,
+            w,
+            h,
+            border_profile,
+            smooth_studio_fit.as_ref(),
+        ),
         MattingMode::SolidGraphic => {
             if solid_bg_detected {
                 (MattingMode::SolidGraphic, AutoModeReason::Manual)

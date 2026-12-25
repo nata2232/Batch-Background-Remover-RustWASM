@@ -5,12 +5,17 @@
 use super::ai_shield::AiToneShield;
 use super::bg_field::StudioBgField;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32};
+use super::edt::{compute_bounded_edt_px, EDT_MAX_RADIUS};
 use super::{STATE_BG, STATE_FG, STATE_HOLE_VISITED};
 
 const MIN_INTERIOR_HOLE_PX: usize = 2;
 const MIN_AI_HOLE_PX: usize = 4;
 const AI_HOLE_STRICT_MEAN_MAX: u64 = 15;
 const AI_HOLE_SEED_PREFILTER_MAX: u8 = 24;
+const AI_HOLE_ZERO_ALPHA_MAX: u8 = 10;
+const TOPO_PARTIAL_AI_MEAN_MAX: u64 = 195;
+const TOPO_WALL_MIN_NORM_MAX: f32 = 48.0;
+const TOPO_WALL_MED_NORM_MAX: f32 = 85.0;
 
 #[inline(always)]
 pub(super) fn is_strict_bg_pixel(
@@ -724,6 +729,8 @@ fn flood_interior_hole_component(
     coarse_alpha: &[u8],
     shield: &AiToneShield,
     state: &mut [u8],
+    edt_ext: &[u8],
+    edt_cap: u8,
     bg_i32: [i32; 3],
     bg_field: Option<&StudioBgField>,
     tight_bg_tol_sq_i32: i32,
@@ -742,13 +749,18 @@ fn flood_interior_hole_component(
     hq.clear();
     let mut h_head = 0usize;
     let mut ai_sum = 0u64;
+    let mut zero_ai_count = 0usize;
     state[start] = STATE_HOLE_VISITED;
     hq.push(start as u32);
 
     while h_head < hq.len() {
         let idx = hq[h_head] as usize;
         h_head += 1;
-        ai_sum += u64::from(coarse_alpha[idx]);
+        let ai_v = coarse_alpha[idx];
+        ai_sum += u64::from(ai_v);
+        if ai_v <= AI_HOLE_ZERO_ALPHA_MAX {
+            zero_ai_count += 1;
+        }
 
         let y = idx / width;
         let x = idx - y * width;
@@ -820,7 +832,65 @@ fn flood_interior_hole_component(
         comp_len >= MIN_INTERIOR_HOLE_PX
     } else {
         let mean_ai = ai_sum / comp_len.max(1) as u64;
-        comp_len >= MIN_AI_HOLE_PX && mean_ai < AI_HOLE_STRICT_MEAN_MAX
+        let strict_ai = comp_len >= MIN_AI_HOLE_PX && mean_ai < AI_HOLE_STRICT_MEAN_MAX;
+        // Patent-Free Topological Partial-AI Hole Rescue (M2):
+        // Rescues real frame/letter pockets where 1024px BiRefNet blurred the rim (`mean_ai` 15..195)
+        // yet clearly saw transparent background inside (`>= 15%` pixels with `coarse_alpha <= 10`)
+        // AND exact Meijster exterior EDT confirms a bounded enclosing wall (`wall_min/scale <= 48`,
+        // `wall_med/scale <= 85`), while never cutting deep `ai=254` white text, emblem shields,
+        // hair shadows, or uncertain `ai=24` shoe toes (`zero_ai_count == 0`).
+        let topo_partial_ai = if !strict_ai
+            && comp_len >= MIN_AI_HOLE_PX
+            && edt_cap > 0
+            && edt_ext.len() >= width * height
+            && mean_ai <= TOPO_PARTIAL_AI_MEAN_MAX
+            && zero_ai_count.saturating_mul(100) >= comp_len.saturating_mul(15)
+        {
+            let mut wall_hist = [0u32; 256];
+            let mut rim_cnt = 0u32;
+            let mut wall_min = edt_cap;
+            for &c_idx in hq.iter() {
+                let idx = c_idx as usize;
+                let y = idx / width;
+                let x = idx - y * width;
+                let on_rim = (y > 0 && state[idx - width] == STATE_FG)
+                    || (y + 1 < height && state[idx + width] == STATE_FG)
+                    || (x > 0 && state[idx - 1] == STATE_FG)
+                    || (x + 1 < width && state[idx + 1] == STATE_FG);
+                if on_rim {
+                    let d = edt_ext[idx].min(edt_cap);
+                    if d < wall_min {
+                        wall_min = d;
+                    }
+                    wall_hist[usize::from(d)] += 1;
+                    rim_cnt += 1;
+                }
+            }
+            if rim_cnt > 0 && wall_min < edt_cap {
+                let half_target = rim_cnt.div_ceil(2);
+                let mut acc = 0u32;
+                let mut wall_med = edt_cap;
+                for (d_val, &cnt) in wall_hist.iter().enumerate() {
+                    acc += cnt;
+                    if acc >= half_target {
+                        wall_med = d_val as u8;
+                        break;
+                    }
+                }
+                let wall_min_norm = f32::from(wall_min) / scale;
+                let wall_med_norm = f32::from(wall_med) / scale;
+                wall_min_norm <= TOPO_WALL_MIN_NORM_MAX
+                    && ((wall_med < edt_cap && wall_med_norm <= TOPO_WALL_MED_NORM_MAX)
+                        || (wall_med == edt_cap
+                            && (wall_min_norm <= 30.0
+                                || zero_ai_count.saturating_mul(2) >= comp_len)))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        strict_ai || topo_partial_ai
     };
 
     // Shaded-white specular highlight guard (e.g. bright #FFFFFF highlight on cool-gray shaded sock/lace)
@@ -959,6 +1029,7 @@ pub(super) fn detect_interior_holes(
     coarse_alpha: &[u8],
     shield: &AiToneShield,
     state: &mut [u8],
+    edt_buf: &mut Vec<u8>,
     bg_i32: [i32; 3],
     bg_field: Option<&StudioBgField>,
     tight_bg_tol_sq_i32: i32,
@@ -980,6 +1051,7 @@ pub(super) fn detect_interior_holes(
     let mut interior_bg_pixels: Vec<u32> = Vec::new();
     let mut hq: Vec<u32> = Vec::new();
     let mut any_kept_interior = false;
+    let mut edt_cap = 0u8;
     let eval_bg_idx = |idx: usize| -> [i32; 3] {
         if let Some(field) = bg_field {
             let y = idx / width;
@@ -1016,6 +1088,8 @@ pub(super) fn detect_interior_holes(
                     coarse_alpha,
                     shield,
                     state,
+                    edt_buf,
+                    0,
                     bg_i32,
                     bg_field,
                     tight_bg_tol_sq_i32,
@@ -1031,8 +1105,9 @@ pub(super) fn detect_interior_holes(
             }
         }
     } else {
-        // Fast chunked prefilter avoids allocating `hole_seeds` while staying bounds-check-free
-        // on 16.7M+ pixel scans when no AI-confirmed hole candidates exist in a 64-pixel span.
+        // Fast chunked prefilter avoids allocating `hole_seeds` and lazily computes exterior
+        // Meijster EDT (`edt_buf`) ONLY upon encountering the first real strict-BG interior hole
+        // candidate (zero extra full-frame scan when no interior candidates exist!).
         let mut base = 0usize;
         while base < n {
             let end = (base + 64).min(n);
@@ -1051,6 +1126,12 @@ pub(super) fn detect_interior_holes(
                             max_bg_chroma_u8,
                         )
                     {
+                        if edt_cap == 0 {
+                            let cap =
+                                (96.0 * scale).ceil().clamp(64.0, f32::from(EDT_MAX_RADIUS)) as u8;
+                            compute_bounded_edt_px(state, width, height, cap, edt_buf);
+                            edt_cap = cap;
+                        }
                         flood_interior_hole_component(
                             start,
                             width,
@@ -1059,6 +1140,8 @@ pub(super) fn detect_interior_holes(
                             coarse_alpha,
                             shield,
                             state,
+                            edt_buf,
+                            edt_cap,
                             bg_i32,
                             bg_field,
                             tight_bg_tol_sq_i32,
