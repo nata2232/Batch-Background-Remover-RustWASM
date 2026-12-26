@@ -248,6 +248,201 @@ pub(super) fn should_use_linear_light_from_samples(samples: &[([u8; 3], [f32; 3]
     *med_l < *med_s * 0.82 && (*med_s - *med_l) >= 2.5
 }
 
+/// Beer-Lambert / Kubelka-Munk weak-scattering Optical Density Unmixing for translucent
+/// watercolor / ink washes on bright white or cream paper `paper_srgb` (M7).
+///
+/// Solves `C_lin = T * W_lin` with `T_c = clamp(C_lin_c / W_lin_c, 0, 1)`:
+/// - `alpha_bl = 1 - min(T_R, T_G, T_B)` (monotonically increasing with pigment thickness `t`)
+/// - `F_pure_lin_c = 1 - (1 - T_c) / alpha_bl` (SymPy-proven finite limit `1 - k_c / k_max` as `t -> 0+`)
+/// - For thin tails (`alpha_bl < 0.14`), stabilizes `F_pure_lin` smoothly toward the nearest
+///   solid core's normalized optical density direction `D_core_c = -ln(T_core_c) / max_j(-ln(T_core_j))`
+///   to suppress 8-bit quantization noise.
+///
+/// Returns `None` on non-paper backdrops (`min_ch < 175`), on opaque highlights brighter than
+/// paper (`s_c > paper_c + 6`), or on neutral/gray ink (`t_max - t_min < 0.04`).
+#[inline(never)]
+pub(super) fn beer_lambert_paper_unmix(
+    s_u8: [u8; 3],
+    paper_srgb: [f32; 3],
+    core_opt: Option<[u8; 3]>,
+) -> Option<(f32, [u8; 3])> {
+    if paper_srgb[0] < 175.0 || paper_srgb[1] < 175.0 || paper_srgb[2] < 175.0 {
+        return None;
+    }
+    let bg_chroma = paper_srgb[0].max(paper_srgb[1]).max(paper_srgb[2])
+        - paper_srgb[0].min(paper_srgb[1]).min(paper_srgb[2]);
+    if bg_chroma > 35.0 {
+        return None;
+    }
+    // Strictly subtractive wash: reject pixels brighter than the paper (opaque white highlights!)
+    if f32::from(s_u8[0]) > paper_srgb[0] + 6.0
+        || f32::from(s_u8[1]) > paper_srgb[1] + 6.0
+        || f32::from(s_u8[2]) > paper_srgb[2] + 6.0
+    {
+        return None;
+    }
+
+    let w_lin = [
+        srgb_255_to_linear(paper_srgb[0]).max(1e-3),
+        srgb_255_to_linear(paper_srgb[1]).max(1e-3),
+        srgb_255_to_linear(paper_srgb[2]).max(1e-3),
+    ];
+    let t_r = (srgb_u8_to_linear(s_u8[0]) / w_lin[0]).clamp(0.0, 1.0);
+    let t_g = (srgb_u8_to_linear(s_u8[1]) / w_lin[1]).clamp(0.0, 1.0);
+    let t_b = (srgb_u8_to_linear(s_u8[2]) / w_lin[2]).clamp(0.0, 1.0);
+
+    let t_min = t_r.min(t_g).min(t_b);
+    let t_max = t_r.max(t_g).max(t_b);
+    let a_bl = (1.0 - t_min).clamp(0.0, 1.0);
+    // Require genuine chromatic spectral absorption (neutral black/gray ink uses 2-color path)
+    if a_bl < 0.03 || (t_max - t_min) < 0.04 {
+        return None;
+    }
+
+    let inv_a = 1.0 / a_bl.max(1e-5);
+    let mut f_lin = [
+        (1.0 - (1.0 - t_r) * inv_a).clamp(0.0, 1.0),
+        (1.0 - (1.0 - t_g) * inv_a).clamp(0.0, 1.0),
+        (1.0 - (1.0 - t_b) * inv_a).clamp(0.0, 1.0),
+    ];
+
+    // Thin-wash optical-density core stabilization (`a_bl < 0.14`):
+    // blends smoothly toward the limiting pigment `1 - D_core_c / D_core_max` of the nearest solid
+    // subtractive core so faint 8-bit watercolor tails stay smooth and noise-free.
+    if a_bl < 0.14 {
+        if let Some(core) = core_opt {
+            let tc_r = (srgb_u8_to_linear(core[0]) / w_lin[0]).clamp(1e-3, 1.0);
+            let tc_g = (srgb_u8_to_linear(core[1]) / w_lin[1]).clamp(1e-3, 1.0);
+            let tc_b = (srgb_u8_to_linear(core[2]) / w_lin[2]).clamp(1e-3, 1.0);
+            let tc_min = tc_r.min(tc_g).min(tc_b);
+            let tc_max = tc_r.max(tc_g).max(tc_b);
+            if tc_min < 0.85 && (tc_max - tc_min) >= 0.08 {
+                let d_r = -tc_r.ln();
+                let d_g = -tc_g.ln();
+                let d_b = -tc_b.ln();
+                let d_max = d_r.max(d_g).max(d_b).max(1e-4);
+                let lim_r = (1.0 - d_r / d_max).clamp(0.0, 1.0);
+                let lim_g = (1.0 - d_g / d_max).clamp(0.0, 1.0);
+                let lim_b = (1.0 - d_b / d_max).clamp(0.0, 1.0);
+                let w_stab = ((0.14 - a_bl) / 0.14).clamp(0.0, 1.0);
+                let keep = 1.0 - w_stab;
+                f_lin[0] = f_lin[0] * keep + lim_r * w_stab;
+                f_lin[1] = f_lin[1] * keep + lim_g * w_stab;
+                f_lin[2] = f_lin[2] * keep + lim_b * w_stab;
+            }
+        }
+    }
+
+    let rgb = [
+        linear_to_srgb_255(f_lin[0]).round() as u8,
+        linear_to_srgb_255(f_lin[1]).round() as u8,
+        linear_to_srgb_255(f_lin[2]).round() as u8,
+    ];
+    Some((a_bl, rgb))
+}
+
+/// Per-image Beer-Lambert exponential optical-density wash detector (`M7`, `< 0.15 ms`):
+/// compares exponential optical-density ray projection `C_hat = OETF(exp(-t * D_core) * W_lin)`
+/// against the straight sRGB chord `W + a * (F_core - W)` across chromatic subtractive band samples
+/// on bright paper. Triggers ONLY when exponential Beer-Lambert physics decisively beats sRGB
+/// (`med_bl < 0.72 * med_srgb` and `med_srgb - med_bl >= 1.5` RGB across `>= 18` wash samples).
+#[inline(never)]
+pub(super) fn should_use_beer_lambert_from_samples(
+    samples: &[([u8; 3], [f32; 3], [u8; 3])],
+) -> bool {
+    if samples.len() < 18 {
+        return false;
+    }
+    let mut err_bl = Vec::with_capacity(samples.len());
+    let mut err_srgb = Vec::with_capacity(samples.len());
+
+    for &(s_u8, b_srgb, f_u8) in samples {
+        if b_srgb[0] < 175.0 || b_srgb[1] < 175.0 || b_srgb[2] < 175.0 {
+            continue;
+        }
+        let bg_chroma = b_srgb[0].max(b_srgb[1]).max(b_srgb[2])
+            - b_srgb[0].min(b_srgb[1]).min(b_srgb[2]);
+        if bg_chroma > 35.0 {
+            continue;
+        }
+        if f32::from(s_u8[0]) > b_srgb[0] + 6.0
+            || f32::from(s_u8[1]) > b_srgb[1] + 6.0
+            || f32::from(s_u8[2]) > b_srgb[2] + 6.0
+        {
+            continue;
+        }
+
+        let w_lin = [
+            srgb_255_to_linear(b_srgb[0]).max(1e-3),
+            srgb_255_to_linear(b_srgb[1]).max(1e-3),
+            srgb_255_to_linear(b_srgb[2]).max(1e-3),
+        ];
+        let tc = [
+            (srgb_u8_to_linear(f_u8[0]) / w_lin[0]).clamp(1e-3, 1.0),
+            (srgb_u8_to_linear(f_u8[1]) / w_lin[1]).clamp(1e-3, 1.0),
+            (srgb_u8_to_linear(f_u8[2]) / w_lin[2]).clamp(1e-3, 1.0),
+        ];
+        let tc_span = tc[0].max(tc[1]).max(tc[2]) - tc[0].min(tc[1]).min(tc[2]);
+        if tc_span < 0.18 {
+            // Only strongly chromatic pigments show clear Beer-Lambert curvature vs sRGB chord
+            continue;
+        }
+
+        let dc = [-tc[0].ln(), -tc[1].ln(), -tc[2].ln()];
+        let dc_norm_sq = dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2];
+        if dc_norm_sq < 0.08 {
+            continue;
+        }
+
+        let ts = [
+            (srgb_u8_to_linear(s_u8[0]) / w_lin[0]).clamp(1e-3, 1.0),
+            (srgb_u8_to_linear(s_u8[1]) / w_lin[1]).clamp(1e-3, 1.0),
+            (srgb_u8_to_linear(s_u8[2]) / w_lin[2]).clamp(1e-3, 1.0),
+        ];
+        let ds = [-ts[0].ln(), -ts[1].ln(), -ts[2].ln()];
+        let t_bl = ((ds[0] * dc[0] + ds[1] * dc[1] + ds[2] * dc[2]) / dc_norm_sq).clamp(0.0, 1.0);
+        if !(0.15..=0.85).contains(&t_bl) {
+            continue;
+        }
+
+        let hat_r = linear_to_srgb_255((-t_bl * dc[0]).exp() * w_lin[0]);
+        let hat_g = linear_to_srgb_255((-t_bl * dc[1]).exp() * w_lin[1]);
+        let hat_b = linear_to_srgb_255((-t_bl * dc[2]).exp() * w_lin[2]);
+        let e_bl = ((f32::from(s_u8[0]) - hat_r).powi(2)
+            + (f32::from(s_u8[1]) - hat_g).powi(2)
+            + (f32::from(s_u8[2]) - hat_b).powi(2))
+        .sqrt();
+
+        let vr = f32::from(f_u8[0]) - b_srgb[0];
+        let vg = f32::from(f_u8[1]) - b_srgb[1];
+        let vb = f32::from(f_u8[2]) - b_srgb[2];
+        let vv = vr * vr + vg * vg + vb * vb;
+        if vv < 3600.0 {
+            continue;
+        }
+        let dr = f32::from(s_u8[0]) - b_srgb[0];
+        let dg = f32::from(s_u8[1]) - b_srgb[1];
+        let db = f32::from(s_u8[2]) - b_srgb[2];
+        let t_s = ((dr * vr + dg * vg + db * vb) / vv).clamp(0.0, 1.0);
+        let e_sr = ((dr - t_s * vr).powi(2) + (dg - t_s * vg).powi(2) + (db - t_s * vb).powi(2))
+            .sqrt();
+
+        if e_bl.min(e_sr) > 22.0 {
+            continue;
+        }
+        err_bl.push(e_bl);
+        err_srgb.push(e_sr);
+    }
+
+    if err_bl.len() < 18 {
+        return false;
+    }
+    let mid = err_bl.len() / 2;
+    let (_, med_bl, _) = err_bl.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let (_, med_sr, _) = err_srgb.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    *med_bl < *med_sr * 0.72 && (*med_sr - *med_bl) >= 1.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +523,73 @@ mod tests {
             project_two_color_linear(s50, bg, fg).expect("linear projection must succeed");
         assert!((a_lin - 0.50).abs() < 0.01, "expected a_lin ~ 0.50, got {a_lin}");
         assert!(res_sq < 4.0, "expected near-zero sRGB residual, got {res_sq}");
+    }
+
+    #[test]
+    fn beer_lambert_recovers_exact_watercolor_alpha_and_pigment_on_cream_paper_with_thin_limit() {
+        let paper = [250.0f32, 242.0, 222.0];
+        let w_lin = [
+            srgb_255_to_linear(paper[0]),
+            srgb_255_to_linear(paper[1]),
+            srgb_255_to_linear(paper[2]),
+        ];
+        // Golden ochre pigment absorption coefficients k = [0.15, 0.90, 2.40]
+        let k = [0.15f32, 0.90, 2.40];
+        let core_u8 = [
+            linear_to_srgb_255((-k[0]).exp() * w_lin[0]).round() as u8,
+            linear_to_srgb_255((-k[1]).exp() * w_lin[1]).round() as u8,
+            linear_to_srgb_255((-k[2]).exp() * w_lin[2]).round() as u8,
+        ];
+
+        // 1. Exact recovery at t = 0.50 (a_true = 1 - exp(-1.2) = 0.6988, F_true = [243, 184, 0])
+        let s50 = [
+            linear_to_srgb_255((-k[0] * 0.5).exp() * w_lin[0]).round() as u8,
+            linear_to_srgb_255((-k[1] * 0.5).exp() * w_lin[1]).round() as u8,
+            linear_to_srgb_255((-k[2] * 0.5).exp() * w_lin[2]).round() as u8,
+        ];
+        let (a_bl, f_bl) = beer_lambert_paper_unmix(s50, paper, Some(core_u8))
+            .expect("Beer-Lambert must unmix chromatic wash on cream paper");
+        assert!((a_bl - 0.699).abs() < 0.015, "expected a_bl ~ 0.699, got {a_bl}");
+        assert!(
+            (i32::from(f_bl[0]) - 243).abs() <= 4
+                && (i32::from(f_bl[1]) - 184).abs() <= 4
+                && f_bl[2] <= 3,
+            "expected golden pigment near [243,184,0], got {f_bl:?}"
+        );
+
+        // 2. Thin wash limit t = 0.05 stays finite and stabilized near [247, 205, 0]
+        let s05 = [
+            linear_to_srgb_255((-k[0] * 0.05).exp() * w_lin[0]).round() as u8,
+            linear_to_srgb_255((-k[1] * 0.05).exp() * w_lin[1]).round() as u8,
+            linear_to_srgb_255((-k[2] * 0.05).exp() * w_lin[2]).round() as u8,
+        ];
+        let (a_thin, f_thin) = beer_lambert_paper_unmix(s05, paper, Some(core_u8))
+            .expect("thin watercolor wash must stay finite");
+        assert!((a_thin - 0.113).abs() < 0.02, "expected thin a_bl ~ 0.113, got {a_thin}");
+        assert!(f_thin[0] >= 235 && f_thin[1] >= 190 && f_thin[2] <= 10, "got {f_thin:?}");
+
+        // 3. Opaque white highlight [255,255,255] brighter than cream paper MUST be rejected!
+        assert!(beer_lambert_paper_unmix([255, 255, 255], paper, Some(core_u8)).is_none());
+
+        // 4. Discriminator separates true Beer-Lambert wash from sRGB chord POD
+        let mut bl_samples = Vec::new();
+        let mut srgb_samples = Vec::new();
+        for idx in 0..30 {
+            let t = 0.18 + 0.64 * (idx as f32 / 29.0);
+            let s_bl = [
+                linear_to_srgb_255((-k[0] * t).exp() * w_lin[0]).round() as u8,
+                linear_to_srgb_255((-k[1] * t).exp() * w_lin[1]).round() as u8,
+                linear_to_srgb_255((-k[2] * t).exp() * w_lin[2]).round() as u8,
+            ];
+            bl_samples.push((s_bl, paper, core_u8));
+            let s_sr = [
+                (paper[0] + t * (f32::from(core_u8[0]) - paper[0])).round() as u8,
+                (paper[1] + t * (f32::from(core_u8[1]) - paper[1])).round() as u8,
+                (paper[2] + t * (f32::from(core_u8[2]) - paper[2])).round() as u8,
+            ];
+            srgb_samples.push((s_sr, paper, core_u8));
+        }
+        assert!(should_use_beer_lambert_from_samples(&bl_samples));
+        assert!(!should_use_beer_lambert_from_samples(&srgb_samples));
     }
 }

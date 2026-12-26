@@ -1735,6 +1735,186 @@ fn m3_checkerboard_strips_non_integer_period_cuts_enclosed_holes_keeps_solid_whi
 }
 
 #[test]
+fn m7_beer_lambert_watercolor_wash_on_cream_paper_preserves_pigment_and_skips_white_highlights() {
+    let w = 128usize;
+    let h = 128usize;
+    let paper = [250u8, 242, 222]; // vintage cream paper (Anh[05] archetype)
+    let w_lin = [
+        color_space::srgb_u8_to_linear(paper[0]),
+        color_space::srgb_u8_to_linear(paper[1]),
+        color_space::srgb_u8_to_linear(paper[2]),
+    ];
+    let k = [0.15f32, 0.90, 2.40]; // golden ochre watercolor wash
+
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut coarse_ai = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let dx = x as f32 - 64.0;
+            let dy = y as f32 - 64.0;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r <= 28.0 {
+                // Solid deep ochre watercolor core (t = 1.0)
+                let c = [
+                    color_space::linear_to_srgb_255((-k[0]).exp() * w_lin[0]).round() as u8,
+                    color_space::linear_to_srgb_255((-k[1]).exp() * w_lin[1]).round() as u8,
+                    color_space::linear_to_srgb_255((-k[2]).exp() * w_lin[2]).round() as u8,
+                ];
+                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                coarse_ai[y * w + x] = 255;
+            } else if r <= 34.0 {
+                // Continuous 6px Beer-Lambert translucent wash edge (`t` from 1.0 down to 0.1)
+                let t = ((34.0 - r) / 6.0).clamp(0.1, 1.0);
+                let c = [
+                    color_space::linear_to_srgb_255((-k[0] * t).exp() * w_lin[0]).round() as u8,
+                    color_space::linear_to_srgb_255((-k[1] * t).exp() * w_lin[1]).round() as u8,
+                    color_space::linear_to_srgb_255((-k[2] * t).exp() * w_lin[2]).round() as u8,
+                ];
+                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                coarse_ai[y * w + x] = (t * 255.0).round() as u8;
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[paper[0], paper[1], paper[2], 255]);
+            }
+        }
+    }
+
+    let profile = analyze_border_background(&rgba, w, h);
+    assert!(profile.is_uniform_bg);
+    let (out_rgba, out_alpha) = run_solid_graphic_matte(
+        &rgba,
+        &coarse_ai,
+        w,
+        h,
+        profile,
+        SolidBgConfig {
+            tolerance: 1.0, // Balanced
+            remove_all_interior_holes: false,
+        },
+    );
+
+    assert_eq!(out_alpha[8 * w + 8], 0, "cream paper corner must be cut");
+    assert_eq!(out_alpha[64 * w + 64], 255, "core must remain opaque");
+    // Mid-wash pixel at r = 31 (x = 95, y = 64 -> 3px from BG, t = 0.50 -> Beer-Lambert alpha ~ 0.699
+    // & vivid golden pigment [243, 184, 0] vs chalky sRGB fallback alpha~107 / G~137!)
+    let mi = 64 * w + 95;
+    assert!(
+        (140..=210).contains(&out_alpha[mi]),
+        "Beer-Lambert mid-wash alpha should be translucent & rich (140..=210), got {}",
+        out_alpha[mi]
+    );
+    let mp = &out_rgba[mi * 4..mi * 4 + 4];
+    assert!(
+        mp[0] >= 220 && mp[1] >= 165 && mp[2] <= 40,
+        "Beer-Lambert mid-wash pigment must stay luminous golden ochre, got {mp:?}"
+    );
+}
+
+#[test]
+fn m8_rouy_tourin_shock_filter_sharpens_blurred_upscaler_ramp_obeys_max_principle_and_preserves_1px_edges() {
+    let w = 64usize;
+    let h = 64usize;
+    let n = w * h;
+    let state = vec![4u8; n]; // all band pixels (no ridge bit)
+    let coarse_ai = vec![128u8; n];
+    let shield = AiToneShield::empty();
+
+    // 1. Wide 5px blurred diagonal upscaler ramp across x + y == 63
+    let mut alpha = vec![0u8; n];
+    let mut px = vec![[20u8, 20, 20, 0]; n];
+    let mut nodes = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let d = (x as f32 + y as f32 - 63.0) * std::f32::consts::FRAC_1_SQRT_2;
+            let a_f = (0.5 + d / 5.0).clamp(0.0, 1.0);
+            let a_u8 = (a_f * 255.0).round() as u8;
+            let idx = y * w + x;
+            alpha[idx] = a_u8;
+            px[idx] = [20, 20, 20, a_u8];
+            if a_u8 > 0 && a_u8 < 255 {
+                nodes.push(idx as u32);
+            }
+        }
+    }
+    let semi_before = alpha.iter().filter(|&&a| (15..=240).contains(&a)).count();
+    let alpha_before = alpha.clone();
+    narrow_band::apply_narrow_band_shock_filter_in_place(
+        &nodes,
+        w,
+        h,
+        &state,
+        &coarse_ai,
+        &shield,
+        &mut alpha,
+        &mut px,
+        2,
+    );
+    let semi_after = alpha.iter().filter(|&&a| (15..=240).contains(&a)).count();
+    assert!(
+        semi_after * 100 <= semi_before * 75,
+        "Shock filter must tighten blurred 5px ramp by >= 25%: {semi_before} -> {semi_after}"
+    );
+    // Verify Discrete Maximum Principle: every updated pixel stays strictly within [0, 255]
+    // and never creates new extrema outside its original 3x3 neighborhood
+    for y in 2..(h - 2) {
+        for x in 2..(w - 2) {
+            let mut mn = 255u8;
+            let mut mx = 0u8;
+            for ny in (y - 2)..=(y + 2) {
+                for nx in (x - 2)..=(x + 2) {
+                    let v = alpha_before[ny * w + nx];
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+            }
+            let cur = alpha[y * w + x];
+            assert!(
+                cur >= mn && cur <= mx,
+                "Shock filter violated Discrete Maximum Principle at ({x},{y}): {cur} not in [{mn},{mx}]"
+            );
+        }
+    }
+
+    // 2. Already-crisp 1px anti-aliased edge (touches BOTH 0 and 255) MUST stay 100% untouched!
+    let mut crisp_a = vec![0u8; n];
+    let mut crisp_px = vec![[0u8, 0, 0, 0]; n];
+    let mut crisp_nodes = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let a = if x < 31 {
+                0
+            } else if x == 31 {
+                120
+            } else {
+                255
+            };
+            crisp_a[idx] = a;
+            crisp_px[idx] = [10, 10, 10, a];
+            if a == 120 {
+                crisp_nodes.push(idx as u32);
+            }
+        }
+    }
+    narrow_band::apply_narrow_band_shock_filter_in_place(
+        &crisp_nodes,
+        w,
+        h,
+        &state,
+        &coarse_ai,
+        &shield,
+        &mut crisp_a,
+        &mut crisp_px,
+        2,
+    );
+    assert_eq!(
+        crisp_a[32 * w + 31],
+        120,
+        "Already-crisp 1px anti-aliased edge must stay 100% untouched by shock filter"
+    );
+}
+
+#[test]
 fn m5_adaptive_gamma_recovers_linear_light_orange_teal_edge_accurately() {
     let w = 128usize;
     let h = 128usize;

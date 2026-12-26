@@ -81,3 +81,7 @@ Upstream Source Code:
 - 64x64 Blue-Noise Halftone Matrix (DTF/DTG Print Export):
   Clean-room Ulichney (1993) Void-and-Cluster toroidal Gaussian generation
   (expired 1993 patents, CC0-compatible methodology).
+- Luma-Guided Chroma Filter, Upwind Shock Filter & Beer-Lambert Unmixing:
+  Clean-room pure-Rust implementations based on He, Sun & Tang (TPAMI 2013),
+  Osher-Rudin (1990) / Rouy-Tourin (1992) / Alvarez-Mazorra (1994), and
+  classical Beer-Lambert optical physics.

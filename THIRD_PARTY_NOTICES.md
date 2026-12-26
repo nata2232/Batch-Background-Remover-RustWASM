@@ -69,3 +69,4 @@ This application's original source code (TypeScript/React UI, Web Workers, and R
 - **Oklab Perceptual Color Space** (Björn Ottosson, 2020 — W3C CSS Color Module Level 4 `M1` matrix): **MIT License** / Public Domain — https://bottosson.github.io/posts/oklab/
 - **Exact Euclidean Distance Transform** (Meijster, Roerdink, Hesselink, 2000): Academic algorithm implemented clean-room in pure Rust.
 - **64×64 Blue-Noise Halftone Threshold Matrix**: Generated clean-room in pure Rust/Python via Robert Ulichney (1993) Void-and-Cluster toroidal Gaussian relaxation (expired 1993 patents, CC0-compatible methodology).
+- **Luma-Guided Chroma Filter, Upwind Shock Filter & Beer-Lambert Optical Density Unmixing**: Clean-room pure-Rust implementations based on He, Sun & Tang (*TPAMI* 2013), Osher & Rudin (1990) / Rouy & Tourin (1992) / Alvarez & Mazorra (1994), and classical Beer-Lambert optical physics (zero third-party code copied; patent-encumbered SWT/JBU/CDEF excluded).

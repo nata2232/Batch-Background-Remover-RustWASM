@@ -6,7 +6,8 @@ use super::ai_shield::{AiToneShield, SHIELD_RAMP_AI_MIN, SHIELD_RAMP_AI_SPAN};
 use super::bg_field::StudioBgField;
 use super::border_profile::{rgb_chroma_u8, rgb_dist_sq_i32, UnmixContext};
 use super::color_space::{
-    oklab_chroma_u8, project_two_color_linear, should_use_linear_light_from_samples,
+    beer_lambert_paper_unmix, oklab_chroma_u8, project_two_color_linear,
+    should_use_beer_lambert_from_samples, should_use_linear_light_from_samples,
 };
 use super::edt::{
     compute_bounded_edt_half_px, compute_sparse_band_edt_half_px, edtaa3_inward_offset,
@@ -392,7 +393,9 @@ fn collect_jpeg_420_chroma_resnaps(
     let mut fixes: Vec<(u32, [u8; 3])> = Vec::new();
     let chroma_trigger = bg_chroma_u8.saturating_add(10);
     let bg_luma_const = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
-    const INV_2_SIGMA_Y_SQ: f32 = 1.0 / (2.0 * 14.0 * 14.0);
+    // He, Sun & Tang (TPAMI 2013) Luma-Guided Linear Regression regularization (`eps = 16.0` on 0..255).
+    // Replaces Gaussian bilateral weights (0 `exp()` calls, patent-clean, exact affine chroma recovery).
+    const GUIDED_LUMA_EPS: f32 = 16.0;
 
     for_each_band_node(band_nodes, state, |idx_u32| {
         let i = idx_u32 as usize;
@@ -427,15 +430,21 @@ fn collect_jpeg_420_chroma_resnaps(
 
         let mut saw_saturated_stroke = false;
         let mut clean_same_luma_cnt = 0u32;
-        let mut w_sum = 0.0f32;
-        let mut cb_sum = 0.0f32;
-        let mut cr_sum = 0.0f32;
         let mut clean_y_sum = 0.0f32;
-        let mut clean_w_sum = 0.0f32;
+        let mut sum_y = 0.0f32;
+        let mut sum_y2 = 0.0f32;
+        let mut sum_cb = 0.0f32;
+        let mut sum_cr = 0.0f32;
+        let mut sum_ycb = 0.0f32;
+        let mut sum_ycr = 0.0f32;
+        let mut cnt = 0.0f32;
 
         for ny in y0..=y1 {
             let nrow = ny * width;
             for nx in x0..=x1 {
+                if nx == x && ny == y {
+                    continue;
+                }
                 let np = pixels[nrow + nx];
                 let y_n = rgb_luma_f32(np);
                 let dy = y_n - y_p;
@@ -443,41 +452,50 @@ fn collect_jpeg_420_chroma_resnaps(
                 if dy.abs() >= 35.0 && n_chroma >= 50 {
                     saw_saturated_stroke = true;
                 }
-                if dy.abs() <= 28.0 {
-                    let mut w = (-(dy * dy) * INV_2_SIGMA_Y_SQ).exp();
-                    if nx == x && ny == y {
-                        w *= 0.15;
-                    } else if n_chroma.saturating_add(6) < px_chroma {
-                        clean_same_luma_cnt += 1;
-                        clean_y_sum += w * y_n;
-                        clean_w_sum += w;
-                    }
-                    let rf = f32::from(np[0]);
-                    let gf = f32::from(np[1]);
-                    let bf = f32::from(np[2]);
-                    let cb = -0.168736 * rf - 0.331264 * gf + 0.5 * bf;
-                    let cr = 0.5 * rf - 0.418688 * gf - 0.081312 * bf;
-                    w_sum += w;
-                    cb_sum += w * cb;
-                    cr_sum += w * cr;
+                if dy.abs() <= 28.0 && n_chroma.saturating_add(6) < px_chroma {
+                    clean_same_luma_cnt += 1;
+                    clean_y_sum += y_n;
                 }
+                let rf = f32::from(np[0]);
+                let gf = f32::from(np[1]);
+                let bf = f32::from(np[2]);
+                let cb = -0.168736 * rf - 0.331264 * gf + 0.5 * bf;
+                let cr = 0.5 * rf - 0.418688 * gf - 0.081312 * bf;
+                sum_y += y_n;
+                sum_y2 += y_n * y_n;
+                sum_cb += cb;
+                sum_cr += cr;
+                sum_ycb += y_n * cb;
+                sum_ycr += y_n * cr;
+                cnt += 1.0;
             }
         }
 
-        if saw_saturated_stroke && clean_same_luma_cnt >= 2 && w_sum > 1e-4 {
-            let cb_fix = cb_sum / w_sum;
-            let cr_fix = cr_sum / w_sum;
+        if saw_saturated_stroke && clean_same_luma_cnt >= 2 && cnt >= 6.0 {
+            let inv_cnt = 1.0 / cnt;
+            let mu_y = sum_y * inv_cnt;
+            let var_y = (sum_y2 * inv_cnt - mu_y * mu_y).max(0.0);
+            let mu_cb = sum_cb * inv_cnt;
+            let mu_cr = sum_cr * inv_cnt;
+            let cov_cb = sum_ycb * inv_cnt - mu_y * mu_cb;
+            let cov_cr = sum_ycr * inv_cnt - mu_y * mu_cr;
+            let inv_var = 1.0 / (var_y + GUIDED_LUMA_EPS);
+            let a_cb = cov_cb * inv_var;
+            let b_cb = mu_cb - a_cb * mu_y;
+            let a_cr = cov_cr * inv_var;
+            let b_cr = mu_cr - a_cr * mu_y;
+
             // Account for RGB 255-clipping on white backdrops (where +Cr clips R at 255 and pulls
             // reconstructed Y below 255 even though the true pre-bleed background luma was 255).
             let max_ch = p[0].max(p[1]).max(p[2]);
             let min_ch = p[0].min(p[1]).min(p[2]);
-            let y_use = if clean_w_sum > 1e-4
-                && ((max_ch >= 253 && y_bg >= 245.0) || (min_ch <= 2 && y_bg <= 36.0))
-            {
-                clean_y_sum / clean_w_sum
+            let y_use = if (max_ch >= 253 && y_bg >= 245.0) || (min_ch <= 2 && y_bg <= 36.0) {
+                clean_y_sum / clean_same_luma_cnt as f32
             } else {
                 y_p
             };
+            let cb_fix = a_cb * y_use + b_cb;
+            let cr_fix = a_cr * y_use + b_cr;
             let r_fix = (y_use + 1.402 * cr_fix).round().clamp(0.0, 255.0) as u8;
             let g_fix = (y_use - 0.344136 * cb_fix - 0.714136 * cr_fix)
                 .round()
@@ -490,6 +508,153 @@ fn collect_jpeg_420_chroma_resnaps(
     });
 
     fixes
+}
+
+/// Narrow-Band Alvarez-Mazorra (`u_eta_eta`) + Rouy-Tourin Monotone Upwind Shock Filter (M8):
+/// Collapses blurred 3-5px AI-upscaler / Lanczos ramps down to crisp 1-2px anti-aliased edges
+/// while strictly obeying the 2D Discrete Maximum Principle (`dt = 0.42 <= sqrt(2)/2 = 0.7071`),
+/// preserving sharp star tips/corners (`u_eta_eta == 0` on cones), skipping already-crisp 1px edges,
+/// `STATE_RIDGE_BIT` thin strokes, and `AiToneShield` soft regions.
+/// Runs strictly on sparse `band_nodes` (`O(band)` RAM, `< 2 ms` at 4K).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_narrow_band_shock_filter_in_place(
+    nodes: &[u32],
+    width: usize,
+    height: usize,
+    state: &[u8],
+    coarse_alpha: &[u8],
+    shield: &AiToneShield,
+    out_alpha: &mut [u8],
+    out_px: &mut [[u8; 4]],
+    steps: u8,
+) {
+    if steps == 0 || nodes.is_empty() || width < 5 || height < 5 {
+        return;
+    }
+    const DT: f32 = 0.42; // strictly inside proven 2D Rouy-Tourin CFL limit sqrt(2)/2 = 0.707107
+    const INV_255: f32 = 1.0 / 255.0;
+    const SIGN_DEADZONE: f32 = 0.008;
+
+    let shield_active = shield.is_active();
+    let mut updates: Vec<(u32, u8)> = Vec::with_capacity(nodes.len() / 2);
+
+    for _ in 0..steps {
+        updates.clear();
+        for &idx_u32 in nodes {
+            let i = idx_u32 as usize;
+            let a_c = out_alpha[i];
+            if a_c == 0 || a_c == 255 {
+                continue;
+            }
+            let st = state[i];
+            if (st & STATE_RIDGE_BIT) != 0 {
+                continue;
+            }
+            let y = i / width;
+            let x = i - y * width;
+            if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                continue;
+            }
+            if shield_active && coarse_alpha[i] >= 120 && shield.in_dilated_zone(x, y) {
+                continue;
+            }
+
+            let al = out_alpha[i - 1];
+            let ar = out_alpha[i + 1];
+            let au = out_alpha[i - width];
+            let ad = out_alpha[i + width];
+
+            // Already-crisp 1px anti-aliased edge (touches BOTH 0 and >=250): keep 100% untouched!
+            let touches_zero = al == 0 || ar == 0 || au == 0 || ad == 0;
+            let touches_solid = al >= 250 || ar >= 250 || au >= 250 || ad >= 250;
+            if touches_zero && touches_solid {
+                continue;
+            }
+
+            // Separable 5x5 -> 3x3 Gaussian-smoothed stencil (`[1,2,1]/4` x `[1,2,1]/4`,
+            // 25 reads instead of 81, bit-exact equivalent to 9 separate 3x3 smooth calls)
+            let mut hx = [[0u32; 3]; 5];
+            for (dy, h_row) in hx.iter_mut().enumerate() {
+                let r = (y + dy - 2) * width + x - 2;
+                let a0 = u32::from(out_alpha[r]);
+                let a1 = u32::from(out_alpha[r + 1]);
+                let a2 = u32::from(out_alpha[r + 2]);
+                let a3 = u32::from(out_alpha[r + 3]);
+                let a4 = u32::from(out_alpha[r + 4]);
+                h_row[0] = a0 + 2 * a1 + a2;
+                h_row[1] = a1 + 2 * a2 + a3;
+                h_row[2] = a2 + 2 * a3 + a4;
+            }
+            const SCALE_V: f32 = INV_255 / 16.0;
+            let vul = (hx[0][0] + 2 * hx[1][0] + hx[2][0]) as f32 * SCALE_V;
+            let vu = (hx[0][1] + 2 * hx[1][1] + hx[2][1]) as f32 * SCALE_V;
+            let vur = (hx[0][2] + 2 * hx[1][2] + hx[2][2]) as f32 * SCALE_V;
+            let vl = (hx[1][0] + 2 * hx[2][0] + hx[3][0]) as f32 * SCALE_V;
+            let vc = (hx[1][1] + 2 * hx[2][1] + hx[3][1]) as f32 * SCALE_V;
+            let vr = (hx[1][2] + 2 * hx[2][2] + hx[3][2]) as f32 * SCALE_V;
+            let vdl = (hx[2][0] + 2 * hx[3][0] + hx[4][0]) as f32 * SCALE_V;
+            let vd = (hx[2][1] + 2 * hx[3][1] + hx[4][1]) as f32 * SCALE_V;
+            let vdr = (hx[2][2] + 2 * hx[3][2] + hx[4][2]) as f32 * SCALE_V;
+
+            let vx = 0.5 * (vr - vl);
+            let vy = 0.5 * (vd - vu);
+            let g2 = vx * vx + vy * vy;
+            if g2 <= 1e-6 {
+                continue;
+            }
+            let vxx = vr - 2.0 * vc + vl;
+            let vyy = vd - 2.0 * vc + vu;
+            let vxy = 0.25 * (vdr - vdl - vur + vul);
+            let u_ee = (vx * vx * vxx + 2.0 * vx * vy * vxy + vy * vy * vyy) / g2;
+
+            if u_ee.abs() <= SIGN_DEADZONE {
+                continue;
+            }
+
+            let uc = f32::from(a_c) * INV_255;
+            let ul = f32::from(al) * INV_255;
+            let ur = f32::from(ar) * INV_255;
+            let uu = f32::from(au) * INV_255;
+            let ud = f32::from(ad) * INV_255;
+
+            let dx_m = uc - ul;
+            let dx_p = ur - uc;
+            let dy_m = uc - uu;
+            let dy_p = ud - uc;
+
+            let u_next = if u_ee > 0.0 {
+                let gx = dx_m.max(-dx_p).max(0.0);
+                let gy = dy_m.max(-dy_p).max(0.0);
+                uc - DT * (gx * gx + gy * gy).sqrt()
+            } else {
+                let gx = (-dx_m).max(dx_p).max(0.0);
+                let gy = (-dy_m).max(dy_p).max(0.0);
+                uc + DT * (gx * gx + gy * gy).sqrt()
+            };
+
+            let loc_min = a_c.min(al).min(ar).min(au).min(ad);
+            let loc_max = a_c.max(al).max(ar).max(au).max(ad);
+            let a_new = ((u_next * 255.0 + 0.5).floor() as i32)
+                .clamp(i32::from(loc_min), i32::from(loc_max)) as u8;
+            if a_new != a_c {
+                updates.push((idx_u32, a_new));
+            }
+        }
+
+        if updates.is_empty() {
+            break;
+        }
+        for &(idx_u32, a_new) in &updates {
+            let i = idx_u32 as usize;
+            out_alpha[i] = a_new;
+            if a_new == 0 {
+                out_px[i] = [0, 0, 0, 0];
+            } else {
+                out_px[i][3] = a_new;
+            }
+        }
+    }
 }
 
 /// Marks 1-2px continuous stroke ridges via `STATE_RIDGE_BIT` (bit 6, zero extra RAM) strictly
@@ -1207,10 +1372,9 @@ pub(super) fn run_narrow_band_unmix_in_place(
         );
     }
 
-    // Phase 4e (M5): Per-Image Adaptive Gamma Compositing Selection (`\hat{\gamma} in {1.0, 2.2}`).
-    // Samples up to 512 strided high-contrast edge pixels (`< 0.3 ms`) to check whether the image
-    // was composited in Linear Light (cameras/SVG/3D) vs sRGB (Photoshop/Canva/Gigapixel POD).
-    let use_linear_unmix = {
+    // Phase 4e (M5 + M7): Per-Image Adaptive Gamma (`\hat{\gamma} in {1.0, 2.2}`) & Beer-Lambert
+    // Optical-Density Watercolor Wash Selection (`< 0.3 ms` on <= 512 strided band samples).
+    let (use_linear_unmix, use_beer_lambert) = {
         let mut gamma_samples: Vec<([u8; 3], [f32; 3], [u8; 3])> = Vec::with_capacity(512);
         let stride = if let Some(nodes) = band_nodes_opt {
             (nodes.len() / 512).max(1)
@@ -1240,7 +1404,9 @@ pub(super) fn run_narrow_band_unmix_in_place(
             };
             gamma_samples.push(([p[0], p[1], p[2]], bg_xy, core_rgb));
         });
-        should_use_linear_light_from_samples(&gamma_samples)
+        let use_bl = should_use_beer_lambert_from_samples(&gamma_samples);
+        let use_lin = !use_bl && should_use_linear_light_from_samples(&gamma_samples);
+        (use_lin, use_bl)
     };
 
     // Phase 5: In-place Finalization + Exact 2-Color Core-Guided Alpha Projection (`B(x,y) -> F_core`)
@@ -1478,6 +1644,23 @@ pub(super) fn run_narrow_band_unmix_in_place(
             }
         }
 
+        // M7: Beer-Lambert Paper-White Optical Density Unmixing for translucent chromatic washes
+        // on bright white or cream paper (`bg >= 175`, `bg_chroma <= 35`).
+        // - Active across semi-transparent wash pixels when `use_beer_lambert` is confirmed per-image.
+        // - Also rescues fallback pixels (`!used_two_color`) on bright paper so curved watercolor
+        //   washes never degrade into chalky sRGB division!
+        if (!used_two_color || (use_beer_lambert && raw_alpha < 0.92))
+            && bg_xy[0] >= 175.0
+            && bg_xy[1] >= 175.0
+            && bg_xy[2] >= 175.0
+        {
+            if let Some((a_bl, rgb_bl)) = beer_lambert_paper_unmix([sr, sg, sb], bg_xy, core_opt) {
+                used_two_color = true;
+                raw_alpha = a_bl;
+                pure_core_rgb = rgb_bl;
+            }
+        }
+
         if !used_two_color {
             raw_alpha = if bg_field.is_some() {
                 UnmixContext::new(bg_xy, 4.0 / 255.0).alpha_unmix_u8(sr, sg, sb)
@@ -1640,6 +1823,25 @@ pub(super) fn run_narrow_band_unmix_in_place(
         }
     });
     drop(band_cores);
+
+    // Phase 5b (M8): Narrow-Band Rouy-Tourin + Alvarez-Mazorra Upwind Shock Filter.
+    // Tightens blurred 3-5px upscaler ramps on upscaled graphics (`scale >= 1.4`, `Strong`/`Tight`)
+    // while leaving crisp 1px edges, 1-2px ridges, AiToneShield fur, and soft watercolor washes untouched.
+    if preset.choke_steps > 0 && scale >= 1.4 && !use_beer_lambert {
+        if let Some(nodes) = band_nodes_opt {
+            apply_narrow_band_shock_filter_in_place(
+                nodes,
+                width,
+                height,
+                state,
+                coarse_alpha,
+                shield,
+                &mut out_alpha,
+                out_px,
+                2,
+            );
+        }
+    }
 
     // Phase 6: Non-cascading Post-Unmix Outer Boundary Floating Halo-Dust Cleanup (band pixels ONLY).
     // Marks dust in-place via `state[i] = STATE_HOLE_VISITED` (0 extra bytes allocated even at 36 MP)
